@@ -46,7 +46,14 @@ public record TextTruncateRequest(
         Boolean wordBoundary
 ) {
 
-    /** REQ-01/REQ-02: the documented bounds are <em>code points</em>, not UTF-16 units. */
+    /**
+     * REQ-01/REQ-02: the documented bounds are <em>code points</em>, not UTF-16 units.
+     *
+     * <p>Deliberately duplicated in {@code TextService#MAX_TRUNCATE_CODE_POINTS} instead of imported,
+     * matching the {@code TextDiffRequest} / {@code TextService#diff} split that keeps the DTO layer free
+     * of service dependencies; both copies are pinned to this exact boundary by
+     * {@code TextTruncateRequestValidationTest}, so a drift on either side fails that test.</p>
+     */
     private static final int MAX_TEXT_CODE_POINTS = 1_000_000;
 
     private static final int MAX_ELLIPSIS_CODE_POINTS = 16;

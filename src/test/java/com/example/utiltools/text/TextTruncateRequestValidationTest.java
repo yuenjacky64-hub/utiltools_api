@@ -117,7 +117,7 @@ class TextTruncateRequestValidationTest {
                 .hasMessage(TEXT_BOUND_MESSAGE);
 
         // 500001 astral code points with maxLength = 1000000: inside the bound, so the response echoes the
-        // text unchanged. This also proves the guard reads code points and sits above the early return.
+        // text unchanged, which proves the guard counts code points rather than UTF-16 units.
         String astralText = ASTRAL.repeat(500_001);
         TextTruncateResponse response =
                 service.truncate(new TextTruncateRequest(astralText, 1_000_000, null, false));
@@ -126,5 +126,29 @@ class TextTruncateRequestValidationTest {
         assertThat(response.originalLength()).isEqualTo(500_001);
         assertThat(response.length()).isEqualTo(500_001);
         assertThat(response.result()).isEqualTo(astralText);
+    }
+
+    @Test
+    @DisplayName("TextService.truncate enforces the bound above the 'nothing to truncate' early return")
+    void shouldRejectOverBoundTextAboveEarlyReturn() {
+        TextService service = new TextService();
+
+        // The only input shape that can reach the early return with an out-of-contract text: an over-bound
+        // text whose maxLength covers it, which no HTTP caller can build because @Max caps maxLength at
+        // 1000000. If the guard were moved below `if (total <= maxLength)`, this call would return the
+        // 1000001-code-point text verbatim instead of throwing, so this case fails on that regression.
+        assertThatThrownBy(() -> service.truncate(new TextTruncateRequest("a".repeat(1_000_001), 2_000_000, null, false)))
+                .as("an over-bound text must be refused even when maxLength covers it")
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(TEXT_BOUND_MESSAGE);
+
+        // Control on the same shape, one code point inside the bound: the guard lets it through to the early
+        // return, so the pair fails if either the guard predicate or its position changes.
+        String atBound = "a".repeat(1_000_000);
+        TextTruncateResponse response = service.truncate(new TextTruncateRequest(atBound, 2_000_000, null, false));
+
+        assertThat(response.truncated()).isFalse();
+        assertThat(response.originalLength()).isEqualTo(1_000_000);
+        assertThat(response.result()).isEqualTo(atBound);
     }
 }
