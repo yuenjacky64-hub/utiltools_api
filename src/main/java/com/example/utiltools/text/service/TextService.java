@@ -86,6 +86,9 @@ public class TextService {
     /** Hard bound on the change entries {@link #diff(TextDiffRequest)} may report. */
     public static final int MAX_TEXT_DIFF_CHANGES = 1000;
 
+    /** REQ-03: the documented {@code text} budget for {@link #truncate(TextTruncateRequest)}, in code points. */
+    public static final int MAX_TRUNCATE_CODE_POINTS = 1_000_000;
+
     private static final String ALLOWED_ACTIONS = "ENCODE, DECODE";
 
     private static final String ENCODE = "ENCODE";
@@ -1107,6 +1110,12 @@ public class TextService {
 
     public TextTruncateResponse truncate(TextTruncateRequest request) {
         String text = request.text();
+        // Bound check on the raw input, before the code-point array of the whole text is allocated and
+        // above the early return, so a caller that bypasses bean validation cannot serve an
+        // out-of-contract text by also supplying a huge maxLength.
+        if (text != null && text.codePointCount(0, text.length()) > MAX_TRUNCATE_CODE_POINTS) {
+            throw new IllegalArgumentException("text must be at most 1000000 code points");
+        }
         int total = text.codePointCount(0, text.length());
         int maxLength = request.maxLength();
         if (total <= maxLength) {
