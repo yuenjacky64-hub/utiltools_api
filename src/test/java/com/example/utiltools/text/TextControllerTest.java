@@ -782,6 +782,40 @@ class TextControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/text/truncate - astral input inside the code-point bound is 200 and over-bound input is 400 VALIDATION_ERROR (DOD-04)")
+    void shouldAcceptAstralTruncateInputAtCodePointBound() throws Exception {
+        // 500001 supplementary code points are 1000002 UTF-16 units: over the old @Size cap, inside the
+        // documented 1000000-code-point budget.
+        String emoji = "\uD83D\uDC4D".repeat(500_001);
+        String body = objectMapper.writeValueAsString(java.util.Map.of(
+                "text", emoji, "maxLength", 1_000_000, "wordBoundary", false));
+
+        mockMvc.perform(post("/api/v1/utils/text/truncate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.truncated").value(false))
+                .andExpect(jsonPath("$.data.originalLength").value(500001))
+                .andExpect(jsonPath("$.data.length").value(500001));
+
+        int entriesBefore = journal.size();
+        String overBound = objectMapper.writeValueAsString(java.util.Map.of(
+                "text", "a".repeat(1_000_001), "maxLength", 10, "wordBoundary", false));
+
+        mockMvc.perform(post("/api/v1/utils/text/truncate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(overBound))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 code points")));
+
+        // A request refused by bean validation never reaches the service, so nothing is journalled.
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
+
+    @Test
     @DisplayName("a truncate call is journalled as TEXT_TRUNCATE and replays as VERIFIED without a new entry")
     void shouldJournalAndReplayTextTruncate() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/truncate")
