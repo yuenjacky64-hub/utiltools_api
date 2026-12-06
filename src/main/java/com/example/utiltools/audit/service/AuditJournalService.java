@@ -7,6 +7,7 @@ import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
+import com.example.utiltools.audit.model.ReplayAbortRecord;
 import com.example.utiltools.audit.model.ReplayRecord;
 import com.example.utiltools.audit.model.ReplayState;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -117,6 +118,8 @@ public class AuditJournalService {
     private final LinkedHashMap<String, JournalRecord> entries = new LinkedHashMap<>();
     /** Bounded, newest-last audit trail of reaped entries; trimmed to {@code maxEntries}. */
     private final ArrayDeque<ReapRecord> reaped = new ArrayDeque<>();
+    /** Bounded, newest-last audit trail of operator aborts; trimmed to {@code maxEntries}. */
+    private final ArrayDeque<ReplayAbortRecord> abortLog = new ArrayDeque<>();
 
     /**
      * Production constructor and full construction seam (REQ-01/REQ-02): every value is a plain
@@ -528,7 +531,7 @@ public class AuditJournalService {
                 // record and its tombstone stay byte-identical (REQ-05).
                 ReplayRecord rolledBack = new ReplayRecord(ReplayState.FAILED, now,
                         boundedDetail(ReplayState.FAILED, decision.detail()),
-                        null, decision.nextRetryAt());
+                        null, decision.nextRetryAt(), null);
                 record.replayLeaseExhaustionCount = attempt;
                 record.replayOwnerToken = null;
                 record.replay = rolledBack;
@@ -542,7 +545,7 @@ public class AuditJournalService {
                     // REQ-04: one final rollback of the lapsed claim, then the entry is failed
                     // for good — the flag makes every later pass skip it.
                     ReplayRecord quarantinedClaim = new ReplayRecord(ReplayState.FAILED, now,
-                            boundedDetail(ReplayState.FAILED, decision.detail()), null, null);
+                            boundedDetail(ReplayState.FAILED, decision.detail()), null, null, null);
                     record.replayLeaseExhaustionCount++;
                     record.replayLeaseQuarantined = true;
                     record.replayOwnerToken = null;
@@ -596,6 +599,34 @@ public class AuditJournalService {
      */
     public List<ReapRecord> reapLog(int limit) {
         return reapLog(limit, null);
+    }
+
+    /**
+     * Newest-first snapshot of operator-abort rows, clamped to {@code [1, maxEntries]}.
+     *
+     * <p>Read-only: it never aborts, claims, reaps or trims, so polling it cannot end a claim.
+     * Rows are payload-free by construction ({@link ReplayAbortRecord}), and a row outlives its
+     * entry's eviction until its own cap evicts it.</p>
+     */
+    public List<ReplayAbortRecord> abortLog(int limit) {
+        int effectiveLimit = Math.min(Math.max(1, limit), maxEntries);
+        synchronized (lock) {
+            List<ReplayAbortRecord> snapshot = new ArrayList<>();
+            Iterator<ReplayAbortRecord> it = abortLog.descendingIterator();
+            while (it.hasNext() && snapshot.size() < effectiveLimit) {
+                snapshot.add(it.next());
+            }
+            return snapshot;
+        }
+    }
+
+    /** Assumes the lock is held. Appends one abort row and keeps the log bounded. */
+    private void recordAbort(String entryId, OperationType operation, String claimId, String reason,
+                             Instant abortedAt) {
+        abortLog.addLast(ReplayAbortRecord.aborted(entryId, operation, claimId, reason, abortedAt));
+        while (abortLog.size() > maxEntries) {
+            abortLog.removeFirst();
+        }
     }
 
     /** Assumes the lock is held. Appends a tombstone and keeps the log bounded. */
@@ -735,11 +766,12 @@ public class AuditJournalService {
             }
             Instant leaseExpiresAt = now.plusSeconds(replayLeaseSeconds);
             ReplayRecord claimed = new ReplayRecord(ReplayState.IN_PROGRESS, now, "replay in progress",
-                    leaseExpiresAt, null);
+                    leaseExpiresAt, null, UUID.randomUUID().toString());
             record.replayOwnerToken = UUID.randomUUID().toString();
             record.replay = claimed;
             record.base = withReplay(base, claimed);
-            return new ReplayClaim(record.base, record.replayOwnerToken, leaseExpiresAt);
+            return new ReplayClaim(record.base, record.replayOwnerToken, leaseExpiresAt,
+                    claimed.claimId());
         }
     }
 
@@ -778,7 +810,7 @@ public class AuditJournalService {
                 return false;
             }
             ReplayRecord completed = new ReplayRecord(state, now, boundedDetail(state, detail), null,
-                    null);
+                    null, null);
             record.replayOwnerToken = null;
             record.replay = completed;
             record.base = withReplay(record.base, completed);
@@ -828,10 +860,77 @@ public class AuditJournalService {
                 renewedUntil = current.leaseExpiresAt();
             }
             ReplayRecord renewed = new ReplayRecord(ReplayState.IN_PROGRESS, current.replayedAt(),
-                    "replay in progress", renewedUntil, null);
+                    "replay in progress", renewedUntil, null, current.claimId());
             record.replay = renewed;
             record.base = withReplay(record.base, renewed);
             return Optional.of(renewedUntil);
+        }
+    }
+
+    /**
+     * Operator abort of a live replay claim (REQ-03): the only way a wedged {@code IN_PROGRESS}
+     * claim ends without waiting for its lease to lapse.
+     *
+     * <p>One {@code synchronized (lock)} block makes abort, completion, renewal, reaping and
+     * eviction serialize, so exactly one transition wins. The guard order is fixed:</p>
+     *
+     * <ol>
+     *   <li>unknown (or evicted) entry -&gt; {@link AuditEntryNotFoundException} (404);</li>
+     *   <li>repeat abort carrying the current {@code claimId} -&gt; 200 with the entry unchanged
+     *       and no new abort row (idempotent);</li>
+     *   <li>blank or stale {@code claimId} -&gt; {@link ReplayConflictException} (409), no
+     *       mutation;</li>
+     *   <li>no replay, no live {@code IN_PROGRESS} claim, terminal replay -&gt; {@link
+     *       ReplayConflictException}, no mutation;</li>
+     *   <li>expired lease -&gt; {@link ReplayConflictException} (the reaper owns that claim);</li>
+     *   <li>otherwise write {@code ABORTED}.</li>
+     * </ol>
+     *
+     * <p>The success path never touches the entry's {@code state}, {@code result} or {@code
+     * completedAt} — {@code withReplay} carries them through — never moves the replay-lease
+     * exhaustion/quarantine counters, preserves {@code claimId} (a later claim mints a fresh one)
+     * and clears the owner token, so the original owner's {@code completeReplay} returns {@code
+     * false} and its {@code renewReplayLease} returns empty.</p>
+     *
+     * @return the post-abort entry, with replay {@code ABORTED}
+     * @throws AuditEntryNotFoundException when no such entry exists
+     * @throws ReplayConflictException when the claim is stale, not live or already expired
+     */
+    public AuditEntry abortReplay(String id, String claimId, String reason) {
+        synchronized (lock) {
+            JournalRecord record = id == null ? null : entries.get(id);
+            if (record == null) {
+                throw new AuditEntryNotFoundException(id);
+            }
+            AuditEntry base = record.base;
+            ReplayRecord current = record.replay;
+            if (current != null && current.state() == ReplayState.ABORTED
+                    && claimId != null && claimId.equals(current.claimId())) {
+                // Idempotent repeat: one abort row per successful abort, never two.
+                return base;
+            }
+            if (claimId == null || claimId.isBlank() || current == null
+                    || !claimId.equals(current.claimId())) {
+                throw new ReplayConflictException(id,
+                        "replay abort requires the current replay claimId");
+            }
+            if (current.state() != ReplayState.IN_PROGRESS) {
+                throw new ReplayConflictException(id, "entry has no live replay claim to abort");
+            }
+            Instant now = Instant.now(clock);
+            if (current.leaseExpiresAt() == null || !current.leaseExpiresAt().isAfter(now)) {
+                throw new ReplayConflictException(id, "replay claim lease expired at "
+                        + current.leaseExpiresAt() + "; the reaper owns it");
+            }
+            String note = reason == null || reason.isBlank()
+                    ? "replay aborted" : "replay aborted: " + reason;
+            ReplayRecord aborted = new ReplayRecord(ReplayState.ABORTED, current.replayedAt(),
+                    boundedDetail(ReplayState.FAILED, note), null, null, current.claimId());
+            record.replayOwnerToken = null;
+            record.replay = aborted;
+            record.base = withReplay(base, aborted);
+            recordAbort(base.id(), base.operation(), current.claimId(), reason, now);
+            return record.base;
         }
     }
 

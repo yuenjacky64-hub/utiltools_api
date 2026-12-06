@@ -3,19 +3,23 @@ package com.example.utiltools.audit.controller;
 import com.example.utiltools.audit.dto.JournalReapResponse;
 import com.example.utiltools.audit.dto.JournalVerifyResponse;
 import com.example.utiltools.audit.dto.QuarantineStatusResponse;
+import com.example.utiltools.audit.dto.AuditReplayAbortRequest;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
+import com.example.utiltools.audit.model.ReplayAbortRecord;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.audit.service.AuditReplayService;
 import com.example.utiltools.common.ApiResponse;
 import com.example.utiltools.common.AuditEntryNotFoundException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -30,6 +34,10 @@ import java.util.List;
         + "replay renews its own claim under the journal lock every "
         + "utiltools.audit.replay-heartbeat-seconds, so a long invocation outlives the lease instead of "
         + "losing it; renewal is owner-fenced and never exposes the owner token. "
+        + "POST /entries/{id}/replay/abort is the operator control that ends a wedged live claim: it "
+        + "fences on the non-secret per-claim claimId, records ABORTED (a claim outcome, never an entry "
+        + "state), leaves the entry SUCCEEDED and replayable, and appends one bounded row to the "
+        + "payload-free abort log readable at GET /replay-aborts. "
         + "POST /reaps runs one bounded manual reap pass (with dry-run preview and single-entry manual "
         + "reclaim) under the same lock as the scheduled reaper")
 public class AuditController {
@@ -130,6 +138,46 @@ public class AuditController {
             @RequestParam(value = "limit", required = false, defaultValue = "50") int limit,
             @RequestParam(value = "reason", required = false) ReapReason reason) {
         return ApiResponse.success(journal.reapLog(limit, reason), "Reap tombstones retrieved successfully");
+    }
+
+    @PostMapping("/entries/{id}/replay/abort")
+    @Operation(summary = "Abort a live replay claim",
+               description = """
+                       Operator control that ends an in-flight replay claim immediately instead of
+                       waiting for its lease to lapse. The body carries the non-secret `claimId` of the
+                       claim being aborted (required, at most 64 characters — a generation token, not an
+                       authentication secret) and an optional `reason` (at most 200 characters). Abort,
+                       completion, heartbeat renewal, reaping and eviction serialize under the journal
+                       lock, so exactly one of them wins: after a successful abort the owning replay's
+                       completion is rejected, its heartbeat renewal returns empty and its request
+                       answers 409 REPLAY_CONFLICT, so ABORTED can never be overwritten by VERIFIED or
+                       MISMATCH. ABORTED is a claim outcome, not an entry state: the entry stays
+                       SUCCEEDED with its original result and completedAt untouched, the replay-lease
+                       exhaustion/quarantine counters do not move, and the entry remains replayable
+                       under a fresh claimId. Repeating the same abort with the current `claimId` is
+                       idempotent (200, no new abort row). Answers 400 VALIDATION_ERROR for a blank
+                       claimId or an oversized reason, 404 NOT_FOUND for an unknown entry and 409
+                       REPLAY_CONFLICT for no live claim, a stale claimId or a terminal replay, with no
+                       mutation on any refusal. Success appends exactly one bounded, payload-free row to
+                       GET /replay-aborts; no request, result, owner token, lease deadline or retry
+                       deadline is returned.""")
+    public ApiResponse<AuditEntry> abortReplay(@PathVariable String id,
+                                               @Valid @RequestBody AuditReplayAbortRequest request) {
+        return ApiResponse.success(replayService.abort(id, request.claimId(), request.reason()),
+                "Replay claim aborted");
+    }
+
+    @GetMapping("/replay-aborts")
+    @Operation(summary = "List operator replay aborts",
+               description = "Returns the newest operator-abort rows first, bounded: `limit` (default 50) is "
+                   + "clamped to utiltools.audit.max-entries, and the underlying abort log keeps at most "
+                   + "utiltools.audit.max-entries rows with oldest-first eviction. Each row is payload-free — "
+                   + "status ABORTED, entryId, operation, claimId, a bounded operator reason and abortedAt "
+                   + "only: no stored request, result, owner token, lease deadline or retry deadline. "
+                   + "Read-only — no claim is aborted, completed, renewed or reaped by reading the log.")
+    public ApiResponse<List<ReplayAbortRecord>> replayAborts(
+            @RequestParam(value = "limit", required = false, defaultValue = "50") int limit) {
+        return ApiResponse.success(journal.abortLog(limit), "Replay abort rows retrieved successfully");
     }
 
     @GetMapping("/quarantine-status")
