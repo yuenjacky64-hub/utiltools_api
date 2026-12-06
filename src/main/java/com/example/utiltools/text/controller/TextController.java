@@ -20,6 +20,8 @@ import com.example.utiltools.text.dto.TextTransformRequest;
 import com.example.utiltools.text.dto.TextTransformResponse;
 import com.example.utiltools.text.dto.TextTruncateRequest;
 import com.example.utiltools.text.dto.TextTruncateResponse;
+import com.example.utiltools.text.dto.TextWrapRequest;
+import com.example.utiltools.text.dto.TextWrapResponse;
 import com.example.utiltools.text.dto.TextWordFrequencyRequest;
 import com.example.utiltools.text.dto.TextWordFrequencyResponse;
 import io.swagger.v3.oas.annotations.Operation;
@@ -166,5 +168,21 @@ public class TextController {
                     + "TEXT_REGEX_MATCHES and can be replayed.")
     public ApiResponse<TextMatchResponse> matches(@Valid @RequestBody TextMatchRequest request) {
         return ApiResponse.success(auditedOperations.matches(request), "Text matches extracted successfully");
+    }
+
+    @PostMapping("/wrap")
+    @Operation(summary = "Wrap text into fixed-width lines",
+            description = "Reflows text into lines of at most maxLineLength code points. Only Character.isWhitespace code "
+                    + "points separate words: a run of them collapses to a single U+0020 between two words on the same line, "
+                    + "output lines are joined with a single U+000A, and leading or trailing whitespace is dropped, so an "
+                    + "already-wrapped text is a fixed point. A word longer than maxLineLength stays intact on a line of its "
+                    + "own when breakLongWords is absent or false; when it is true the word is hard-chunked at code-point "
+                    + "boundaries without ever splitting a surrogate pair, and it never shares a line with a preceding word. "
+                    + "The response reports result, lineCount (at least 1), longestLineLength and changed. text is at most "
+                    + "1000000 code points and maxLineLength must be 1..1000000 (400 VALIDATION_ERROR otherwise); a wrapped "
+                    + "result over 1000000 code points returns 400 BAD_REQUEST. Every call is journalled as TEXT_WRAP and can "
+                    + "be replayed.")
+    public ApiResponse<TextWrapResponse> wrap(@Valid @RequestBody TextWrapRequest request) {
+        return ApiResponse.success(auditedOperations.wrap(request), "Text wrapped successfully");
     }
 }

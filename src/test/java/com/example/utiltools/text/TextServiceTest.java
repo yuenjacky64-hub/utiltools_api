@@ -19,6 +19,8 @@ import com.example.utiltools.text.dto.TextTruncateRequest;
 import com.example.utiltools.text.dto.TextTruncateResponse;
 import com.example.utiltools.text.dto.TextWordFrequencyRequest;
 import com.example.utiltools.text.dto.TextWordFrequencyResponse;
+import com.example.utiltools.text.dto.TextWrapRequest;
+import com.example.utiltools.text.dto.TextWrapResponse;
 import com.example.utiltools.text.dto.TokenizerScheme;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import com.example.utiltools.text.service.TextService;
@@ -1319,5 +1321,138 @@ class TextServiceTest {
         assertThat(atBudget.added().size() + atBudget.removed().size() + atBudget.changed().size())
                 .as("in-bound diffs just under MAX_TEXT_DIFF_CHANGES are still reported")
                 .isEqualTo(999);
+    }
+
+    @Test
+    @DisplayName("wrap - greedy fill never exceeds maxLineLength code points and is a pure function")
+    void shouldWrapGreedilyAtMaxLineLength() {
+        TextWrapResponse response = service.wrap(new TextWrapRequest(
+                "the quick brown fox jumps over the lazy dog", 11, null));
+
+        // 11-code-point budget: "the quick" (9) is filled greedily, "brown fox" (9) next.
+        assertThat(response.result()).isEqualTo("the quick\nbrown fox\njumps over\nthe lazy\ndog");
+        assertThat(response.lineCount()).isEqualTo(5);
+        assertThat(response.longestLineLength()).isEqualTo(10);
+        assertThat(response.changed()).isTrue();
+        assertThat(response.length()).isEqualTo(response.result().codePointCount(0, response.result().length()));
+
+        // A word that exactly fills the budget is not split, and an already-wrapped text is a fixed
+        // point: same input, same output, changed == false.
+        TextWrapRequest exact = new TextWrapRequest("hello world", 11, null);
+        assertThat(service.wrap(exact).result()).isEqualTo("hello world");
+        assertThat(service.wrap(exact).changed()).isFalse();
+        assertThat(service.wrap(exact)).isEqualTo(service.wrap(exact));
+    }
+
+    @Test
+    @DisplayName("wrap - separator runs collapse to one U+0020 and lines join with U+000A (REQ-02, DOD-05)")
+    void shouldCollapseWhitespaceRunsToSingleSpace() {
+        TextWrapResponse response = service.wrap(new TextWrapRequest("  alpha \t\t beta \n\n gamma  ", 100, false));
+
+        // Leading/trailing whitespace is dropped and every run becomes one space on one line.
+        assertThat(response.result()).isEqualTo("alpha beta gamma");
+        assertThat(response.lineCount()).isEqualTo(1);
+        assertThat(response.longestLineLength()).isEqualTo(16);
+        assertThat(response.changed()).isTrue();
+
+        // U+00A0 and U+2007 are not Character.isWhitespace: they stay inside a token and never break.
+        // The eight-code-point token is overlong at width 3, yet it is emitted whole on one line,
+        // because neither no-break space is a separator.
+        String noBreak = "aa\u00A0bb\u2007cc";
+        TextWrapResponse unbroken = service.wrap(new TextWrapRequest(noBreak, 3, false));
+        assertThat(unbroken.result()).isEqualTo(noBreak);
+        assertThat(unbroken.changed()).isFalse();
+        assertThat(unbroken.lineCount()).isEqualTo(1);
+        assertThat(unbroken.longestLineLength()).isEqualTo(8);
+
+        // With room for the whole token and chunking allowed, there is still no break opportunity.
+        TextWrapResponse exactFit = service.wrap(new TextWrapRequest(noBreak, 8, true));
+        assertThat(exactFit.result()).isEqualTo(noBreak);
+        assertThat(exactFit.changed()).isFalse();
+        assertThat(exactFit.lineCount()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("wrap - breakLongWords=false keeps an overlong word intact on its own line (REQ-02, DOD-02)")
+    void shouldKeepOverlongWordIntactWhenBreakLongWordsFalse() {
+        String text = "hi abcdefghijkl";
+        // Absent and explicit false behave identically: the 12-code-point token stays whole.
+        assertThat(service.wrap(new TextWrapRequest(text, 5, null)).result())
+                .isEqualTo("hi\nabcdefghijkl");
+        TextWrapResponse response = service.wrap(new TextWrapRequest(text, 5, false));
+        assertThat(response.result()).isEqualTo("hi\nabcdefghijkl");
+        assertThat(response.lineCount()).isEqualTo(2);
+        assertThat(response.longestLineLength()).isEqualTo(12);
+        assertThat(response.changed()).isTrue();
+    }
+
+    @Test
+    @DisplayName("wrap - breakLongWords=true chunks at code-point boundaries, never splitting a surrogate pair (DOD-02)")
+    void shouldChunkOverlongWordWithoutSplittingAstralPairs() {
+        String astral = "\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00";
+        // Three supplementary code points (six chars) at a one-code-point budget: three lines.
+        TextWrapResponse one = service.wrap(new TextWrapRequest(astral, 1, true));
+        assertThat(one.result()).isEqualTo("\uD83D\uDE00\n\uD83D\uDE00\n\uD83D\uDE00");
+        assertThat(one.lineCount()).isEqualTo(3);
+        assertThat(one.longestLineLength()).isEqualTo(1);
+        assertThat(one.length()).isEqualTo(5);
+
+        // Two code points per line: one line of two code points (four chars) plus the remainder.
+        TextWrapResponse two = service.wrap(new TextWrapRequest(astral, 2, true));
+        assertThat(two.result()).isEqualTo("\uD83D\uDE00\uD83D\uDE00\n\uD83D\uDE00");
+        assertThat(two.lineCount()).isEqualTo(2);
+        assertThat(two.longestLineLength()).isEqualTo(2);
+
+        // Every emitted line stays inside the budget and no line holds a lone surrogate.
+        for (String line : two.result().split("\n", -1)) {
+            assertThat(line.codePointCount(0, line.length())).isLessThanOrEqualTo(2);
+            assertThat(Character.isHighSurrogate(line.charAt(line.length() - 1))).isFalse();
+        }
+
+        // An overlong token never shares a line with the preceding word, and mixing stays bounded.
+        TextWrapResponse mixed = service.wrap(new TextWrapRequest("ab abcdefg cd", 4, true));
+        assertThat(mixed.result()).isEqualTo("ab\nabcd\nefg\ncd");
+        assertThat(mixed.lineCount()).isEqualTo(4);
+        assertThat(mixed.longestLineLength()).isEqualTo(4);
+    }
+
+    @Test
+    @DisplayName("wrap - out-of-contract input and oversized results are rejected by the service (REQ-02)")
+    void shouldRejectInvalidWrapRequestsAndOversizedResult() {
+        // Ordered guards: blank text, then the code-point text bound, then the width bound.
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("   ", 10, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must not be blank");
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest(null, 10, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must not be blank");
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("a".repeat(1_000_001), 10, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must be at most 1000000 code points");
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("abc", 0, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxLineLength must be 1..1000000");
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("abc", -1, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxLineLength must be 1..1000000");
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("abc", 1_000_001, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxLineLength must be 1..1000000");
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("abc", null, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxLineLength must be 1..1000000");
+
+        // The in-bound text budget alone is not enough: chunking at width 1 projects 1,000,001 code
+        // points and trips the result bound before the builder would cross it.
+        assertThatThrownBy(() -> service.wrap(new TextWrapRequest("a".repeat(500_001), 1, true)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("wrapped result exceeds 1000000 characters");
+
+        // Just under the result bound is served: 499,999 code points fit into 1,000,000 with wide
+        // lines, and the boundary case of exactly 1,000,000 code points is accepted.
+        TextWrapResponse atBound = service.wrap(new TextWrapRequest("a".repeat(1_000_000), 1_000_000, false));
+        assertThat(atBound.lineCount()).isEqualTo(1);
+        assertThat(atBound.length()).isEqualTo(1_000_000);
+        assertThat(atBound.changed()).isFalse();
     }
 }

@@ -20,6 +20,8 @@ import com.example.utiltools.text.dto.TextTransformRequest;
 import com.example.utiltools.text.dto.TextTransformResponse;
 import com.example.utiltools.text.dto.TextTruncateRequest;
 import com.example.utiltools.text.dto.TextTruncateResponse;
+import com.example.utiltools.text.dto.TextWrapRequest;
+import com.example.utiltools.text.dto.TextWrapResponse;
 import com.example.utiltools.text.dto.TokenizerScheme;
 import com.example.utiltools.text.dto.TextWordFrequencyRequest;
 import com.example.utiltools.text.dto.TextWordFrequencyResponse;
@@ -94,6 +96,12 @@ public class TextService {
 
     /** REQ-03: the documented {@code text} budget for {@link #truncate(TextTruncateRequest)}, in code points. */
     public static final int MAX_TRUNCATE_CODE_POINTS = 1_000_000;
+
+    /** REQ-01: the documented {@code text} budget for {@link #wrap(TextWrapRequest)}, in code points. */
+    public static final int MAX_WRAP_CODE_POINTS = 1_000_000;
+
+    /** REQ-01: the documented upper bound of {@code maxLineLength} for {@link #wrap(TextWrapRequest)}. */
+    public static final int MAX_WRAP_LINE_LENGTH = 1_000_000;
 
     private static final String ALLOWED_ACTIONS = "ENCODE, DECODE";
 
@@ -1235,6 +1243,127 @@ public class TextService {
             cut--;
         }
         return cut > 0 ? cut : available;
+    }
+
+    /**
+     * Reflows {@code text} into lines of at most {@code maxLineLength} <em>code points</em>.
+     *
+     * <p>{@link Character#isWhitespace(int)} code points are the only separators: a run of them
+     * collapses to a single U+0020 between two words on the same line, output lines are joined with
+     * a single U+000A, and a text that begins or ends with whitespace loses it. U+00A0 and U+2007 are
+     * not {@code isWhitespace}, so they stay inside a token and never break a line.</p>
+     *
+     * <p>A token longer than {@code maxLineLength} is emitted intact on a line of its own when
+     * {@code breakLongWords} is false; when it is true the token is hard-chunked at code-point
+     * boundaries (never inside a surrogate pair) and never shares a line with a preceding word. The
+     * result is bounded at {@link #MAX_RESULT_CHARS} code points, checked before every append.</p>
+     *
+     * <p>Pure and deterministic: nothing here reads a clock, a locale, a regex engine or a random
+     * source, so a journalled result always replays exactly.</p>
+     */
+    public TextWrapResponse wrap(TextWrapRequest request) {
+        String text = request.text();
+        // Ordered guards first: an out-of-contract text is refused before its code-point array is
+        // allocated, so a caller that bypasses bean validation cannot allocate past the bound.
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("text must not be blank");
+        }
+        if (text.codePointCount(0, text.length()) > MAX_WRAP_CODE_POINTS) {
+            throw new IllegalArgumentException("text must be at most 1000000 code points");
+        }
+        Integer requestedLineLength = request.maxLineLength();
+        if (requestedLineLength == null || requestedLineLength < 1 || requestedLineLength > MAX_WRAP_LINE_LENGTH) {
+            throw new IllegalArgumentException("maxLineLength must be 1..1000000");
+        }
+        int maxLineLength = requestedLineLength;
+        // A nullable Boolean is never unboxed blindly: absent or null means "keep long words intact".
+        boolean breakLongWords = Boolean.TRUE.equals(request.breakLongWords());
+
+        int[] codePoints = text.codePoints().toArray();
+        StringBuilder result = new StringBuilder();
+        long built = 0;
+        int currentLineLength = 0;
+        int lineCount = 0;
+        int longestLineLength = 0;
+
+        int index = 0;
+        while (index < codePoints.length) {
+            while (index < codePoints.length && Character.isWhitespace(codePoints[index])) {
+                index++;
+            }
+            if (index >= codePoints.length) {
+                break;
+            }
+            int tokenStart = index;
+            while (index < codePoints.length && !Character.isWhitespace(codePoints[index])) {
+                index++;
+            }
+            int tokenLength = index - tokenStart;
+            boolean overlong = tokenLength > maxLineLength;
+
+            if (currentLineLength > 0) {
+                boolean fits = !(breakLongWords && overlong)
+                        && currentLineLength + 1 + tokenLength <= maxLineLength;
+                if (fits) {
+                    built = appendWord(result, built, codePoints, tokenStart, tokenLength);
+                    currentLineLength += 1 + tokenLength;
+                    continue;
+                }
+                // The token does not fit: close the current line, then let the token open the next
+                // one, so an overlong token never shares a line with a preceding word.
+                lineCount++;
+                longestLineLength = Math.max(longestLineLength, currentLineLength);
+                currentLineLength = 0;
+            }
+
+            if (breakLongWords && overlong) {
+                int offset = tokenStart;
+                int remaining = tokenLength;
+                while (remaining > 0) {
+                    int chunk = Math.min(remaining, maxLineLength);
+                    built = appendLine(result, built, codePoints, offset, chunk);
+                    currentLineLength = chunk;
+                    offset += chunk;
+                    remaining -= chunk;
+                    if (remaining > 0) {
+                        lineCount++;
+                        longestLineLength = Math.max(longestLineLength, currentLineLength);
+                        currentLineLength = 0;
+                    }
+                }
+            } else {
+                built = appendLine(result, built, codePoints, tokenStart, tokenLength);
+                currentLineLength = tokenLength;
+            }
+        }
+        if (currentLineLength > 0) {
+            lineCount++;
+            longestLineLength = Math.max(longestLineLength, currentLineLength);
+        }
+
+        String wrapped = result.toString();
+        return new TextWrapResponse(wrapped, lineCount, longestLineLength,
+                !wrapped.equals(text), wrapped.codePointCount(0, wrapped.length()));
+    }
+
+    private static long appendLine(StringBuilder result, long built, int[] codePoints, int start, int length) {
+        long separator = built == 0 ? 0 : 1;
+        if (built + separator + length > MAX_RESULT_CHARS) {
+            throw new IllegalArgumentException("wrapped result exceeds 1000000 characters");
+        }
+        if (separator == 1) {
+            result.append('\n');
+        }
+        result.append(new String(codePoints, start, length));
+        return built + separator + length;
+    }
+
+    private static long appendWord(StringBuilder result, long built, int[] codePoints, int start, int length) {
+        if (built + 1 + length > MAX_RESULT_CHARS) {
+            throw new IllegalArgumentException("wrapped result exceeds 1000000 characters");
+        }
+        result.append(' ').append(new String(codePoints, start, length));
+        return built + 1 + length;
     }
 
     /** Maximal runs of {@link Character#isLetterOrDigit(int)} code points. */
