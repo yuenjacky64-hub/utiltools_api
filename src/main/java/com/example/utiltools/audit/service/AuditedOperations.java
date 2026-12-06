@@ -10,6 +10,8 @@ import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
+import com.example.utiltools.crypto.dto.ChecksumRequest;
+import com.example.utiltools.crypto.dto.ChecksumResponse;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
@@ -198,6 +200,10 @@ public class AuditedOperations {
         return record(OperationType.CRYPTO_HEX, request, () -> cryptoService.hex(request));
     }
 
+    public ChecksumResponse checksum(ChecksumRequest request) {
+        return record(OperationType.CRYPTO_CHECKSUM, request, () -> cryptoService.checksum(request));
+    }
+
     public UrlResponse url(UrlRequest request) {
         return record(OperationType.CRYPTO_URL, request, () -> cryptoService.url(request));
     }
@@ -345,6 +351,7 @@ public class AuditedOperations {
             case CRYPTO_BASE32 -> cryptoService.base32((Base32Request) request);
             case CRYPTO_BASE58 -> cryptoService.base58((Base58Request) request);
             case CRYPTO_HEX -> cryptoService.hex((HexRequest) request);
+            case CRYPTO_CHECKSUM -> cryptoService.checksum((ChecksumRequest) request);
             case CRYPTO_URL -> cryptoService.url((UrlRequest) request);
             case CRYPTO_URL_PARSE -> cryptoService.parseUrl((UrlParseRequest) request);
             case CRYPTO_UUID -> cryptoService.generateUuids(intOf(request, "count"), booleanOf(request, "compact"),

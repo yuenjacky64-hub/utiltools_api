@@ -6,6 +6,8 @@ import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
+import com.example.utiltools.crypto.dto.ChecksumRequest;
+import com.example.utiltools.crypto.dto.ChecksumResponse;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.HexRequest;
@@ -48,6 +50,10 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.Adler32;
+import java.util.zip.CRC32;
+import java.util.zip.CRC32C;
+import java.util.zip.Checksum;
 
 @Service
 public class CryptoService {
@@ -77,6 +83,7 @@ public class CryptoService {
     private static final int CRYPTO_MAX_CONTENT_LENGTH = 8192;
     private static final int BASE58_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int HEX_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
+    private static final int CHECKSUM_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int[] BASE58_INDEX = new int[128];
 
     static {
@@ -488,6 +495,63 @@ public class CryptoService {
             throw new IllegalArgumentException("content contains a non-hexadecimal character: " + ch);
         }
         return value;
+    }
+
+    /**
+     * Fast non-cryptographic checksum over the UTF-8 bytes of {@code content}: {@code CRC32} (IEEE 802.3),
+     * {@code CRC32C} (Castagnoli) or {@code ADLER32} (zlib). The algorithm is matched case-insensitively and
+     * never trimmed, so {@code " crc32 "} is rejected exactly like the whitespace-strict
+     * {@code @Pattern} on {@link ChecksumRequest}. Content is capped at {@value #CHECKSUM_MAX_CONTENT_LENGTH}
+     * characters by this guard as well as by {@code @Size(max = 8192)} on the DTO, so a direct caller — and
+     * replay, which re-enters this method — cannot compute over an over-cap payload.
+     *
+     * <p>Both outputs come from one 32-bit value, so {@code value == Long.parseLong(checksum, 16)} always
+     * holds: {@code java.util.zip.CRC32#getValue}, {@code CRC32C#getValue} and {@code Adler32#getValue}
+     * already return the unsigned 32-bit result widened to {@code long}. Content whose UTF-16 form carries an
+     * unpaired surrogate is not rejected — {@link String#getBytes(java.nio.charset.Charset)} substitutes
+     * {@code '?'} (0x3F), the same posture as the sibling {@code hex} / {@code base64} codecs.
+     *
+     * <p>This method is a pure function of {@code (algorithm, content)} — no clock, no randomness, no static
+     * mutable state — which is precisely what makes a {@code CRYPTO_CHECKSUM} journal entry replayable.
+     */
+    public ChecksumResponse checksum(ChecksumRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        if (request.algorithm() == null || request.algorithm().isBlank()) {
+            throw new IllegalArgumentException("algorithm is required");
+        }
+        if (request.content() == null) {
+            throw new IllegalArgumentException("content is required");
+        }
+        if (request.content().length() > CHECKSUM_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + CHECKSUM_MAX_CONTENT_LENGTH + " characters");
+        }
+
+        String normalized = request.algorithm().toUpperCase(Locale.ROOT);
+        Checksum engine = switch (normalized) {
+            case "CRC32" -> new CRC32();
+            case "CRC32C" -> new CRC32C();
+            case "ADLER32" -> new Adler32();
+            default -> throw new IllegalArgumentException(
+                    "algorithm must be one of CRC32, CRC32C or ADLER32, got: " + request.algorithm());
+        };
+
+        byte[] bytes = request.content().getBytes(StandardCharsets.UTF_8);
+        engine.update(bytes, 0, bytes.length);
+        long value = engine.getValue();
+        return new ChecksumResponse(normalized, formatChecksum(value), value);
+    }
+
+    /** Exactly eight uppercase hex digits, most-significant first, so leading zeros survive. */
+    private static String formatChecksum(long value) {
+        char[] digits = new char[8];
+        for (int i = 7; i >= 0; i--) {
+            digits[i] = HEX_DIGITS[(int) (value & 0x0F)];
+            value >>>= 4;
+        }
+        return new String(digits);
     }
 
     public UrlResponse url(UrlRequest request) {

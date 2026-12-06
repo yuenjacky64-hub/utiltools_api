@@ -1424,4 +1424,122 @@ class CryptoControllerTest {
         assertThat(listing).doesNotContain(JWT_KNOWN_TOKEN);
         assertThat(listing).doesNotContain(JWT_KNOWN_SIGNATURE);
     }
+
+    // --- POST /api/v1/utils/crypto/checksum (UTILTOOLS-157) -----------------------------------
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/checksum - returns hex plus decimal for all three algorithms")
+    void shouldReturnChecksumForEachAlgorithm() throws Exception {
+        record Vector(String sent, String algorithm, String checksum, long value) {}
+        List<Vector> vectors = List.of(
+                new Vector("CRC32", "CRC32", "CBF43926", 3421780262L),
+                new Vector("crc32", "CRC32", "CBF43926", 3421780262L),
+                new Vector("Crc32c", "CRC32C", "E3069283", 3808858755L),
+                new Vector("adler32", "ADLER32", "091E01DE", 152961502L));
+
+        for (Vector vector : vectors) {
+            String body = mockMvc.perform(post("/api/v1/utils/crypto/checksum")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    Map.of("algorithm", vector.sent(), "content", "123456789"))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.data.algorithm").value(vector.algorithm()))
+                    .andExpect(jsonPath("$.data.checksum").value(vector.checksum()))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            JsonNode data = objectMapper.readTree(body).path("data");
+            assertThat(data.path("checksum").asText()).hasSize(8);
+            assertThat(data.path("value").asLong()).isEqualTo(vector.value());
+            assertThat(Long.parseLong(data.path("checksum").asText(), 16)).isEqualTo(data.path("value").asLong());
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/checksum - rejects blank, oversized and malformed requests")
+    void shouldRejectInvalidChecksumRequests() throws Exception {
+        // Blank content, malformed algorithm and a missing algorithm all fail Bean Validation, so no
+        // CRYPTO_CHECKSUM entry is journalled for the rejected calls.
+        for (String payload : List.of(
+                "{\"algorithm\": \"CRC32\", \"content\": \"   \"}",
+                "{\"algorithm\": \"CRC32\", \"content\": \"\"}",
+                "{\"algorithm\": \"SHA256\", \"content\": \"123456789\"}",
+                "{\"algorithm\": \" crc32 \", \"content\": \"123456789\"}",
+                "{\"content\": \"123456789\"}")) {
+            mockMvc.perform(post("/api/v1/utils/crypto/checksum")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(payload))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+
+        long before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_CHECKSUM)
+                .count();
+
+        // Over-cap (8193) content is rejected before AuditedOperations runs.
+        mockMvc.perform(post("/api/v1/utils/crypto/checksum")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "CRC32", "content", "a".repeat(8193)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        assertThat(journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_CHECKSUM)
+                .count()).isEqualTo(before);
+
+        // At-cap (8192) content is accepted and checksums over the full payload.
+        mockMvc.perform(post("/api/v1/utils/crypto/checksum")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "CRC32C", "content", "a".repeat(8192)))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("CRC32C"))
+                .andExpect(jsonPath("$.data.checksum").isNotEmpty());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/checksum - journals a CRYPTO_CHECKSUM entry that replays VERIFIED")
+    void shouldJournalAndReplayChecksum() throws Exception {
+        Set<String> before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_CHECKSUM)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+
+        mockMvc.perform(post("/api/v1/utils/crypto/checksum")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"algorithm": "Adler32", "content": "123456789"}
+                                """))
+                .andExpect(status().isOk());
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_CHECKSUM)
+                .filter(e -> !before.contains(e.id()))
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.result().path("algorithm").asText()).isEqualTo("ADLER32");
+        assertThat(entry.result().path("checksum").asText()).isEqualTo("091E01DE");
+        assertThat(entry.result().path("value").asLong()).isEqualTo(152961502L);
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("replay").path("state").asText()).isEqualTo(ReplayState.VERIFIED.name());
+        assertThat(replayed.path("result").path("algorithm").asText()).isEqualTo("ADLER32");
+        assertThat(replayed.path("result").path("checksum").asText()).isEqualTo("091E01DE");
+        assertThat(replayed.path("result").path("value").asLong()).isEqualTo(152961502L);
+    }
 }
