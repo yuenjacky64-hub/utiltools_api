@@ -3138,7 +3138,11 @@ and the next submission is dispatched. The reaper never waits on the call — re
 
 - `POST /api/v1/utils/contact/submissions` admits a submission with `202`; `409`
   `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the
-  pool is saturated.
+  pool is saturated, and `429` `CONTACT_QUOTA_EXCEEDED` (details: bounded `limit` /
+  `activeSubmissions` integers) when the caller already holds
+  `utiltools.contact.max-active-submissions-per-client` non-terminal submissions. Queued attempts
+  wait on per-client FIFO lanes that a single daemon dispatcher serves round-robin, keeping at most
+  `worker-count` attempts in flight, so one caller's backlog cannot head-of-line-block another's.
 - `GET /api/v1/utils/contact/submissions` lists snapshots newest first (optional `limit`, default `20`,
   clamped to `1..100`); `GET .../submissions/{id}` fetches one snapshot, `404`
   `CONTACT_SUBMISSION_NOT_FOUND` for unknown ids.
@@ -3174,6 +3178,7 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.retry-backoff-base-ms` / `-max-ms` | `1000` / `60000` | Capped exponential backoff for the automatic re-queue of a retryable `FAILED` attempt |
 | `utiltools.contact.retry-scan-interval-ms` | `1000` | Delay between automatic-retry scan passes; the scanner only ever scans `FAILED` rows, never `DEAD_LETTERED` |
 | `utiltools.contact.max-redrives` | `3` | Per-submission operator redrive budget from `DEAD_LETTERED`. `0` disables redrive entirely; negative values fail startup |
+| `utiltools.contact.max-active-submissions-per-client` | `20` | Per-client ceiling on non-terminal (`QUEUED`/`DISPATCHING`) contact submissions; a caller over it gets `429` `CONTACT_QUOTA_EXCEEDED`; must be positive (startup fails otherwise) |
 
 ---
 

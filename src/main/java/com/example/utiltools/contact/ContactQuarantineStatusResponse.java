@@ -12,6 +12,9 @@ package com.example.utiltools.contact;
  * {@code pendingCount} counts the {@code QUEUED} and {@code DISPATCHING} rows, and
  * {@code pendingDispatchGate} is the {@code workerCount + queueCapacity} admission gate those rows
  * are bounded by. {@code retainedSubmissionCount} is the registry size that denominates the counts.
+ * {@code maxActiveSubmissionsPerClient} is the effective
+ * {@code utiltools.contact.max-active-submissions-per-client} per-client admission quota (REQ-05),
+ * readable next to the counts it bounds without any submission, counter or journal row changing.
  *
  * <p>The body is counts only: no submission id, name, email, message, attempt or lease deadline is
  * carried here and no journal entry is opened for it, so the projection cannot widen the exposure
@@ -23,5 +26,6 @@ public record ContactQuarantineStatusResponse(
         int redriveExhaustedCount,
         int pendingCount,
         int pendingDispatchGate,
-        int retainedSubmissionCount) {
+        int retainedSubmissionCount,
+        int maxActiveSubmissionsPerClient) {
 }

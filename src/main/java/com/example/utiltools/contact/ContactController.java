@@ -1,6 +1,8 @@
 package com.example.utiltools.contact;
 
 import com.example.utiltools.common.ApiResponse;
+import com.example.utiltools.ratelimit.ClientKeyResolver;
+import com.example.utiltools.ratelimit.RateLimitProperties;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
@@ -20,6 +22,7 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 import jakarta.validation.Valid;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.List;
 
 /**
@@ -38,10 +41,12 @@ import java.util.List;
 public class ContactController {
 
     private final ContactSubmissionService service;
+    private final RateLimitProperties rateLimitProperties;
 
     @Autowired
-    public ContactController(ContactSubmissionService service) {
+    public ContactController(ContactSubmissionService service, RateLimitProperties rateLimitProperties) {
         this.service = service;
+        this.rateLimitProperties = rateLimitProperties;
     }
 
     @PostMapping
@@ -61,12 +66,19 @@ public class ContactController {
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
                             description = "CONTACT_QUEUE_FULL: no dispatch slot was reservable",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                            description = "CONTACT_QUOTA_EXCEEDED: the caller already holds "
+                                    + "utiltools.contact.max-active-submissions-per-client "
+                                    + "non-terminal submissions",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> submit(
-            @Valid @RequestBody ContactSubmissionRequest request) {
+            @Valid @RequestBody ContactSubmissionRequest request,
+            HttpServletRequest httpServletRequest) {
+        String clientKey = ClientKeyResolver.resolve(httpServletRequest, rateLimitProperties);
         return ResponseEntity.status(HttpStatus.ACCEPTED)
-                .body(ApiResponse.success(service.submit(request)));
+                .body(ApiResponse.success(service.submit(request, clientKey)));
     }
 
     @GetMapping
