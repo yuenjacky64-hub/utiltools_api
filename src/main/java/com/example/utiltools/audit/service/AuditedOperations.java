@@ -71,6 +71,8 @@ import com.example.utiltools.text.dto.TextDiffRequest;
 import com.example.utiltools.text.dto.TextDiffResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
+import com.example.utiltools.text.dto.TextMatchRequest;
+import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
 import com.example.utiltools.text.dto.TextReplaceRequest;
@@ -302,6 +304,10 @@ public class AuditedOperations {
         return record(OperationType.TEXT_DIFF, request, () -> textService.diff(request));
     }
 
+    public TextMatchResponse matches(TextMatchRequest request) {
+        return record(OperationType.TEXT_REGEX_MATCHES, request, () -> textService.matches(request));
+    }
+
     public TextTruncateResponse truncate(TextTruncateRequest request) {
         return record(OperationType.TEXT_TRUNCATE, request, () -> textService.truncate(request));
     }
@@ -355,6 +361,7 @@ public class AuditedOperations {
             case TEXT_WORD_FREQUENCY -> textService.wordFrequency((TextWordFrequencyRequest) request);
             case TEXT_SIMILARITY -> textService.similarity((TextSimilarityRequest) request);
             case TEXT_DIFF -> textService.diff((TextDiffRequest) request);
+            case TEXT_REGEX_MATCHES -> textService.matches((TextMatchRequest) request);
             // Asynchronous batch hashing is audit-only: a BATCH_HASH entry can never be replayed,
             // because there is no servlet-bound payload to re-run and the operation is
             // non-deterministic. Defence in depth: claimReplay refuses the same entries.

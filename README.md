@@ -184,6 +184,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/text/word-frequency` | Count `totalWords`, `distinctWords` and a bounded `topWords` list (`limit` defaults to `10`, `caseSensitive` defaults to `false`, optional `ignoreWords`) in deterministic count-desc/word-asc order, journalled as `TEXT_WORD_FREQUENCY` |
 | `POST` | `/api/v1/utils/text/similarity` | Compare two texts (`left`, `right`) with a code-point-aware Levenshtein distance (two-row DP), reporting `distance`, `maxLength`, `similarity` (`1 - distance/maxLength` rounded to 6 decimals), `identical` and the effective `caseSensitive` flag (defaults to `false`, folded with `Locale.ROOT`, so `Hello`/`hello` is identical); either input over 2000 code points is rejected with `400 BAD_REQUEST` before any matrix allocation, and the call is journalled as `TEXT_SIMILARITY`; the optional `tokenizer` (`letter` — the default, the project's `Character.isLetterOrDigit` run tokenizer whose runs are joined by one space — `digit`, `alphanum`, `whitespace` or `regex` with a `pattern` of 1..512 characters for the `regex` scheme only — a longer `pattern` with `tokenizer=regex` is a `400 VALIDATION_ERROR` from bean validation and is not journalled, while a `pattern` sent with any other tokenizer is ignored whatever its length) selects which tokens are compared, and the stored `tokenizer`/`pattern` are re-applied on replay |
 | `POST` | `/api/v1/utils/text/diff` | Report the token-level diff of `left` and `right`: `added` and `removed` `TextDiffDetail` lists (token plus half-open code-point span) and a `changed` map keyed by `path` (`line[L].token[T]`), with `summary`, `identical` and the effective `caseSensitive` flag; tokens come from the same `tokenizer` schemes as `similarity` (`letter` by default, `digit`, `alphanum`, `whitespace` or `regex` with an optional `pattern` of at most 512 characters and an optional `timeoutMs` that can only tighten the regex budget), each side is bounded at 2000 code points, the token-pair matrix at 1000000 cells and the reported changes at 1000, and the call is journalled as `TEXT_DIFF` |
+| `POST` | `/api/v1/utils/text/matches` | Report the matches of `pattern` in `text` without replacing anything: `matches` is a list of `{value, startCodePoint, endCodePoint}` with half-open **code-point** spans into the unmodified input, plus `totalMatches` (every non-empty match), `truncated` and the effective `caseSensitive` flag (`caseInsensitive` defaults to `false` and folds with Unicode case folding, not the ASCII-only `/replace` fold); at most `limit` matches are returned (`limit` defaults to `100`, `1..1000`), zero-width matches are skipped and never counted, the optional `timeoutMs` can only tighten the configured regex budget, and the call is journalled as `TEXT_REGEX_MATCHES` |
 | `POST` | `/api/v1/utils/jobs/hash` | Submit a bounded async batch-hash job; `202` with a job id, idempotent via `idempotencyKey` |
 | `GET` | `/api/v1/utils/jobs/{jobId}` | Poll job status: `QUEUED` / `RUNNING` / `CANCELLING` / `COMPLETED` / `FAILED` / `CANCELLED` |
 | `DELETE` | `/api/v1/utils/jobs/{jobId}` | Cancel a job: `QUEUED` → `CANCELLED` immediately, `RUNNING` → `CANCELLING` (`200`, idempotent, the worker stops at its next checkpoint); `409` `JOB_CANCELLATION_CONFLICT` for `COMPLETED`/`FAILED` |
@@ -1657,14 +1658,14 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All thirty-eight journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All thirty-nine journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `crypto/hash`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
-`text/diff` — are recorded in a **bounded
+`text/diff`, `text/matches` — are recorded in a **bounded
 in-memory journal** so a failed
 hash, JSON query, datetime conversion or text operation leaves a trace of what actually executed, and a retry
 can be verified against the original outcome without ever mutating the original entry.
@@ -2166,6 +2167,66 @@ journalled `TEXT_REPLACE` entry fails as `REGEX_TIMEOUT`. A pattern that exhaust
 carrying the configured `timeoutMs` — the caller text is never echoed back. The budget bounds the regex engine cooperatively (a bounded `charAt` cadence against the deadline); the
 route still sits behind the standard `/api/v1/utils/**` rate limit, so keep untrusted patterns simple.
 
+#### Matches
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/text/matches \
+  -H 'Content-Type: application/json' \
+  -d '{"text": "due 2026-12-31, also 2027-01-15", "pattern": "\\d{4}-\\d{2}-\\d{2}"}'
+```
+
+```json
+{
+  "success": true,
+  "message": "Text matches extracted successfully",
+  "data": {
+    "matches": [
+      { "value": "2026-12-31", "startCodePoint": 4, "endCodePoint": 14 },
+      { "value": "2027-01-15", "startCodePoint": 22, "endCodePoint": 32 }
+    ],
+    "totalMatches": 2,
+    "truncated": false,
+    "caseSensitive": true
+  },
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+`POST /api/v1/utils/text/matches` reports what a regex matches without replacing anything.
+
+| Request field | Type | Required | Default | Meaning |
+| :------------ | :--- | :------- | :------ | :------ |
+| `text` | string | yes | — | Input text, at most 100000 characters (`@NotBlank`, `@Size(max=100000)`). |
+| `pattern` | string | yes | — | Java regex, at most 512 characters (`@NotBlank`, `@Size(max=512)`). |
+| `caseInsensitive` | boolean | no | `false` | `true` matches with `CASE_INSENSITIVE` + `UNICODE_CASE`. |
+| `limit` | integer | no | `100` | Maximum reported matches, `1..1000`. Only the reported list is bounded, never the scan. |
+| `timeoutMs` | integer | no | configured ceiling | Regex budget in ms, `0..60000`; it can only **tighten** `utiltools.text.regex-timeout-ms`, never raise it. `0` means "use the configured ceiling". |
+
+| Response field | Type | Meaning |
+| :------------- | :--- | :------ |
+| `matches` | array | Up to `limit` `{value, startCodePoint, endCodePoint}` entries in input order. |
+| `totalMatches` | integer | Every non-empty match in the text, regardless of `limit`. |
+| `truncated` | boolean | `true` exactly when `totalMatches` exceeds the reported `matches` size. |
+| `caseSensitive` | boolean | The effective flag: `true` unless `caseInsensitive` was `true`. |
+
+- **Truncation.** `limit` bounds the *reported* list only: the scan always runs to the end of `text`, so
+  `limit = 1` over five matches answers one entry with `totalMatches = 5` and `truncated = true`.
+- **Half-open code-point offsets.** `startCodePoint` is inclusive and `endCodePoint` exclusive, counted in
+  Unicode **code points**, not `char`s. Slicing the original `text` by the span reproduces `value` exactly,
+  including text with supplementary (astral) characters, because the input is never folded or normalised first.
+- **Empty-match skipping.** Zero-width matches (`^`, `$`, `a*` over `"bbb"`, ...) are skipped before they are
+  counted: they never appear in `matches` and never inflate `totalMatches`. `a*` over `"bbb"` answers
+  `matches: []`, `totalMatches: 0`, `truncated: false`.
+- **Case folding differs from `/replace`.** `caseInsensitive: true` folds with Unicode case folding inside the
+  matcher (locale-independent, indices still address the original characters), whereas `text/replace` folds
+  ASCII letters only. The same pattern can therefore match more here than it would there.
+- **Budget and errors.** The scan is bounded cooperatively by the wall clock, exactly like `/replace`: a pattern
+  that exhausts the budget (for example `(a+)+$` against a long run of `a`s) answers `422` `REGEX_TIMEOUT`
+  with `details.timeoutMs` equal to the effective budget. A pattern that does not compile answers `400` with
+  `Invalid regex pattern ...`, and blank or oversized fields answer `400 VALIDATION_ERROR`. Both error bands are
+  journalled as `TEXT_REGEX_MATCHES` with `state = FAILED` (the validation rejection is not journalled, because it
+  is raised while Spring MVC resolves the `@Valid` argument).
+
 #### HTML entities
 
 ```bash
@@ -2281,7 +2342,7 @@ appears in `ignoreWords` (after the same case folding) is dropped before countin
 #### Journal & replay
 
 All four endpoints call `AuditedOperations`, so every call is recorded as `TEXT_TRANSFORM`,
-`TEXT_NORMALIZE`, `TEXT_STATS`, `TEXT_REPLACE` or `TEXT_HTML_ENTITIES` in `GET /api/v1/utils/audit/entries`, with the request (redacted like every other
+`TEXT_NORMALIZE`, `TEXT_STATS`, `TEXT_REPLACE`, `TEXT_HTML_ENTITIES`, `TEXT_SIMILARITY`, `TEXT_DIFF` or `TEXT_REGEX_MATCHES` in `GET /api/v1/utils/audit/entries`, with the request (redacted like every other
 operation) and the response. A replace that compiles and reaches `TextService` but then fails — invalid regex,
 an out-of-range `$n` group reference, or the output bound — is recorded as `TEXT_REPLACE` with `state = FAILED`
 and `errorCode = BAD_REQUEST`. A *bean-validation* rejection (blank `text`/`pattern`, absent `replacement`,
