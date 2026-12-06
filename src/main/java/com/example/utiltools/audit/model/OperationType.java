@@ -49,6 +49,7 @@ public enum OperationType {
     TEXT_DIFF(true),
     TEXT_REGEX_MATCHES(true),
     TEXT_WRAP(true),
+    TEXT_LINES(true),
     BATCH_HASH(false),
     // A contact submission's dispatch attempt is non-deterministic end to end: delivery has a
     // wall-clock lease, a retry budget, and an out-of-scope dispatcher seam, so the entry never

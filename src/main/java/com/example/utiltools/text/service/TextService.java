@@ -11,6 +11,8 @@ import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
 import com.example.utiltools.text.dto.TextMatchDetail;
 import com.example.utiltools.text.dto.TextMatchRequest;
+import com.example.utiltools.text.dto.TextLinesRequest;
+import com.example.utiltools.text.dto.TextLinesResponse;
 import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
@@ -102,6 +104,23 @@ public class TextService {
 
     /** REQ-01: the documented upper bound of {@code maxLineLength} for {@link #wrap(TextWrapRequest)}. */
     public static final int MAX_WRAP_LINE_LENGTH = 1_000_000;
+
+    /** REQ-01: the documented {@code text} budget for {@link #lines(TextLinesRequest)}, in code points. */
+    public static final int MAX_TEXT_LINES_CODE_POINTS = 1_000_000;
+
+    /** REQ-03: the closed set of line operations accepted by {@link #lines(TextLinesRequest)}. */
+    private static final String LINES_TRIM = "TRIM";
+
+    private static final String LINES_REMOVE_EMPTY = "REMOVE_EMPTY";
+
+    private static final String LINES_DEDUPE = "DEDUPE";
+
+    private static final String LINES_SORT_ASC = "SORT_ASC";
+
+    private static final String LINES_SORT_DESC = "SORT_DESC";
+
+    private static final String ALLOWED_LINE_OPERATIONS =
+            "TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC";
 
     private static final String ALLOWED_ACTIONS = "ENCODE, DECODE";
 
@@ -1344,6 +1363,116 @@ public class TextService {
         String wrapped = result.toString();
         return new TextWrapResponse(wrapped, lineCount, longestLineLength,
                 !wrapped.equals(text), wrapped.codePointCount(0, wrapped.length()));
+    }
+
+    /**
+     * REQ-03: applies one line-oriented operation to a text block and reports what it changed.
+     *
+     * <p>The block is first normalized to U+000A line breaks ({@code "\r\n"} before a lone
+     * {@code '\r'}, so a CRLF is one break and never two), then split with a {@code -1} limit so a
+     * trailing break stays a trailing empty line: {@code "a\nb\n"} is three input lines and
+     * {@code "a\nb"} two. Exactly one operation runs over those lines, and the survivors are joined
+     * with a single U+000A:</p>
+     *
+     * <ul>
+     *   <li>{@code TRIM} replaces every line with its {@link String#strip()} form.</li>
+     *   <li>{@code REMOVE_EMPTY} drops every line whose stripped form is empty, keeping the remaining
+     *       lines verbatim.</li>
+     *   <li>{@code DEDUPE} keeps the first occurrence of each line, comparing the
+     *       {@code Locale.ROOT}-lowercased form unless {@code caseSensitive} is {@code true}, and
+     *       keeps the first occurrence's original text.</li>
+     *   <li>{@code SORT_ASC} / {@code SORT_DESC} sort by the same fold with a stable sort, so lines
+     *       with equal keys keep their input order and are emitted with their original text.</li>
+     * </ul>
+     *
+     * <p>The operations do not compose: {@code removedEmptyLines} is {@code 0} outside
+     * {@code REMOVE_EMPTY} and {@code removedDuplicates} is {@code 0} outside {@code DEDUPE}. The
+     * joined result is bounded at {@link #MAX_RESULT_CHARS} characters (UTF-16 units) and is refused
+     * with {@code 400 BAD_REQUEST} before the string is allocated.</p>
+     *
+     * <p>Pure and deterministic: nothing here reads a clock, the default locale, a regex engine or a
+     * random source, so a journalled result always replays exactly.</p>
+     */
+    public TextLinesResponse lines(TextLinesRequest request) {
+        String text = request.text();
+        // Ordered guards first: an out-of-contract text is refused before its line array is allocated,
+        // so a caller that bypasses bean validation cannot allocate past the bound.
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("text must not be blank");
+        }
+        if (text.codePointCount(0, text.length()) > MAX_TEXT_LINES_CODE_POINTS) {
+            throw new IllegalArgumentException("text must be at most 1000000 code points");
+        }
+        String requestedOperation = request.operation();
+        String operation = requestedOperation == null ? "" : requestedOperation.trim().toUpperCase(Locale.ROOT);
+        switch (operation) {
+            case LINES_TRIM, LINES_REMOVE_EMPTY, LINES_DEDUPE, LINES_SORT_ASC, LINES_SORT_DESC -> {
+                // Accepted: the closed set of line operations.
+            }
+            default -> throw new IllegalArgumentException("Unsupported operation: '" + requestedOperation
+                    + "'. Allowed values: " + ALLOWED_LINE_OPERATIONS);
+        }
+        // A nullable Boolean is never unboxed blindly: absent or null means case-insensitive.
+        boolean caseSensitive = Boolean.TRUE.equals(request.caseSensitive());
+
+        String normalized = text.replace("\r\n", "\n").replace('\r', '\n');
+        String[] parts = normalized.split("\n", -1);
+        int inputLineCount = parts.length;
+
+        List<String> lines = new ArrayList<>(parts.length);
+        int removedEmptyLines = 0;
+        int removedDuplicates = 0;
+        switch (operation) {
+            case LINES_TRIM -> {
+                for (String part : parts) {
+                    lines.add(part.strip());
+                }
+            }
+            case LINES_REMOVE_EMPTY -> {
+                for (String part : parts) {
+                    if (part.strip().isEmpty()) {
+                        removedEmptyLines++;
+                    } else {
+                        lines.add(part);
+                    }
+                }
+            }
+            case LINES_DEDUPE -> {
+                Set<String> seen = new HashSet<>();
+                for (String part : parts) {
+                    if (seen.add(linesKey(part, caseSensitive))) {
+                        lines.add(part);
+                    } else {
+                        removedDuplicates++;
+                    }
+                }
+            }
+            case LINES_SORT_ASC -> {
+                Collections.addAll(lines, parts);
+                lines.sort(Comparator.comparing((String line) -> linesKey(line, caseSensitive)));
+            }
+            case LINES_SORT_DESC -> {
+                Collections.addAll(lines, parts);
+                lines.sort(Comparator.comparing((String line) -> linesKey(line, caseSensitive)).reversed());
+            }
+            default -> throw new IllegalStateException("unreachable operation: " + operation);
+        }
+
+        long resultLength = 0;
+        for (int index = 0; index < lines.size(); index++) {
+            resultLength += lines.get(index).length() + (index == 0 ? 0 : 1);
+        }
+        if (resultLength > MAX_RESULT_CHARS) {
+            throw new IllegalArgumentException("text-lines result exceeds 1000000 characters");
+        }
+        String result = String.join("\n", lines);
+        return new TextLinesResponse(operation, result, inputLineCount, lines.size(), removedEmptyLines,
+                removedDuplicates, !result.equals(text), result.codePointCount(0, result.length()));
+    }
+
+    /** The comparison key of a line: its {@code Locale.ROOT} lower-case form unless case-sensitive. */
+    private static String linesKey(String line, boolean caseSensitive) {
+        return caseSensitive ? line : line.toLowerCase(Locale.ROOT);
     }
 
     private static long appendLine(StringBuilder result, long built, int[] codePoints, int start, int length) {

@@ -187,6 +187,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/text/diff` | Report the token-level diff of `left` and `right`: `added` and `removed` `TextDiffDetail` lists (token plus half-open code-point span) and a `changed` map keyed by `path` (`line[L].token[T]`), with `summary`, `identical` and the effective `caseSensitive` flag; tokens come from the same `tokenizer` schemes as `similarity` (`letter` by default, `digit`, `alphanum`, `whitespace` or `regex` with an optional `pattern` of at most 512 characters and an optional `timeoutMs` that can only tighten the regex budget), each side is bounded at 2000 code points, the token-pair matrix at 1000000 cells and the reported changes at 1000, and the call is journalled as `TEXT_DIFF` |
 | `POST` | `/api/v1/utils/text/matches` | Report the matches of `pattern` in `text` without replacing anything: `matches` is a list of `{value, startCodePoint, endCodePoint}` with half-open **code-point** spans into the unmodified input, plus `totalMatches` (every non-empty match), `truncated` and the effective `caseSensitive` flag (`caseInsensitive` defaults to `false` and folds with Unicode case folding, not the ASCII-only `/replace` fold); at most `limit` matches are returned (`limit` defaults to `100`, `1..1000`), zero-width matches are skipped and never counted, the optional `timeoutMs` can only tighten the configured regex budget, and the call is journalled as `TEXT_REGEX_MATCHES` |
 | `POST` | `/api/v1/utils/text/wrap` | Reflow `text` into fixed-width lines at a **code-point** width: `Character.isWhitespace` code points separate words, separator runs collapse to one U+0020 between words and lines are joined with U+000A; with `breakLongWords` (`false` by default) an overlong token is kept intact on a line of its own, while `true` hard-chunks it into pieces of at most `maxLineLength` code points without ever splitting a surrogate pair; `maxLineLength` is `1..1000000`, `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it) and a wrap whose result would exceed 1,000,000 characters answers `400 BAD_REQUEST` before allocating; reports `lineCount`, `longestLineLength`, `changed` and code-point `length`, and is journalled as `TEXT_WRAP` |
+| `POST` | `/api/v1/utils/text/lines` | Operate on **lines** instead of the whole string: `operation` is one of `TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`; `\r\n` and `\r` normalise to U+000A and the block is split with a `-1` limit, so a trailing newline stays a trailing empty line; `TRIM` strips each line, `REMOVE_EMPTY` drops lines whose stripped form is empty, `DEDUPE` keeps the first occurrence and `SORT_ASC`/`SORT_DESC` sort stably, both comparing a `Locale.ROOT` case-folded key unless `caseSensitive` (`false` by default) is set and both emitting the original line text; `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it) and an LF-joined result over 1,000,000 characters answers `400 BAD_REQUEST`; reports `inputLineCount`, `outputLineCount`, `removedEmptyLines`, `removedDuplicates`, `changed` and code-point `length`, and is journalled as `TEXT_LINES` |
 | `POST` | `/api/v1/utils/jobs/hash` | Submit a bounded async batch-hash job; `202` with a job id, idempotent via `idempotencyKey` |
 | `GET` | `/api/v1/utils/jobs/{jobId}` | Poll job status: `QUEUED` / `RUNNING` / `CANCELLING` / `COMPLETED` / `FAILED` / `CANCELLED` |
 | `DELETE` | `/api/v1/utils/jobs/{jobId}` | Cancel a job: `QUEUED` → `CANCELLED` immediately, `RUNNING` → `CANCELLING` (`200`, idempotent, the worker stops at its next checkpoint); `409` `JOB_CANCELLATION_CONFLICT` for `COMPLETED`/`FAILED` |
@@ -1677,7 +1678,7 @@ All thirty-nine journalled utility operations — `datetime/convert`, `datetime/
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
-`text/diff`, `text/matches`, `text/wrap` — are recorded in a **bounded
+`text/diff`, `text/matches`, `text/wrap`, `text/lines` — are recorded in a **bounded
 in-memory journal** so a failed
 hash, JSON query, datetime conversion or text operation leaves a trace of what actually executed, and a retry
 can be verified against the original outcome without ever mutating the original entry.
@@ -2537,6 +2538,75 @@ stored request and reports `VERIFIED`; the replay appends no new journal entry a
 one. A failed wrap (for example the oversized-result `400 BAD_REQUEST`) is journalled as `TEXT_WRAP`
 `FAILED`. Very large text can exceed `utiltools.audit.max-replay-bytes`, in which case the pre-existing audit
 guard refuses the replay.
+
+#### Lines
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/text/lines \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "text": "b\r\nA\na\nB",
+    "operation": "SORT_ASC"
+  }'
+```
+
+```json
+{
+  "success": true,
+  "message": "Text lines processed successfully",
+  "data": {
+    "operation": "SORT_ASC",
+    "result": "A\na\nb\nB",
+    "inputLineCount": 4,
+    "outputLineCount": 4,
+    "removedEmptyLines": 0,
+    "removedDuplicates": 0,
+    "changed": true,
+    "length": 7
+  },
+  "timestamp": "2026-01-01T00:00:00Z",
+  "requestId": "b7d1e2f3-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+}
+```
+
+| Field | Type | Required | Default | Meaning |
+| :--- | :--- | :--- | :--- | :--- |
+| `text` | string | yes | — | Input text, non-blank, at most 1000000 code points |
+| `operation` | string | yes | — | One of `TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`, matched **case-sensitively** (unlike the other text routes, `sort_asc` is a `400 VALIDATION_ERROR`) and echoed upper-cased |
+| `caseSensitive` | boolean | no | `false` | `false` folds `DEDUPE`/`SORT_*` comparisons with `Locale.ROOT`; `TRIM` and `REMOVE_EMPTY` ignore it |
+
+| Response field | Definition |
+| :--- | :--- |
+| `operation` | the canonical (upper-cased) operation that ran |
+| `result` | the processed lines joined with U+000A |
+| `inputLineCount` | lines produced by splitting the normalised text with a `-1` limit |
+| `outputLineCount` | lines actually emitted |
+| `removedEmptyLines` | lines dropped by `REMOVE_EMPTY` (zero for every other operation) |
+| `removedDuplicates` | lines dropped by `DEDUPE` (zero for every other operation) |
+| `changed` | `true` when `result` differs from the submitted `text` |
+| `length` | code-point length of `result` |
+
+**Line breaks and the trailing empty line.** `\r\n` and a lone `\r` are normalised to U+000A before the
+split, so a mixed CRLF/CR/LF block produces the same result as an LF-only one. The split uses a `-1` limit, so
+a trailing newline is a trailing **empty line**, not a terminator: `"a\nb\n"` is three input lines and
+`TRIM` returns `"a\nb\n"` with `outputLineCount = 3`. `TRIM` strips each line with `String.strip()` and
+`REMOVE_EMPTY` drops every line whose stripped form is empty (including the trailing empty line), while both
+`DEDUPE` and the sort operations emit the original, untrimmed line text.
+
+**Folding and stability.** With `caseSensitive` absent or `false`, `DEDUPE` keys lines by their `Locale.ROOT`
+lower-cased form — the fold the code actually applies, not the upper-cased one, so `ß` and `ss` stay distinct
+even though `ß` upper-cases to `SS` — and keeps the **first** occurrence verbatim, so `Apple`/`apple`/`APPLE`
+collapse to `Apple`; `SORT_ASC`/`SORT_DESC` sort by the same folded key with a stable sort, so equal keys keep
+their input order (`"b\nA\na\nB"` sorts to `"A\na\nb\nB"`). `caseSensitive: true` compares the raw lines, which
+for `SORT_ASC` is plain code-point order (`"A\nB\na\nb"`). No locale-sensitive collator is used, so the order
+is identical on every JVM.
+
+**Bounds and journal.** `text` is bounded at 1,000,000 code points by bean validation, so a violation answers
+`400 VALIDATION_ERROR` and is never journalled; a request whose LF-joined result would exceed 1,000,000
+characters answers `400 BAD_REQUEST` with `text-lines result exceeds 1000000 characters` before the result is
+built. `POST /api/v1/utils/text/lines` is journalled as `TEXT_LINES` and
+`POST /api/v1/utils/audit/entries/{id}/replay` re-executes `lines` from the stored request, reporting
+`VERIFIED` without appending a new entry or mutating the original one.
 
 #### Journal & replay
 
@@ -3565,8 +3635,8 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 - **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` journal/replay (`VERIFIED`), including `version=V4|V7|V8` selection, compact UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, and the 400 unified envelope for an unknown `version`.
 - **`JsonServiceTest`**: Formatting, minification, Jackson parsing error positions, JSONPath queries, six-op patch success, rollback to byte-identical original, missing paths, malformed pointers, `-` append, dry runs, input-not-mutated.
 - **`JsonControllerTest`**: JSON endpoints MockMvc test suite, including the 200 patch envelope, the 422 `PATCH_ROLLBACK` audit payload, empty-`operations` validation rejection, and the stale-fallback envelopes: an opt-in request served from the cache with `staleFallback`/`cachedAt`/`cacheAgeMillis` on an `OPEN` breaker, plus the unchanged `503` `CIRCUIT_OPEN` envelope for a miss, a different `jsonPath` and a non-opt-in caller.
-- **`TextServiceTest`**: Every operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`, including code-point reversal of multi-byte emoji/char-4 characters), sentence-case idempotence and `[.!?]`-run boundaries, diacritic slugging over NFD, emoji/surrogate-pair and multiline statistics, blank-text constraint violations, unknown-operation rejection, and `changed`/`length` measured in code points; plus replace coverage: `$n` group expansion, literal metacharacters, `all=false` first-match-only, case-insensitive matching, no-match results, invalid-regex rejection, code-point `length`, every request constraint bound, and the 1000000-character result bound; plus `text/wrap` coverage: greedy wrapping at a code-point width, whitespace-run collapsing to a single space, `breakLongWords=false` keeping an overlong word intact on its own line, `breakLongWords=true` chunking an overlong word at `maxLineLength` while never splitting an astral pair, `longestLineLength`/`lineCount`/`changed`/`length` accounting, and the oversized-result rejection.
-- **`TextControllerTest`**: Text endpoints MockMvc suite, including the snake-case and sentence-case transform envelopes, diacritic slugging, `400 VALIDATION_ERROR` for an unknown operation, `400 VALIDATION_ERROR` for blank text, and a `TEXT_TRANSFORM` entry listed by `/audit/entries` and replayed as `VERIFIED`; a replace envelope with `$n` groups, `400 BAD_REQUEST` for an invalid regex (journalled `TEXT_REPLACE`/`FAILED`), `400 VALIDATION_ERROR` for blank text, an absent `replacement` and an oversized `pattern`, and a `TEXT_REPLACE` entry listed by `/audit/entries` and replayed as `VERIFIED`. The `text/wrap` cases add the 200 `Text wrapped successfully` envelope with its reflowed `result` and line metadata, `400 VALIDATION_ERROR` for blank text and for a non-positive or oversized `maxLineLength`, `400 BAD_REQUEST` for a wrap whose result would exceed the bound, and a `TEXT_WRAP` entry listed by `/audit/entries` and replayed as `VERIFIED` without appending an entry.
+- **`TextServiceTest`**: Every operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`, including code-point reversal of multi-byte emoji/char-4 characters), sentence-case idempotence and `[.!?]`-run boundaries, diacritic slugging over NFD, emoji/surrogate-pair and multiline statistics, blank-text constraint violations, unknown-operation rejection, and `changed`/`length` measured in code points; plus replace coverage: `$n` group expansion, literal metacharacters, `all=false` first-match-only, case-insensitive matching, no-match results, invalid-regex rejection, code-point `length`, every request constraint bound, and the 1000000-character result bound; plus `text/wrap` coverage: greedy wrapping at a code-point width, whitespace-run collapsing to a single space, `breakLongWords=false` keeping an overlong word intact on its own line, `breakLongWords=true` chunking an overlong word at `maxLineLength` while never splitting an astral pair, `longestLineLength`/`lineCount`/`changed`/`length` accounting, and the oversized-result rejection; plus `text/lines` coverage: every operation (`TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`), CRLF/CR input normalisation, trailing-empty-line handling, case-insensitive deduplication and folding-aware stable sorting (both with `caseSensitive=false` and `true`), the `inputLineCount`/`outputLineCount`/`removedEmptyLines`/`removedDuplicates`/`changed`/code-point-`length` accounting, every bean constraint on the request and the oversized-result rejection.
+- **`TextControllerTest`**: Text endpoints MockMvc suite, including the snake-case and sentence-case transform envelopes, diacritic slugging, `400 VALIDATION_ERROR` for an unknown operation, `400 VALIDATION_ERROR` for blank text, and a `TEXT_TRANSFORM` entry listed by `/audit/entries` and replayed as `VERIFIED`; a replace envelope with `$n` groups, `400 BAD_REQUEST` for an invalid regex (journalled `TEXT_REPLACE`/`FAILED`), `400 VALIDATION_ERROR` for blank text, an absent `replacement` and an oversized `pattern`, and a `TEXT_REPLACE` entry listed by `/audit/entries` and replayed as `VERIFIED`. The `text/wrap` cases add the 200 `Text wrapped successfully` envelope with its reflowed `result` and line metadata, `400 VALIDATION_ERROR` for blank text and for a non-positive or oversized `maxLineLength`, `400 BAD_REQUEST` for a wrap whose result would exceed the bound, and a `TEXT_WRAP` entry listed by `/audit/entries` and replayed as `VERIFIED` without appending an entry. The `text/lines` cases add the 200 `Text lines processed successfully` envelope with the line counters for all five operations, `400 VALIDATION_ERROR` for blank text, an unknown operation and an oversized `text`, `400 BAD_REQUEST` for an LF-joined result past the bound (journalled `TEXT_LINES`/`FAILED`), and a `TEXT_LINES` entry listed by `/audit/entries` and replayed as `VERIFIED` without appending an entry.
 - **`BatchHashJobServiceTest`**: Concurrent same-key deduplication, key/payload fingerprint conflict detection (changed items, reordered items, changed algorithm or `secretKey`), 8-thread different-payload races, identical-key/identical-payload retries that mint no second execution, queue-saturation rollback and retry, result ordering, worker-failure terminal state, eviction safety, queued cancellation (single transition, no hashing afterwards, idempotent repeat), `RUNNING`/terminal cancellation conflict, and `CANCELLED` eviction only after the retention cutoff. Retry coverage: transient failure then a successful retry (`attempt` 2, attempt-1 `FAILED` entry retained), `RUNNING`/`COMPLETED`/`CANCELLED` conflicts that leave the snapshot unchanged, attempt exhaustion at `maxAttempts`, stale-worker fencing (a superseded generation writes nothing after a retry), and queue-rejection rollback that leaves the job `FAILED` with an unconsumed attempt while a later retry succeeds. Checkpoint coverage: a transient failure at a chosen item reports `completedItems` equal to the hashes that succeeded and leaves `results` absent; the retry rehashes only the suffix (per-item invocation counts) and publishes the full batch in input order with `resumedFrom` on the second attempt; per-item isolation coverage: one item's hash throwing keeps the batch going (later items still hashed, `failedItems` on the snapshot and the attempt row, `itemFailures` in the attempt's `BATCH_HASH` entry), every item throwing still ends `FAILED` with `BATCH_ITEM_HASH_FAILED`, a retry hashes **only** the unprocessed indices while a resumed attempt reports job-wide outcomes including the inherited prefix, and lease renewal plus heartbeat stay live across item failures; a stale worker from a reaped or superseded generation cannot advance or overwrite the checkpoint (replaying `executeAttempt` leaves the snapshot identical); a `429 QUEUE_FULL` retry restores the exact pre-retry `FAILED` snapshot including attempt, `completedItems` and the checkpoint; the journal descriptor and outcome carry `resumedFrom`/`completedItems` but never items or `secretKey`; and a cancelled job exposes no checkpoint results.
   Heartbeat coverage: a `RUNNING` job with a live lease extends `executionLeaseExpiresAt` to `Instant.now(clock) + executionLeaseSeconds` and stamps `lastHeartbeatAt` with the same instant; an unknown `jobId` is `404 JOB_NOT_FOUND`, a `QUEUED`/`CANCELLING`/`COMPLETED`/`CANCELLED` job is `409 JOB_RETRY_CONFLICT`, and an already-expired lease is `400 BAD_REQUEST` without reviving it; a heartbeat from a superseded attempt generation writes neither the lease nor a journal row; the success writes exactly one `HEARTBEAT` row with the bounded detail `lease renewed via heartbeat`; and the entry's `status`, `results`, `error`, `completedAt`, `startedAt`, `checkpoint` and `attemptHistory` are byte-identical afterwards.
 - **`BatchJobControllerTest`**: Job endpoints MockMvc suite (202 submit/retry, 400, 404 `JOB_NOT_FOUND`, 409 `IDEMPOTENCY_CONFLICT`, 429 `QUEUE_FULL`, `DELETE` 200 `CANCELLED`, 404 `JOB_NOT_FOUND`, 409 `JOB_CANCELLATION_CONFLICT`, and `POST …/retry` 202 `QUEUED` vs 409 `JOB_RETRY_CONFLICT` with `jobId`/`status`/`attempt`/`maxAttempts` details, plus the additive `completedItems` on a `FAILED` snapshot beside every pre-existing field, and `POST …/heartbeat` returning the `200` success envelope with the renewed `executionLeaseExpiresAt`/`lastHeartbeatAt` beside `404 JOB_NOT_FOUND`, `409 JOB_RETRY_CONFLICT` and `400 BAD_REQUEST` error envelopes for each failure case).
