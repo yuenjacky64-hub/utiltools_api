@@ -9,6 +9,9 @@ import com.example.utiltools.text.dto.TextSimilarityResponse;
 import com.example.utiltools.text.dto.TextReplaceResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
+import com.example.utiltools.text.dto.TextMatchDetail;
+import com.example.utiltools.text.dto.TextMatchRequest;
+import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
 import com.example.utiltools.text.dto.TextStatsRequest;
@@ -85,6 +88,9 @@ public class TextService {
 
     /** Hard bound on the change entries {@link #diff(TextDiffRequest)} may report. */
     public static final int MAX_TEXT_DIFF_CHANGES = 1000;
+
+    /** Default report bound of {@link #matches(TextMatchRequest)} when the request omits {@code limit}. */
+    private static final int DEFAULT_MATCH_LIMIT = 100;
 
     /** REQ-03: the documented {@code text} budget for {@link #truncate(TextTruncateRequest)}, in code points. */
     public static final int MAX_TRUNCATE_CODE_POINTS = 1_000_000;
@@ -875,6 +881,74 @@ public class TextService {
                 : added.size() + " added, " + removed.size() + " removed, " + changed.size() + " changed";
         return new TextDiffResponse(List.copyOf(added), List.copyOf(removed),
                 Collections.unmodifiableMap(changed), summary, identical, caseSensitive);
+    }
+
+    /**
+     * Report the non-empty matches of the request's {@code pattern} in its {@code text} — the
+     * extraction counterpart of {@link #replace(TextReplaceRequest)} and the
+     * {@code POST /api/v1/utils/text/matches} contract (REQ-03).
+     *
+     * <p><b>Case handling (D-1).</b> The input text is never rewritten: folding is not
+     * length-preserving ({@code "İ"}), so folding first would drift every reported offset. When
+     * {@code caseInsensitive} is {@code true} the pattern is compiled with
+     * {@link Pattern#CASE_INSENSITIVE} <em>and</em> {@link Pattern#UNICODE_CASE}, so the fold happens
+     * inside the matcher, is locale-independent by construction and still indexes the caller's own
+     * characters. An absent or {@code false} flag means case-sensitive matching and is echoed as
+     * {@code caseSensitive=true}.</p>
+     *
+     * <p><b>Budget (D-2).</b> The pattern is compiled before any deadline is taken, so a
+     * non-compiling pattern is a {@code 400}, never a {@code 422}. The effective budget is
+     * {@code timeoutMs} clamped to the configured {@code utiltools.text.regex-timeout-ms} ceiling (a
+     * request may tighten, never raise it); one {@link BudgetedCharSequence} bounded by that deadline
+     * wraps the whole scan, and an exhausted budget throws {@link RegexTimeoutException} carrying the
+     * budget that actually applied.</p>
+     *
+     * <p><b>Result (D-3).</b> Zero-width matches are skipped — neither counted nor reported — so
+     * {@code a*} over {@code "bbb"} reports {@code totalMatches = 0}. Every other match is counted, so
+     * {@code totalMatches} is complete, while at most {@code limit} (default {@value
+     * #DEFAULT_MATCH_LIMIT}) details are reported in matcher order with half-open code-point spans;
+     * {@code truncated} is true iff the report was cut short. Nothing here depends on the wall clock,
+     * the locale or the audit trail, so a journalled result replays exactly.</p>
+     *
+     * @throws IllegalArgumentException when the pattern does not compile (<em>"Invalid regex pattern
+     *         '…': …"</em>), answered {@code 400 BAD_REQUEST}
+     * @throws RegexTimeoutException when the regex evaluation exhausts its budget
+     */
+    public TextMatchResponse matches(TextMatchRequest request) {
+        String text = request.text();
+        boolean caseInsensitive = Boolean.TRUE.equals(request.caseInsensitive());
+        Pattern compiled;
+        try {
+            compiled = Pattern.compile(request.pattern(),
+                    caseInsensitive ? Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE : 0);
+        } catch (PatternSyntaxException e) {
+            throw new IllegalArgumentException("Invalid regex pattern '" + request.pattern()
+                    + "': " + e.getDescription());
+        }
+        int limit = request.limit() == null ? DEFAULT_MATCH_LIMIT : request.limit();
+        // Effective budget, computed once: it both bounds the scan and is what an expired budget reports.
+        int requestedTimeoutMs = request.timeoutMs() == null ? 0 : request.timeoutMs();
+        int budgetMs = requestedTimeoutMs > 0 ? Math.min(requestedTimeoutMs, regexTimeoutMs) : regexTimeoutMs;
+        long deadlineMs = clock.millis() + budgetMs;
+        Matcher matcher = compiled.matcher(new BudgetedCharSequence(text, clock, deadlineMs, budgetMs));
+        List<TextMatchDetail> matches = new ArrayList<>();
+        int totalMatches = 0;
+        while (matcher.find()) {
+            // A zero-width match selects no text: skipping it is what makes `a*` on "bbb" report
+            // nothing, and it also guarantees the loop advances.
+            if (matcher.start() == matcher.end()) {
+                continue;
+            }
+            totalMatches++;
+            if (matches.size() < limit) {
+                int startCodePoint = text.codePointCount(0, matcher.start());
+                int endCodePoint = startCodePoint + text.codePointCount(matcher.start(), matcher.end());
+                matches.add(new TextMatchDetail(text.substring(matcher.start(), matcher.end()),
+                        startCodePoint, endCodePoint));
+            }
+        }
+        return new TextMatchResponse(List.copyOf(matches), totalMatches, totalMatches > matches.size(),
+                !caseInsensitive);
     }
 
     /** One token of a diff input: its text, its folded comparison form, its span and its address. */

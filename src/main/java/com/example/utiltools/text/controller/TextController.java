@@ -6,6 +6,8 @@ import com.example.utiltools.text.dto.TextDiffRequest;
 import com.example.utiltools.text.dto.TextDiffResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
+import com.example.utiltools.text.dto.TextMatchRequest;
+import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextReplaceRequest;
 import com.example.utiltools.text.dto.TextReplaceResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
@@ -144,5 +146,25 @@ public class TextController {
                     + "REGEX_TIMEOUT. Every call is journalled as TEXT_DIFF and can be replayed.")
     public ApiResponse<TextDiffResponse> diff(@Valid @RequestBody TextDiffRequest request) {
         return ApiResponse.success(auditedOperations.textDiff(request), "Text diff computed successfully");
+    }
+
+    @PostMapping("/matches")
+    @Operation(summary = "Report the matches of a regex in a text",
+            description = "Compiles pattern and reports its non-empty matches in text, in input order, with the matched "
+                    + "value and its half-open code-point span (startCodePoint inclusive, endCodePoint exclusive), so a "
+                    + "client can slice the caller's own text by them even when it contains supplementary characters. "
+                    + "Zero-width matches are skipped: they are neither reported nor counted, so 'a*' over 'bbb' returns "
+                    + "totalMatches=0. Every other match is counted into totalMatches, while at most limit details are "
+                    + "reported (default 100, at most 1000); truncated is true exactly when the count is larger than the "
+                    + "report. caseInsensitive is optional: true matches without regard to case (Pattern.CASE_INSENSITIVE "
+                    + "with Pattern.UNICODE_CASE, so folding is locale-independent and offsets still index the original "
+                    + "text), while absent or false matches case-sensitively and is echoed as caseSensitive=true. text is "
+                    + "at most 100000 characters and pattern at most 512, both non-blank (400 VALIDATION_ERROR otherwise); a "
+                    + "pattern that does not compile returns 400 BAD_REQUEST. The optional timeoutMs tightens the regex "
+                    + "wall-clock budget (0 or absent means the configured budget); an exhausted budget returns 422 "
+                    + "REGEX_TIMEOUT with details.timeoutMs. Every call, including a rejected pattern, is journalled as "
+                    + "TEXT_REGEX_MATCHES and can be replayed.")
+    public ApiResponse<TextMatchResponse> matches(@Valid @RequestBody TextMatchRequest request) {
+        return ApiResponse.success(auditedOperations.matches(request), "Text matches extracted successfully");
     }
 }
