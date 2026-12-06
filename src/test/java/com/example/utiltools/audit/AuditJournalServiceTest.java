@@ -694,6 +694,50 @@ class AuditJournalServiceTest {
     }
 
     @Test
+    @DisplayName("a maximal operator reason is clamped to 200 units without leaving a lone surrogate")
+    void abortClampsReasonWithoutSplittingSurrogatePairs() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0005");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+        // "a" + 99 emoji + "b" is 200 UTF-16 units, so the prefixed detail cut falls mid-pair.
+        String reason = "a" + "\uD83D\uDE00".repeat(99) + "b";
+        assertThat(reason.length()).isEqualTo(200);
+
+        AuditEntry aborted = leased.abortReplay(succeeded.id(), claim.claimId(), reason);
+
+        String detail = aborted.replay().detail();
+        String logged = leased.abortLog(10).get(0).reason();
+        assertThat(logged).isEqualTo(reason);
+        // The prefixed detail is cut at 200 units; the pair straddling the cut is dropped whole.
+        assertThat(detail).isEqualTo("replay aborted: " + reason.substring(0, 183));
+        assertThatDetailEndsOnAWholeCodePoint(detail);
+
+        // A second, larger reason exercises the abort-row clamp itself (200-unit cut inside a pair).
+        AuditEntry other = liveClaimedEntry(leased, "req-abort0006");
+        ReplayClaim otherClaim = leased.claimReplay(other.id());
+        String oversized = "a" + "\uD83D\uDE00".repeat(100) + "b";
+        assertThat(oversized.length()).isEqualTo(202);
+        leased.abortReplay(other.id(), otherClaim.claimId(), oversized);
+        String clamped = leased.abortLog(10).get(0).reason();
+        assertThat(clamped).isEqualTo(oversized.substring(0, 199)).hasSize(199);
+        assertThatDetailEndsOnAWholeCodePoint(clamped);
+    }
+
+    private static void assertThatDetailEndsOnAWholeCodePoint(String text) {
+        assertThat(Character.isLowSurrogate(text.charAt(text.length() - 1))).isTrue();
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isHighSurrogate(text.charAt(i))) {
+                assertThat(i + 1 < text.length()).isTrue();
+                assertThat(Character.isLowSurrogate(text.charAt(i + 1))).isTrue();
+                i++;
+            } else {
+                assertThat(Character.isLowSurrogate(text.charAt(i))).isFalse();
+            }
+        }
+    }
+
+    @Test
     @DisplayName("an aborted entry stays replayable: a new claim mints a fresh claimId and the old one is stale")
     void abortedEntryIsReplayableUnderAFreshClaim() {
         MutableAuditClock clock = new MutableAuditClock(ABORT_START);

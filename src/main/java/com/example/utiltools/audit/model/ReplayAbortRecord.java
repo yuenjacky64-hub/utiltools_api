@@ -31,10 +31,24 @@ public record ReplayAbortRecord(
     /** Builds an abort row, clamping {@code reason} to {@link #MAX_REASON_LENGTH} characters. */
     public static ReplayAbortRecord aborted(String entryId, OperationType operation, String claimId,
                                             String reason, Instant abortedAt) {
-        String bounded = reason;
-        if (bounded != null && bounded.length() > MAX_REASON_LENGTH) {
-            bounded = bounded.substring(0, MAX_REASON_LENGTH);
+        return new ReplayAbortRecord(STATUS_ABORTED, entryId, operation, claimId,
+                clampReason(reason), abortedAt);
+    }
+
+    /**
+     * Clamps {@code reason} to {@link #MAX_REASON_LENGTH} UTF-16 units, dropping a high surrogate
+     * that would otherwise be stranded at the cut, so a non-DTO caller can never leave a lone
+     * surrogate in an abort row.
+     */
+    static String clampReason(String reason) {
+        if (reason == null || reason.length() <= MAX_REASON_LENGTH) {
+            return reason;
         }
-        return new ReplayAbortRecord(STATUS_ABORTED, entryId, operation, claimId, bounded, abortedAt);
+        int end = MAX_REASON_LENGTH;
+        if (Character.isHighSurrogate(reason.charAt(end - 1))
+                && Character.isLowSurrogate(reason.charAt(end))) {
+            end--;
+        }
+        return reason.substring(0, end);
     }
 }

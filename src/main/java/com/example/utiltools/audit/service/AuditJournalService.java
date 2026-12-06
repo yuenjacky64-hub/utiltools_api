@@ -999,7 +999,24 @@ public class AuditJournalService {
         if (text == null || text.isBlank()) {
             text = state == ReplayState.FAILED ? "replay failed" : "replay completed";
         }
-        return text.length() > MAX_DETAIL_LENGTH ? text.substring(0, MAX_DETAIL_LENGTH) : text;
+        return clampToCodePoints(text, MAX_DETAIL_LENGTH);
+    }
+
+    /**
+     * Clamps {@code text} to at most {@code maxLength} UTF-16 units without cutting a surrogate
+     * pair: if the cut would land between a high and a low surrogate, the high surrogate is dropped
+     * so the result never ends on a lone {@code \uD83D}-style unit.
+     */
+    static String clampToCodePoints(String text, int maxLength) {
+        if (text == null || text.length() <= maxLength) {
+            return text;
+        }
+        int end = maxLength;
+        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))
+                && Character.isLowSurrogate(text.charAt(end))) {
+            end--;
+        }
+        return text.substring(0, end);
     }
 
     /** REQ-02: "replay lease expired N times; entry quarantined", clamped like every other detail. */
