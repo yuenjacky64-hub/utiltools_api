@@ -168,6 +168,52 @@ public final class CircuitBreaker {
         return true;
     }
 
+    /**
+     * Operator reset of one quarantined fingerprint: {@code OPEN} to {@code CLOSED} only when the
+     * live state and consecutive-failure count still match the caller's expectations.
+     *
+     * <p>Every precondition is checked before anything is written, so a refused reset leaves the
+     * machine, its counters, its deadlines and the audit trail untouched (REQ-02). A successful
+     * reset bumps the probe generation (so any earlier outcome is orphaned), clears
+     * {@code openedAt}, {@code resetAt}, {@code consecutiveFailures} and the probe lease, and books
+     * exactly one {@link CircuitTrigger#OPERATOR_RESET} row. Unknown fingerprints are never
+     * created: an operator cannot reset a pass the breaker has not seen fail (REQ-01).</p>
+     *
+     * @throws PassResetConflictException when the reset is refused; nothing has been mutated
+     */
+    public synchronized void reset(String fingerprint, CircuitState expectedState,
+                                   int expectedConsecutiveFailures) {
+        String key = Fingerprints.normalize(fingerprint);
+        Machine machine = machines.get(key);
+        if (machine == null) {
+            throw PassResetConflictException.unknownPass(key);
+        }
+        Instant now = clock.instant();
+        CircuitState current = machine.state;
+        if (isLeaseLive(machine, now)) {
+            throw PassResetConflictException.probeLeaseLive(key, current,
+                    machine.consecutiveFailures);
+        }
+        if (current != CircuitState.OPEN || expectedState != CircuitState.OPEN) {
+            throw PassResetConflictException.notOpen(key, current, machine.consecutiveFailures,
+                    expectedState);
+        }
+        if (machine.consecutiveFailures != expectedConsecutiveFailures) {
+            throw PassResetConflictException.failureCountMismatch(key, current,
+                    machine.consecutiveFailures, expectedConsecutiveFailures);
+        }
+
+        machine.probeGeneration++;
+        machine.consecutiveFailures = 0;
+        machine.consecutiveSuccesses = 0;
+        machine.openedAt = null;
+        machine.resetAt = null;
+        machine.probeLeaseExpiresAt = null;
+        enterState(machine, CircuitState.CLOSED, CircuitTrigger.OPERATOR_RESET,
+                "operator reset from OPEN after " + expectedConsecutiveFailures
+                        + " consecutive failures");
+    }
+
     /** Read-only lookup of the {@link Fingerprints#DEFAULT default} machine. */
     public synchronized CircuitState state() {
         return stateFor(Fingerprints.DEFAULT);

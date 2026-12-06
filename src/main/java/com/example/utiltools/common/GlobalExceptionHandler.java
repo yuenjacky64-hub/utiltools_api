@@ -13,6 +13,7 @@ import com.example.utiltools.jobs.JobQueueFullException;
 import com.example.utiltools.jobs.JobQuotaExceededException;
 import com.example.utiltools.jobs.JobRetryConflictException;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
+import com.example.utiltools.resilience.PassResetConflictException;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -156,6 +157,19 @@ public class GlobalExceptionHandler {
         details.put("attempt", ex.attempt());
         details.put("maxAttempts", ex.maxAttempts());
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "JOB_RETRY_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(PassResetConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handlePassResetConflict(PassResetConflictException ex) {
+        // Bounded pass/state/count only: the exception already clamps and never carries attempt text.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("pass", ex.pass());
+        details.put("actualState", ex.actualState() != null ? ex.actualState().name() : null);
+        details.put("actualConsecutiveFailures", ex.actualConsecutiveFailures());
+        details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
+        details.put("reason", ex.reason() != null ? ex.reason().name() : null);
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "PASS_RESET_CONFLICT", details);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
