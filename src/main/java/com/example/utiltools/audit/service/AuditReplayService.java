@@ -243,6 +243,21 @@ public class AuditReplayService {
     }
 
     /**
+     * Operator abort of a live replay claim (REQ-03): a single delegate to {@link
+     * AuditJournalService#abortReplay}, which owns the lock and the guard chain.
+     *
+     * <p>Deliberately no pre-{@code find} 404 shortcut: {@code abortReplay} already raises {@link
+     * AuditEntryNotFoundException} and pre-checking would open a window between the 404 and the
+     * locked mutation. A replay blocked inside {@code replayInvoke} is fenced off by the abort —
+     * its completion returns {@code false} and surfaces as {@code CLAIM_LOST} / {@code 409}.</p>
+     *
+     * @return the post-abort entry, with replay {@code ABORTED}
+     */
+    public AuditEntry abort(String id, String claimId, String reason) {
+        return journal.abortReplay(id, claimId, reason);
+    }
+
+    /**
      * One heartbeat tick: renew the claim this attempt still owns. A refusal (claim completed, lost
      * or expired) is not an error — the operation's own outcome decides the result — and any
      * failure is bounded and logged rather than propagated into the replay.

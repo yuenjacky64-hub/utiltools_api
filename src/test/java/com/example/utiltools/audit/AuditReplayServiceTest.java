@@ -3,6 +3,7 @@ package com.example.utiltools.audit;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.OperationType;
+import com.example.utiltools.audit.model.ReplayAbortRecord;
 import com.example.utiltools.audit.model.ReplayState;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.audit.service.AuditReplayService;
@@ -27,6 +28,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -339,5 +341,75 @@ class AuditReplayServiceTest {
 
         AuditEntry after = journal.find(entry.id()).orElseThrow();
         assertThat(after.replay()).isNull();
+    }
+
+    // ---- UTILTOOLS-155: operator abort of a blocked replay (REQ-03, REQ-06) ----
+
+    @Test
+    @DisplayName("aborting a blocked replay fences its late completion and the entry stays replayable")
+    void abortFencesTheBlockedReplayAndTheEntryStaysReplayable() throws Exception {
+        HashResponse expected = new CryptoService().hash(hashRequest());
+        AuditEntry pending = journal.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-replay02");
+        AuditEntry original = journal.succeed(pending.id(), expected);
+        Instant completedAt = original.completedAt();
+
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AuditedOperations blocked = mock(AuditedOperations.class);
+        when(blocked.replayInvoke(any(), any())).thenAnswer(call -> {
+            entered.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return expected;
+        });
+        AuditReplayService blockedService = new AuditReplayService(journal, blocked, objectMapper);
+
+        ExecutorService pool = Executors.newFixedThreadPool(1);
+        try {
+            Future<AuditEntry> blockedReplay = pool.submit(() -> blockedService.replay(original.id()));
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+
+            String claimId = journal.find(original.id()).orElseThrow().replay().claimId();
+            assertThat(claimId).isNotBlank();
+
+            AuditEntry aborted = replayService.abort(original.id(), claimId, "wedged replay");
+            assertThat(aborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+            assertThat(aborted.replay().claimId()).isEqualTo(claimId);
+            assertThat(aborted.state()).isEqualTo(JournalState.SUCCEEDED);
+
+            // release the blocked replay: it can no longer record an outcome and answers 409.
+            release.countDown();
+            assertThatThrownBy(() -> blockedReplay.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(ReplayConflictException.class)
+                    .hasMessageContaining("lost");
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+
+        AuditEntry after = journal.find(original.id()).orElseThrow();
+        assertThat(after.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(after.result()).isEqualTo(original.result());
+        assertThat(after.completedAt()).isEqualTo(completedAt);
+        assertThat(journal.quarantineStatus().totalExpirationCount()).isZero();
+
+        List<ReplayAbortRecord> rows = journal.abortLog(10);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).entryId()).isEqualTo(original.id());
+        assertThat(rows.get(0).reason()).isEqualTo("wedged replay");
+
+        // the aborted entry is still replayable under a fresh claimId
+        AuditEntry replayed = replayService.replay(original.id());
+        assertThat(replayed.replay().state()).isEqualTo(ReplayState.VERIFIED);
+        assertThat(replayed.replay().claimId()).isNotEqualTo(rows.get(0).claimId());
+        assertThat(journal.abortLog(10)).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("abort of an unknown entry is 404 and leaves the abort log empty")
+    void abortOfUnknownEntryIsNotFound() {
+        assertThatThrownBy(() -> replayService.abort("missing-entry", "claim-1", "nope"))
+                .isInstanceOf(AuditEntryNotFoundException.class);
+        assertThat(journal.abortLog(10)).isEmpty();
     }
 }

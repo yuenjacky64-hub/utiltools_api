@@ -3,9 +3,11 @@ package com.example.utiltools.audit;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.OperationType;
+import com.example.utiltools.audit.model.ReplayAbortRecord;
 import com.example.utiltools.audit.model.ReplayState;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.audit.service.ReplayClaim;
+import com.example.utiltools.common.AuditEntryNotFoundException;
 import com.example.utiltools.common.ReplayConflictException;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HashResponse;
@@ -19,6 +21,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -474,5 +480,342 @@ class AuditJournalServiceTest {
         assertThat(after.replay().detail()).isEqualTo("fresh owner");
         assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
         assertThat(after.completedAt()).isEqualTo(succeeded.completedAt());
+    }
+
+    // ---- UTILTOOLS-155: operator abort of a live replay claim (REQ-01..REQ-06) ----
+
+    private static final Instant ABORT_START = Instant.parse("2026-01-01T00:00:00Z");
+
+    /** A journal on a hand-advanced clock, so lease expiry is exercised without sleeps. */
+    private static AuditJournalService leasedJournal(MutableAuditClock clock, int maxEntries) {
+        return new AuditJournalService(new ObjectMapper(), maxEntries, 65536, 300L, 30L, clock);
+    }
+
+    private static AuditEntry liveClaimedEntry(AuditJournalService leased, String requestId) {
+        AuditEntry pending = leased.begin(OperationType.CRYPTO_HASH, hashRequest(), requestId);
+        return leased.succeed(pending.id(), hashResponse());
+    }
+
+    @Test
+    @DisplayName("abort writes ABORTED, leaves the entry untouched and fences the owner's late completion")
+    void abortEndsLiveClaimAndFencesLateCompletion() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0001");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+        assertThat(claim.claimId()).isNotBlank();
+
+        AuditEntry aborted = leased.abortReplay(succeeded.id(), claim.claimId(), "wedged worker");
+
+        assertThat(aborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(aborted.replay().claimId()).isEqualTo(claim.claimId());
+        assertThat(aborted.replay().leaseExpiresAt()).isNull();
+        assertThat(aborted.replay().nextRetryAt()).isNull();
+        assertThat(aborted.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(aborted.result()).isEqualTo(succeeded.result());
+        assertThat(aborted.completedAt()).isEqualTo(succeeded.completedAt());
+
+        // REQ-06: exactly one transition wins — the owning replay can no longer complete or renew.
+        assertThat(leased.completeReplay(succeeded.id(), claim.ownerToken(), ReplayState.VERIFIED,
+                "results match")).isFalse();
+        assertThat(leased.renewReplayLease(succeeded.id(), claim.ownerToken())).isEmpty();
+        AuditEntry after = leased.find(succeeded.id()).orElseThrow();
+        assertThat(after.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(after.replay().detail()).isEqualTo("replay aborted: wedged worker");
+
+        // REQ-03: the abort never moves the lease-exhaustion / quarantine counters.
+        assertThat(leased.quarantineStatus().totalExpirationCount()).isZero();
+        assertThat(leased.quarantineStatus().quarantinedCount()).isZero();
+
+        // REQ-04: exactly one payload-free abort row.
+        List<ReplayAbortRecord> rows = leased.abortLog(10);
+        assertThat(rows).hasSize(1);
+        ReplayAbortRecord row = rows.get(0);
+        assertThat(row.status()).isEqualTo("ABORTED");
+        assertThat(row.entryId()).isEqualTo(succeeded.id());
+        assertThat(row.operation()).isEqualTo(OperationType.CRYPTO_HASH);
+        assertThat(row.claimId()).isEqualTo(claim.claimId());
+        assertThat(row.reason()).isEqualTo("wedged worker");
+        assertThat(row.abortedAt()).isEqualTo(ABORT_START);
+        assertThat(row.toString()).doesNotContain("abc123").doesNotContain("Hello World");
+    }
+
+    @Test
+    @DisplayName("abort requires the current claimId and is terminal: stale, blank or completed replays are a no-mutation 409")
+    void abortRequiresCurrentClaimIdAndIsTerminal() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0002");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), "not-the-claim", "nope"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("claimId");
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), "  ", "nope"))
+                .isInstanceOf(ReplayConflictException.class);
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), null, "nope"))
+                .isInstanceOf(ReplayConflictException.class);
+
+        AuditEntry after = leased.find(succeeded.id()).orElseThrow();
+        assertThat(after.replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(after.replay().claimId()).isEqualTo(claim.claimId());
+        assertThat(after.replay().leaseExpiresAt()).isEqualTo(claim.leaseExpiresAt());
+        assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(leased.abortLog(10)).isEmpty();
+        // the rightful owner is untouched by the refused aborts
+        assertThat(leased.renewReplayLease(succeeded.id(), claim.ownerToken())).isPresent();
+
+        // ABORTED is terminal for the winning claim; a completed replay refuses abort with its claimId
+        assertThat(leased.completeReplay(succeeded.id(), claim.ownerToken(), ReplayState.MISMATCH,
+                "digest differs")).isTrue();
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), claim.claimId(), "terminal"))
+                .isInstanceOf(ReplayConflictException.class);
+        assertThat(leased.find(succeeded.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.MISMATCH);
+        assertThat(leased.abortLog(10)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("a repeat abort with the current claimId is idempotent: 200 and no second abort row")
+    void repeatAbortIsIdempotent() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0003");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+
+        AuditEntry first = leased.abortReplay(succeeded.id(), claim.claimId(), "first");
+        AuditEntry second = leased.abortReplay(succeeded.id(), claim.claimId(), "second");
+
+        assertThat(second.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(second.replay().detail()).isEqualTo(first.replay().detail());
+        assertThat(second.replay().claimId()).isEqualTo(claim.claimId());
+        assertThat(leased.abortLog(10)).hasSize(1);
+        assertThat(leased.abortLog(10).get(0).reason()).isEqualTo("first");
+    }
+
+    @Test
+    @DisplayName("abort rejects a stale claimId, an expired lease or a terminal replay without mutation")
+    void abortRejectsStaleClaimIdExpiredLeaseAndTerminalReplayWithoutMutation() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0004");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), "stale-claim-id", "nope"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("claimId");
+        clock.advanceSeconds(30);
+
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), claim.claimId(), "too late"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("reaper");
+
+        AuditEntry after = leased.find(succeeded.id()).orElseThrow();
+        assertThat(after.replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(after.replay().claimId()).isEqualTo(claim.claimId());
+        assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(leased.abortLog(10)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("abort of a terminal replay or of an unclaimed entry is a no-mutation 409")
+    void abortRejectsTerminalReplayWithoutMutation() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+
+        AuditEntry neverClaimed = liveClaimedEntry(leased, "req-abort0005");
+        assertThatThrownBy(() -> leased.abortReplay(neverClaimed.id(), "any-claim", "no claim"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("claimId");
+        assertThat(leased.find(neverClaimed.id()).orElseThrow().replay()).isNull();
+
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0006");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+        assertThat(leased.completeReplay(succeeded.id(), claim.ownerToken(), ReplayState.MISMATCH,
+                "digest differs")).isTrue();
+
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), claim.claimId(), "terminal"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("claimId");
+
+        AuditEntry after = leased.find(succeeded.id()).orElseThrow();
+        assertThat(after.replay().state()).isEqualTo(ReplayState.MISMATCH);
+        assertThat(after.replay().detail()).isEqualTo("digest differs");
+        assertThat(leased.abortLog(10)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("abort of an unknown or evicted entry is 404 NOT_FOUND")
+    void abortUnknownIdReturns404() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 2);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0007");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+
+        assertThatThrownBy(() -> leased.abortReplay("missing-entry", claim.claimId(), "gone"))
+                .isInstanceOf(AuditEntryNotFoundException.class);
+
+        // evict the claimed entry, then abort it: still 404, still no abort row
+        leased.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-abort0008");
+        leased.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-abort0009");
+        assertThat(leased.find(succeeded.id())).isEmpty();
+
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), claim.claimId(), "evicted"))
+                .isInstanceOf(AuditEntryNotFoundException.class);
+        assertThat(leased.abortLog(10)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("the abort log is bounded by max-entries, read newest-first and carries no payloads")
+    void abortLogIsBoundedNewestFirstAndPayloadFree() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 2);
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            AuditEntry succeeded = liveClaimedEntry(leased, String.format("req-abort%04d", i));
+            ReplayClaim claim = leased.claimReplay(succeeded.id());
+            clock.advanceSeconds(1);
+            leased.abortReplay(succeeded.id(), claim.claimId(), "reason-" + i);
+            ids.add(succeeded.id());
+        }
+
+        List<ReplayAbortRecord> rows = leased.abortLog(10);
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).entryId()).isEqualTo(ids.get(2));
+        assertThat(rows.get(1).entryId()).isEqualTo(ids.get(1));
+        assertThat(rows.get(0).reason()).isEqualTo("reason-2");
+        rows.forEach(row -> assertThat(row.toString())
+                .doesNotContain("abc123")
+                .doesNotContain("Hello World")
+                .doesNotContain("ownerToken")
+                .doesNotContain("leaseExpiresAt")
+                .doesNotContain("nextRetryAt"));
+        assertThat(leased.abortLog(1)).hasSize(1);
+        assertThat(leased.abortLog(0)).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("a maximal operator reason is clamped to 200 units without leaving a lone surrogate")
+    void abortClampsReasonWithoutSplittingSurrogatePairs() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0005");
+        ReplayClaim claim = leased.claimReplay(succeeded.id());
+        // "a" + 99 emoji + "b" is 200 UTF-16 units, so the prefixed detail cut falls mid-pair.
+        String reason = "a" + "\uD83D\uDE00".repeat(99) + "b";
+        assertThat(reason.length()).isEqualTo(200);
+
+        AuditEntry aborted = leased.abortReplay(succeeded.id(), claim.claimId(), reason);
+
+        String detail = aborted.replay().detail();
+        String logged = leased.abortLog(10).get(0).reason();
+        assertThat(logged).isEqualTo(reason);
+        // The prefixed detail is cut at 200 units; the pair straddling the cut is dropped whole.
+        assertThat(detail).isEqualTo("replay aborted: " + reason.substring(0, 183));
+        assertThatDetailEndsOnAWholeCodePoint(detail);
+
+        // A second, larger reason exercises the abort-row clamp itself (200-unit cut inside a pair).
+        AuditEntry other = liveClaimedEntry(leased, "req-abort0006");
+        ReplayClaim otherClaim = leased.claimReplay(other.id());
+        String oversized = "a" + "\uD83D\uDE00".repeat(100) + "b";
+        assertThat(oversized.length()).isEqualTo(202);
+        leased.abortReplay(other.id(), otherClaim.claimId(), oversized);
+        String clamped = leased.abortLog(10).get(0).reason();
+        assertThat(clamped).isEqualTo(oversized.substring(0, 199)).hasSize(199);
+        assertThatDetailEndsOnAWholeCodePoint(clamped);
+    }
+
+    private static void assertThatDetailEndsOnAWholeCodePoint(String text) {
+        assertThat(Character.isLowSurrogate(text.charAt(text.length() - 1))).isTrue();
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isHighSurrogate(text.charAt(i))) {
+                assertThat(i + 1 < text.length()).isTrue();
+                assertThat(Character.isLowSurrogate(text.charAt(i + 1))).isTrue();
+                i++;
+            } else {
+                assertThat(Character.isLowSurrogate(text.charAt(i))).isFalse();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("an aborted entry stays replayable: a new claim mints a fresh claimId and the old one is stale")
+    void abortedEntryIsReplayableUnderAFreshClaim() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-abort0010");
+        ReplayClaim abortedClaim = leased.claimReplay(succeeded.id());
+        leased.abortReplay(succeeded.id(), abortedClaim.claimId(), "operator abort");
+
+        ReplayClaim fresh = leased.claimReplay(succeeded.id());
+
+        assertThat(fresh.claimId()).isNotEqualTo(abortedClaim.claimId());
+        assertThat(fresh.entry().replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(fresh.entry().state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(fresh.entry().completedAt()).isEqualTo(succeeded.completedAt());
+        assertThatThrownBy(() -> leased.abortReplay(succeeded.id(), abortedClaim.claimId(), "stale"))
+                .isInstanceOf(ReplayConflictException.class);
+        assertThat(leased.completeReplay(succeeded.id(), fresh.ownerToken(), ReplayState.VERIFIED,
+                "results match")).isTrue();
+        assertThat(leased.find(succeeded.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.VERIFIED);
+        assertThat(leased.abortLog(10)).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("abort versus completion: 50 races, exactly one winner each, no VERIFIED plus abort round")
+    void abortVersusCompleteRacesHaveExactlyOneWinner() throws Exception {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        int rounds = 50;
+        AuditJournalService leased = leasedJournal(clock, rounds * 4);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        int completions = 0;
+        int aborts = 0;
+        try {
+            for (int round = 0; round < rounds; round++) {
+                AuditEntry succeeded = liveClaimedEntry(leased, String.format("req-race%04d", round));
+                ReplayClaim claim = leased.claimReplay(succeeded.id());
+                CountDownLatch start = new CountDownLatch(1);
+                Future<Boolean> completion = pool.submit(() -> {
+                    start.await();
+                    return leased.completeReplay(succeeded.id(), claim.ownerToken(),
+                            ReplayState.VERIFIED, "results match");
+                });
+                Future<Boolean> abort = pool.submit(() -> {
+                    start.await();
+                    try {
+                        leased.abortReplay(succeeded.id(), claim.claimId(), "race abort");
+                        return true;
+                    } catch (ReplayConflictException expected) {
+                        return false;
+                    }
+                });
+                start.countDown();
+                boolean completed = completion.get(10, TimeUnit.SECONDS);
+                boolean aborted = abort.get(10, TimeUnit.SECONDS);
+
+                assertThat(completed ^ aborted)
+                        .as("round %s must have exactly one winner", round).isTrue();
+                AuditEntry after = leased.find(succeeded.id()).orElseThrow();
+                assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+                assertThat(after.result()).isEqualTo(succeeded.result());
+                assertThat(after.completedAt()).isEqualTo(succeeded.completedAt());
+                boolean abortRowExists = leased.abortLog(rounds * 4).stream()
+                        .anyMatch(row -> row.entryId().equals(succeeded.id()));
+                if (completed) {
+                    completions++;
+                    assertThat(after.replay().state()).isEqualTo(ReplayState.VERIFIED);
+                    assertThat(abortRowExists).as("VERIFIED round %s has no abort row", round).isFalse();
+                } else {
+                    aborts++;
+                    assertThat(after.replay().state()).isEqualTo(ReplayState.ABORTED);
+                    assertThat(abortRowExists).as("aborted round %s has exactly one row", round).isTrue();
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(completions + aborts).isEqualTo(rounds);
+        assertThat(leased.abortLog(rounds * 4)).hasSize(aborts);
     }
 }

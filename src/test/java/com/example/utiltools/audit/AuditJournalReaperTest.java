@@ -829,4 +829,43 @@ class AuditJournalReaperTest {
         }
         return tally;
     }
+
+    // ---- UTILTOOLS-155: an ABORTED claim is invisible to the reaper (REQ-01, REQ-03, REQ-06) ----
+
+    @Test
+    @DisplayName("an ABORTED claim is never reaped: no tombstone, no exhaustion count, still replayable")
+    void reaperIgnoresAbortedClaimAndLaterClaimGetsNewClaimId() {
+        AuditEntry pending = journal.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-abort-rp");
+        AuditEntry succeeded = journal.succeed(pending.id(), hashResponse());
+        ReplayClaim claim = journal.claimReplay(succeeded.id());
+
+        AuditEntry aborted = journal.abortReplay(succeeded.id(), claim.claimId(), "operator abort");
+        assertThat(aborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(aborted.replay().leaseExpiresAt()).isNull();
+
+        // well past the original lease: the reaper must not see a claim to roll back
+        clock.advanceSeconds(LEASE_SECONDS * 4);
+
+        assertThat(journal.reap()).isZero();
+        assertThat(journal.reapLog(10)).isEmpty();
+        assertThat(journal.quarantineStatus().totalExpirationCount()).isZero();
+        assertThat(journal.quarantineStatus().quarantinedCount()).isZero();
+        assertThat(journal.abortLog(10)).hasSize(1);
+
+        AuditEntry after = journal.find(succeeded.id()).orElseThrow();
+        assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(after.result()).isEqualTo(succeeded.result());
+        assertThat(after.completedAt()).isEqualTo(succeeded.completedAt());
+        assertThat(after.errorCode()).isNull();
+        assertThat(after.replay().state()).isEqualTo(ReplayState.ABORTED);
+
+        // the aborted claim's lease is gone, so the old owner cannot revive it
+        assertThat(journal.completeReplay(succeeded.id(), claim.ownerToken(), ReplayState.VERIFIED,
+                "results match")).isFalse();
+
+        ReplayClaim fresh = journal.claimReplay(succeeded.id());
+        assertThat(fresh.claimId()).isNotEqualTo(claim.claimId());
+        assertThat(fresh.entry().replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(journal.abortLog(10)).hasSize(1);
+    }
 }

@@ -27,6 +27,11 @@ final class MutableAuditClock extends Clock {
         this.now = now.plusSeconds(seconds);
     }
 
+    /** Rewinds to an earlier instant so a test can restore the clock it borrowed. */
+    void reset(Instant instant) {
+        this.now = instant;
+    }
+
     @Override
     public ZoneId getZone() {
         return zone;
