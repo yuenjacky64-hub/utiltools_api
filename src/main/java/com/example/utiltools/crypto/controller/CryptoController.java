@@ -87,7 +87,7 @@ public class CryptoController {
     }
 
     @PostMapping("/url")
-    @Operation(summary = "Percent-encode or decode URL components", description = "Deterministic UTF-8 percent-encoding for COMPONENT (RFC 3986 unreserved bytes, space as %20), PATH (additionally preserves /) and FORM (application/x-www-form-urlencoded, space as +) modes")
+    @Operation(summary = "Percent-encode or decode URL components", description = "Deterministic UTF-8 percent-encoding for COMPONENT (RFC 3986 unreserved bytes, space as %20), PATH (additionally preserves /) and FORM (application/x-www-form-urlencoded, space as +) modes. Content is capped at 8192 characters.")
     public ApiResponse<UrlResponse> url(@Valid @RequestBody UrlRequest request) {
         UrlResponse result = auditedOperations.url(request);
         return ApiResponse.success(result, "URL operation completed successfully");
