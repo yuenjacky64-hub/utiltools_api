@@ -11,6 +11,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -121,6 +123,78 @@ final class MaintenancePassStatusTest {
                 .andExpect(jsonPath("$.data.recentTransitions[1].to").value(CircuitState.OPEN.name()))
                 .andExpect(jsonPath("$.data.recentTransitions[0].trigger").value("QUARANTINE"))
                 .andExpect(jsonPath("$.data.recentTransitions[1].at").value("2026-01-01T00:00:00Z"));
+    }
+
+    @Test
+    @DisplayName("a timed-out pass reports its deadline, timeout count, timestamp and overrun flag")
+    void shouldReportTimeoutTelemetry() throws Exception {
+        MaintenancePass pass = MaintenancePass.JOBS_REAP_EXPIRED_EXECUTIONS;
+        Instant start = Instant.parse("2026-01-01T00:00:00Z");
+        MutableClock clock = new MutableClock(start);
+        MaintenanceSchedulingProperties properties =
+                new MaintenanceSchedulingProperties(8, "maintenance-", 5, 3, 1, 60_000L, 10_000L, 120L);
+        MaintenancePassGuard timedGuard = new MaintenancePassGuard(properties, clock);
+        MockMvc timed = buildMockMvc(new SchedulerStatusController(taskScheduler, properties, timedGuard));
+
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            try {
+                timedGuard.run(pass, () -> {
+                    while (true) {
+                        try {
+                            release.await();
+                            return;
+                        } catch (InterruptedException ignored) {
+                            // a body that ignores interruption: it stays alive after the deadline
+                        }
+                    }
+                });
+            } catch (PassTimeoutException expected) {
+                // the deadline fired; the tick was recorded as a timeout and rethrown
+            }
+
+            int index = pass.ordinal();
+            timed.perform(get("/api/v1/utils/maintenance/passes"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.passes[" + index + "].pass").value(pass.name()))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].timeoutMs").value(120))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].timeouts").value(1))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].lastTimeoutAt")
+                            .value("2026-01-01T00:00:00Z"))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].overrunning").value(true))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].overruns").value(0))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].lastOutcome").value("TIMED_OUT"))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].failed").value(1))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].succeeded").value(0))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].state")
+                            .value(CircuitState.CLOSED.name()));
+
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (timedGuard.snapshot().stream().anyMatch(row -> row.overrunning())
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(20L);
+            }
+
+            MvcResult first = timed.perform(get("/api/v1/utils/maintenance/passes"))
+                    .andExpect(status().isOk()).andReturn();
+            MvcResult second = timed.perform(get("/api/v1/utils/maintenance/passes"))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode firstData = mapper.readTree(first.getResponse().getContentAsString()).get("data");
+            JsonNode secondData = mapper.readTree(second.getResponse().getContentAsString()).get("data");
+
+            // two consecutive GETs leave every counter, timeout field and circuit field unchanged
+            assertThat(secondData).isEqualTo(firstData);
+            JsonNode row = firstData.get("passes").get(index);
+            assertThat(row.get("timeoutMs").asLong()).isEqualTo(120L);
+            assertThat(row.get("timeouts").asLong()).isEqualTo(1L);
+            assertThat(row.get("overruns").asLong()).isZero();
+            assertThat(row.get("overrunning").asBoolean()).isFalse();
+            assertThat(row.get("lastTimeoutAt").asText()).isEqualTo("2026-01-01T00:00:00Z");
+            assertThat(row.get("state").asText()).isEqualTo(CircuitState.CLOSED.name());
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test

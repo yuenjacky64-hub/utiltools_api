@@ -35,24 +35,65 @@ final class MaintenanceSchedulingPropertiesTest {
     }
 
     @Test
-    @DisplayName("documented pass-* defaults: 3 failures, 1 success, 60s cooldown, 10s probe lease")
+    @DisplayName("documented pass-* defaults: 3 failures, 1 success, 60s cooldown, 10s probe lease, 30s timeout")
     void passDefaults() {
         MaintenanceSchedulingProperties properties = MaintenanceSchedulingProperties.defaults();
         assertThat(properties.passFailureThreshold()).isEqualTo(3);
         assertThat(properties.passSuccessThreshold()).isEqualTo(1);
         assertThat(properties.passCooldownMs()).isEqualTo(60_000L);
         assertThat(properties.passProbeLeaseMs()).isEqualTo(10_000L);
+        assertThat(properties.passTimeoutMs()).isEqualTo(30_000L);
+        assertThat(MaintenanceSchedulingProperties.DEFAULT_PASS_TIMEOUT_MS).isEqualTo(30_000L);
+    }
+
+    @Test
+    @DisplayName("pass-timeout-ms bounds fail startup; 1 and 3600000 are accepted")
+    void passTimeoutBounds() {
+        assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 1,
+                60_000L, 10_000L, 0L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("utiltools.scheduling.pass-timeout-ms")
+                .hasMessageContaining("got 0");
+        assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 1,
+                60_000L, 10_000L, 3_600_001L))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("utiltools.scheduling.pass-timeout-ms");
+        assertThat(new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 1, 60_000L,
+                10_000L, 1L).passTimeoutMs()).isEqualTo(1L);
+        assertThat(new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 1, 60_000L,
+                10_000L, 3_600_000L).passTimeoutMs()).isEqualTo(3_600_000L);
+        assertThat(new MaintenanceSchedulingProperties(8, "maintenance-", 30).passTimeoutMs())
+                .isEqualTo(MaintenanceSchedulingProperties.DEFAULT_PASS_TIMEOUT_MS);
+    }
+
+    @Test
+    @DisplayName("binding pass-timeout-ms=0 fails startup naming the property")
+    void bindPassTimeoutZeroFails() {
+        Map<String, Object> source =
+                Map.of("utiltools.scheduling.pass-timeout-ms", Collections.singletonList("0"));
+        assertThatThrownBy(() -> bind(source, -1, null, 0, "pass-timeout-ms"))
+                .isInstanceOf(BindException.class)
+                .rootCause()
+                .hasMessageContaining("utiltools.scheduling.pass-timeout-ms");
+    }
+
+    @Test
+    @DisplayName("binding a custom pass-timeout-ms passes through")
+    void bindPassTimeoutCustomValue() {
+        Map<String, Object> source =
+                Map.of("utiltools.scheduling.pass-timeout-ms", Collections.singletonList("1500"));
+        assertThat(bind(source, -1, null, 0, "pass-timeout-ms").passTimeoutMs()).isEqualTo(1_500L);
     }
 
     @Test
     @DisplayName("pass-failure-threshold below the bound fails startup")
     void passFailureThresholdOutOfBoundsFailsStartup() {
         assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 0, 1,
-                60_000L, 10_000L))
+                60_000L, 10_000L, 30_000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("utiltools.scheduling.pass-failure-threshold");
         assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 101, 1,
-                60_000L, 10_000L))
+                60_000L, 10_000L, 30_000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("utiltools.scheduling.pass-failure-threshold");
     }
@@ -61,19 +102,19 @@ final class MaintenanceSchedulingPropertiesTest {
     @DisplayName("pass-success-threshold, pass-cooldown-ms and pass-probe-lease-ms bounds fail startup")
     void passCooldownAndProbeLeaseBoundsFailStartup() {
         assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 0,
-                60_000L, 10_000L))
+                60_000L, 10_000L, 30_000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("utiltools.scheduling.pass-success-threshold");
         assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 11,
-                60_000L, 10_000L))
+                60_000L, 10_000L, 30_000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("utiltools.scheduling.pass-success-threshold");
         assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 1,
-                -1L, 10_000L))
+                -1L, 10_000L, 30_000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("utiltools.scheduling.pass-cooldown-ms");
         assertThatThrownBy(() -> new MaintenanceSchedulingProperties(8, "maintenance-", 30, 3, 1,
-                60_000L, 0L))
+                60_000L, 0L, 30_000L))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("utiltools.scheduling.pass-probe-lease-ms");
     }

@@ -14,6 +14,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -27,11 +28,25 @@ import java.util.concurrent.atomic.AtomicLong;
  * invoked; after {@code utiltools.scheduling.pass-cooldown-ms} exactly one {@code HALF_OPEN} probe
  * is admitted, and a successful probe closes the pass again.</p>
  *
+ * <p>Each tick is bounded by {@code utiltools.scheduling.pass-timeout-ms}: the body runs on a
+ * daemon attempt thread named {@code <thread-name-prefix>pass-<PASS>-<n>} while the scheduler lane
+ * keeps the breaker admission and waits in {@code join(deadline)}. A body that has not terminated
+ * by the deadline is interrupted and turned into a {@link PassTimeoutException} thrown inside the
+ * breaker delegate, so the existing failure threshold, cooldown and probe lease quarantine the pass
+ * while the lane is released immediately. A body that ignores interruption stays alive as that
+ * pass's single <em>abandoned</em> attempt: further ticks are refused and counted as
+ * {@code overruns} instead of spawning more threads, and the flag clears when the body exits.</p>
+ *
  * <p>The breaker is built here and never exposed as a bean: the application context keeps exactly
  * one {@code CircuitBreaker} bean (INV-2). The guard owns telemetry only — state,
  * {@code consecutiveFailures} and {@code nextProbeAt} are read from the breaker, so the two can
  * never drift. Pass failures are never written into {@code AuditJournalService}: its reaper is one
  * of the guarded passes, so journaling a failure would recurse (INV-6).</p>
+ *
+ * <p>{@link #run(MaintenancePass, Runnable)} is never invoked from inside a pass body: each of the
+ * eight {@code @Scheduled} methods calls it exactly once and no body re-enters the guard. An
+ * attempt thread inherits none of the caller's breaker admission, so a nested guarded call would be
+ * admitted independently — which is why nesting is forbidden (INV-A).</p>
  *
  * <p>Every timestamp comes from the injected {@link Clock} (INV-7), which keeps cooldown and probe
  * behaviour testable without sleeping.</p>
@@ -47,14 +62,30 @@ public final class MaintenancePassGuard {
     /** Upper bound on {@code recentTransitions} in the status route and in {@link #recentTransitions(int)}. */
     public static final int MAX_RECENT_TRANSITIONS = 20;
 
+    /** Grace given to an interrupted attempt body before it is treated as abandoned (REQ-04). */
+    public static final long INTERRUPT_GRACE_MS = 100L;
+
+    /**
+     * Cap on simultaneously live attempt threads: at most one live attempt per {@link MaintenancePass}
+     * for the eight documented passes, so the ninth concurrent attempt is refused, not spawned (REQ-04).
+     */
+    public static final int MAX_ATTEMPT_THREADS = 8;
+
     private final CircuitBreaker breaker;
     private final Clock clock;
+    private final long passTimeoutMs;
+    private final String attemptThreadPrefix;
+    /** Live attempt threads across every pass; capped by {@value #MAX_ATTEMPT_THREADS}. */
+    private final AtomicInteger liveAttemptThreads = new AtomicInteger();
+    private final AtomicLong attemptSequence = new AtomicLong();
     /** Fixed shape after construction, so concurrent ticks never restructure it (INV-3). */
     private final Map<MaintenancePass, PassState> states = new EnumMap<>(MaintenancePass.class);
 
     public MaintenancePassGuard(MaintenanceSchedulingProperties properties, Clock clock) {
         Objects.requireNonNull(properties, "properties");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.passTimeoutMs = properties.passTimeoutMs();
+        this.attemptThreadPrefix = properties.threadNamePrefix() + "pass-";
         this.breaker = new CircuitBreaker(
                 BREAKER_NAME,
                 new CircuitBreakerConfig(
@@ -74,20 +105,58 @@ public final class MaintenancePassGuard {
         return new MaintenancePassGuard(MaintenanceSchedulingProperties.defaults(), Clock.systemUTC());
     }
 
+    /** The configured per-tick execution deadline, in milliseconds (REQ-01 / REQ-05). */
+    public long passTimeoutMs() {
+        return passTimeoutMs;
+    }
+
     /**
-     * Runs {@code body} under the pass's own circuit.
+     * Runs {@code body} under the pass's own circuit, bounded by {@code pass-timeout-ms}.
      *
      * <p>A refused tick (the pass is {@code OPEN}, or its probe lease is taken) is counted as
-     * {@code skipped} and the body is not invoked. A failing body is counted as {@code failed} and
-     * rethrown unchanged, so the scheduler still logs the pass (INV-5).</p>
+     * {@code skipped} and the body is not invoked. A tick refused because an earlier attempt for the
+     * same pass is still alive — or because the attempt cap is reached — is counted as
+     * {@code overrun} and never enters the circuit. A failing body is counted as {@code failed} and
+     * rethrown unchanged; a body that outlives the deadline is counted as {@code failed} and
+     * {@code timed out} and rethrown as {@link PassTimeoutException}, so the scheduler still logs
+     * every tick (INV-5).</p>
      */
     public void run(MaintenancePass pass, Runnable body) {
         Objects.requireNonNull(pass, "pass");
         Objects.requireNonNull(body, "body");
         PassState state = states.get(pass);
+
+        // Row 3: a timed-out body for this pass is still alive -> refuse the tick, do not leak threads.
+        Attempt abandoned = state.abandoned;
+        if (abandoned != null) {
+            if (abandoned.isAlive()) {
+                state.overruns.incrementAndGet();
+                state.lastOutcome = Outcome.OVERRUN;
+                return;
+            }
+            // The abandoned body has exited: normal recovery proceeds.
+            if (state.abandoned == abandoned) {
+                state.abandoned = null;
+            }
+        }
+
+        // Row 4: global attempt cap -> refuse the tick before admission, so the circuit stays clean.
+        if (liveAttemptThreads.incrementAndGet() > MAX_ATTEMPT_THREADS) {
+            liveAttemptThreads.decrementAndGet();
+            state.overruns.incrementAndGet();
+            state.lastOutcome = Outcome.OVERRUN;
+            return;
+        }
+
+        boolean[] slotHandedOver = new boolean[1];
         try {
             breaker.execute(pass.name(), () -> {
-                body.run();
+                Attempt attempt =
+                        new Attempt(attemptThreadPrefix + pass.name() + "-"
+                                + attemptSequence.incrementAndGet(), state, body, liveAttemptThreads);
+                attempt.start();
+                slotHandedOver[0] = true;
+                runWithinDeadline(pass, state, attempt);
                 return null;
             });
             state.succeeded.incrementAndGet();
@@ -96,12 +165,67 @@ public final class MaintenancePassGuard {
         } catch (CircuitBreakerOpenException refused) {
             state.skipped.incrementAndGet();
             state.lastOutcome = Outcome.SKIPPED;
+        } catch (PassTimeoutException timeout) {
+            state.failed.incrementAndGet();
+            state.timeouts.incrementAndGet();
+            Instant failedAt = clock.instant();
+            state.lastFailureAt = failedAt;
+            state.lastTimeoutAt = failedAt;
+            state.lastOutcome = Outcome.TIMED_OUT;
+            throw timeout;
         } catch (RuntimeException | Error failure) {
             state.failed.incrementAndGet();
             state.lastFailureAt = clock.instant();
             state.lastOutcome = Outcome.FAILED;
             throw failure;
+        } finally {
+            // The attempt thread releases its own slot as it dies; a slot whose attempt was never
+            // started (refused tick, failed start) or never created (open circuit) is ours.
+            if (!slotHandedOver[0]) {
+                liveAttemptThreads.decrementAndGet();
+            }
         }
+    }
+
+    /**
+     * Waits at most {@code pass-timeout-ms} for {@code attempt} and translates the outcome: a
+     * deadline miss interrupts the body, bounds it as this pass's abandoned attempt and throws
+     * {@link PassTimeoutException}; a terminated attempt rethrows the body's own throwable unchanged.
+     */
+    private void runWithinDeadline(MaintenancePass pass, PassState state, Attempt attempt) {
+        try {
+            attempt.join(passTimeoutMs);
+        } catch (InterruptedException interrupted) {
+            // Shutdown interrupted the lane: keep the interrupt flag, but never skip the bookkeeping.
+            Thread.currentThread().interrupt();
+        }
+        if (attempt.isAlive()) {
+            attempt.interrupt();
+            try {
+                attempt.join(INTERRUPT_GRACE_MS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            if (attempt.isAlive()) {
+                state.abandoned = attempt;
+                if (!attempt.isAlive() && state.abandoned == attempt) {
+                    // Died inside the publication window: clear the flag so the pass recovers.
+                    state.abandoned = null;
+                }
+            }
+            throw new PassTimeoutException(pass, passTimeoutMs);
+        }
+        Throwable failure = attempt.failure();
+        if (failure == null) {
+            return;
+        }
+        if (failure instanceof RuntimeException runtimeFailure) {
+            throw runtimeFailure;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        throw new IllegalStateException("maintenance pass " + pass.name() + " failed", failure);
     }
 
     /** One row per {@link MaintenancePass}, in enum declaration order; read-only (INV-3). */
@@ -138,34 +262,94 @@ public final class MaintenancePassGuard {
         Instant nextProbeAt = circuitState == CircuitState.OPEN ? breaker.resetAt(pass.name()) : null;
         return new PassSnapshot(pass, circuitState, breaker.consecutiveFailures(pass.name()),
                 state.lastOutcome, state.lastFailureAt, state.lastSuccessAt, nextProbeAt,
-                state.succeeded.get(), state.failed.get(), state.skipped.get());
+                state.succeeded.get(), state.failed.get(), state.skipped.get(), passTimeoutMs,
+                state.timeouts.get(), state.lastTimeoutAt, state.abandoned != null,
+                state.overruns.get());
     }
 
-    /** What the last admitted or refused tick did; {@code NONE} until the first tick. */
+    /** What the last admitted, refused or overrun tick did; {@code NONE} until the first tick. */
     public enum Outcome {
         NONE,
         SUCCEEDED,
         FAILED,
-        SKIPPED
+        SKIPPED,
+        /** The body outlived {@code pass-timeout-ms}; counted as a failure at the deadline. */
+        TIMED_OUT,
+        /**
+         * The tick was refused before admission: either an earlier attempt for this pass is still
+         * alive (it ignored interruption) or the {@value #MAX_ATTEMPT_THREADS} attempt cap is reached.
+         */
+        OVERRUN
     }
 
     /** Read-only view of one pass: circuit state plus the guard's telemetry counters. */
     public record PassSnapshot(MaintenancePass pass, CircuitState state, int consecutiveFailures,
             Outcome lastOutcome, Instant lastFailureAt, Instant lastSuccessAt, Instant nextProbeAt,
-            long succeeded, long failed, long skipped) {
+            long succeeded, long failed, long skipped,
+            long timeoutMs, long timeouts, Instant lastTimeoutAt, boolean overrunning,
+            long overruns) {
     }
 
     /**
      * Mutable telemetry for one pass. Counters are {@link AtomicLong}s and the timestamp/outcome
      * fields are {@code volatile}, so eight pool lanes can tick concurrently without a guard lock.
+     *
+     * <p>{@code abandoned} is written by the lane that timed the tick out ({@code null -> Attempt})
+     * and cleared by the attempt thread as it dies, or by the next tick once the attempt is dead.</p>
      */
     private static final class PassState {
 
         private final AtomicLong succeeded = new AtomicLong();
         private final AtomicLong failed = new AtomicLong();
         private final AtomicLong skipped = new AtomicLong();
+        private final AtomicLong timeouts = new AtomicLong();
+        private final AtomicLong overruns = new AtomicLong();
         private volatile Instant lastFailureAt;
         private volatile Instant lastSuccessAt;
+        private volatile Instant lastTimeoutAt;
         private volatile Outcome lastOutcome = Outcome.NONE;
+        private volatile Attempt abandoned;
+    }
+
+    /**
+     * One bounded execution of a pass body: a daemon thread so it can never hold JVM exit or the
+     * scheduler's {@code await-termination-seconds} grace (REQ-06).
+     *
+     * <p>The attempt never touches the breaker, the tick counters or any timestamp — it only stashes
+     * the body's {@link Throwable}, clears its own abandoned flag and releases its attempt slot, so
+     * exactly one counter moves per tick (INV-C).</p>
+     */
+    private static final class Attempt extends Thread {
+
+        private final PassState state;
+        private final Runnable body;
+        private final AtomicInteger liveAttempts;
+        private volatile Throwable failure;
+
+        private Attempt(String name, PassState state, Runnable body, AtomicInteger liveAttempts) {
+            super(name);
+            this.state = state;
+            this.body = body;
+            this.liveAttempts = liveAttempts;
+            setDaemon(true);
+        }
+
+        @Override
+        public void run() {
+            try {
+                body.run();
+            } catch (Throwable thrown) {
+                failure = thrown;
+            } finally {
+                if (state.abandoned == this) {
+                    state.abandoned = null;
+                }
+                liveAttempts.decrementAndGet();
+            }
+        }
+
+        private Throwable failure() {
+            return failure;
+        }
     }
 }
