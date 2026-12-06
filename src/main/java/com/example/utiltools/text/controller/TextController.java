@@ -6,6 +6,8 @@ import com.example.utiltools.text.dto.TextDiffRequest;
 import com.example.utiltools.text.dto.TextDiffResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
+import com.example.utiltools.text.dto.TextLinesRequest;
+import com.example.utiltools.text.dto.TextLinesResponse;
 import com.example.utiltools.text.dto.TextMatchRequest;
 import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextReplaceRequest;
@@ -184,5 +186,28 @@ public class TextController {
                     + "be replayed.")
     public ApiResponse<TextWrapResponse> wrap(@Valid @RequestBody TextWrapRequest request) {
         return ApiResponse.success(auditedOperations.wrap(request), "Text wrapped successfully");
+    }
+
+    @PostMapping("/lines")
+    @Operation(summary = "Apply a line-oriented operation to a text block",
+            description = "Applies exactly one line-oriented operation to text: TRIM, REMOVE_EMPTY, DEDUPE, "
+                    + "SORT_ASC or SORT_DESC. The block is first normalized to U+000A line breaks (a CRLF and a lone "
+                    + "CR each become one U+000A, so a CRLF never counts as two breaks), then split on U+000A with a "
+                    + "-1 limit so a trailing newline is a trailing empty line: 'a\\nb\\n' is three input lines and "
+                    + "'a\\nb' two. TRIM replaces every line with its strip() form; REMOVE_EMPTY drops every line whose "
+                    + "stripped form is empty and keeps the rest verbatim; DEDUPE keeps the first occurrence of each "
+                    + "line, comparing the Locale.ROOT-lowercased form unless caseSensitive is true, and keeps that "
+                    + "first occurrence's original text; SORT_ASC and SORT_DESC sort by the same fold with a stable "
+                    + "sort, so lines with equal keys keep their input order and are emitted with their original text. "
+                    + "caseSensitive is optional and defaults to false. Operations do not compose: removedEmptyLines is "
+                    + "0 outside REMOVE_EMPTY and removedDuplicates is 0 outside DEDUPE. The response reports operation "
+                    + "(canonical upper-case), result (LF-joined), inputLineCount, outputLineCount, "
+                    + "removedEmptyLines, removedDuplicates, changed (against the caller's original text) and the "
+                    + "code-point length of result. text is at most 1000000 code points and operation is one of the "
+                    + "five supported values (400 VALIDATION_ERROR otherwise); a result over 1000000 characters, "
+                    + "measured in UTF-16 units, answers 400 BAD_REQUEST before the string is allocated. Every call is "
+                    + "journalled as TEXT_LINES and can be replayed.")
+    public ApiResponse<TextLinesResponse> lines(@Valid @RequestBody TextLinesRequest request) {
+        return ApiResponse.success(auditedOperations.lines(request), "Text lines processed successfully");
     }
 }
