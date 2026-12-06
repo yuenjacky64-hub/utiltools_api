@@ -19,7 +19,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -53,7 +52,7 @@ class ContactSubmissionServiceTest {
     }
 
     private ContactSubmissionService startService(int maxAttempts) {
-        dispatcher = new ControllableDispatcher(new CountDownLatch(1));
+        dispatcher = new ControllableDispatcher();
         service = new ContactSubmissionService(dispatcher, 1, 1, 0L, maxAttempts, LEASE_SECONDS,
                 clock);
         return service;
@@ -61,7 +60,7 @@ class ContactSubmissionServiceTest {
 
     /** startService plus an explicit redrive budget (REQ-04), for the redrive-ceiling cases. */
     private ContactSubmissionService startServiceWithRedrives(int maxAttempts, int maxRedrives) {
-        dispatcher = new ControllableDispatcher(new CountDownLatch(1));
+        dispatcher = new ControllableDispatcher();
         service = new ContactSubmissionService(dispatcher, 1, 1, 0L, maxAttempts, LEASE_SECONDS,
                 1000, 0, clock, 1000, 60_000, 1000, maxRedrives);
         return service;
@@ -70,14 +69,256 @@ class ContactSubmissionServiceTest {
     /** startService plus explicit backoff base/cap (seconds), for the automatic-retry scans. */
     private ContactSubmissionService startServiceWithBackoff(int maxAttempts, int baseSeconds,
             int capSeconds) {
-        dispatcher = new ControllableDispatcher(new CountDownLatch(1));
+        dispatcher = new ControllableDispatcher();
         service = new ContactSubmissionService(dispatcher, 1, 1, 0L, maxAttempts, LEASE_SECONDS,
                 1000, 0, clock, baseSeconds * 1000, capSeconds * 1000, 1000);
         return service;
     }
 
+    /** startService with an explicit worker/queue shape and per-client admission quota (REQ-02). */
+    private ContactSubmissionService startServiceForQuota(int workerCount, int queueCapacity,
+            int maxAttempts, int maxActive) {
+        dispatcher = new ControllableDispatcher();
+        service = new ContactSubmissionService(dispatcher, workerCount, queueCapacity, 0L,
+                maxAttempts, LEASE_SECONDS, 1000, 0, clock, 1000, 60_000, 1000, 3, maxActive);
+        return service;
+    }
+
     private static ContactSubmissionRequest request(String key, String message) {
         return new ContactSubmissionRequest("Ada", "ada@example.com", message, key);
+    }
+
+    /** The named client's active (charged, non-terminal) submission count as tracked by the quota. */
+    private static int activeSubmissionsOf(ContactSubmissionService service, String client) {
+        Map<String, Integer> active = readField(service, "activeSubmissions");
+        Integer count = active.get(client);
+        return count == null ? 0 : count;
+    }
+
+    /** DOD-03 evidence: the global pending counter and, when zero, an empty per-client quota map. */
+    private static void assertCounters(ContactSubmissionService service, int pending) {
+        Object pendingAttempts = readField(service, "pendingAttempts");
+        assertThat(pendingAttempts).isEqualTo(pending);
+        if (pending == 0) {
+            Map<String, Integer> activeSubmissions = readField(service, "activeSubmissions");
+            assertThat(activeSubmissions).isEmpty();
+        }
+    }
+
+    /**
+     * DOD-01 / REQ-02 / REQ-04: with maxActiveSubmissionsPerClient=1, a client's second
+     * non-terminal submission is rejected before any row, mapping or counter moves, another
+     * client's first submission is still admitted, and the over-quota client's same-key duplicate
+     * returns its existing row without a second slot or a second dispatch.
+     */
+    @Test
+    @DisplayName("DOD-01: a client at its quota is rejected while the next client is still admitted")
+    void shouldIsolateQuotaPerClientAndReuseDuplicateRow() {
+        startServiceForQuota(1, 1, 3, 1); // gate 2, one non-terminal row per client
+        dispatcher.holdGenerations.add(1); // client A's attempt stays in flight, keeping its charge
+
+        ContactSubmissionResponse a1 = service.submit(request("k-a", "a payload"), "client-a");
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(a1.id() + "@1"));
+
+        // Client A holds its one quota slot: the second submission is refused with the bounded
+        // counts, before touching a row, an idempotency mapping or a counter (INV-CQ1).
+        assertThatThrownBy(() -> service.submit(request("k-a2", "a second"), "client-a"))
+                .isInstanceOf(ContactQuotaExceededException.class)
+                .satisfies(ex -> {
+                    ContactQuotaExceededException quota = (ContactQuotaExceededException) ex;
+                    assertThat(quota.limit()).isEqualTo(1);
+                    assertThat(quota.activeSubmissions()).isEqualTo(1);
+                });
+        assertThat(submissionRegistry()).hasSize(1);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(1);
+        assertThat(activeSubmissionsOf(service, "client-b")).isEqualTo(0);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+
+        // ...while client B's first submission is still admitted (REQ-02 isolation).
+        ContactSubmissionResponse b1 = service.submit(request(null, "b payload"), "client-b");
+        assertThat(b1.status()).isEqualTo(ContactStatus.DISPATCHING);
+        assertThat(activeSubmissionsOf(service, "client-b")).isEqualTo(1);
+        Object pendingAttempts = readField(service, "pendingAttempts");
+        assertThat(pendingAttempts).isEqualTo(2); // the whole gate is charged
+
+        // A's same-key duplicate returns its existing row - no second quota, no second slot.
+        ContactSubmissionResponse duplicate = service.submit(request("k-a", "a payload"), "client-a");
+        assertThat(duplicate.id()).isEqualTo(a1.id());
+        assertThat(duplicate.status()).isEqualTo(a1.status());
+        assertThat(dispatcher.dispatchOrder()).containsExactly(a1.id() + "@1");
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(1);
+        assertThat(activeSubmissionsOf(service, "client-b")).isEqualTo(1);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(2);
+    }
+
+    /**
+     * DOD-02 / REQ-03: with one worker and a latch-blocked dispatcher, A1, A2, B1 submitted in
+     * that order dispatch A1, then B1, then A2 - B is never queued behind A's whole lane.
+     */
+    @Test
+    @DisplayName("DOD-02: round-robin across client lanes dispatches A1, then B1, then A2")
+    void shouldDispatchRoundRobinAcrossClientLanes() {
+        startServiceForQuota(1, 4, 3, 20); // one worker, latch-blocked dispatcher
+        dispatcher.holdAll = true;
+
+        String a1 = service.submit(request(null, "a1"), "client-a").id();
+        String a2 = service.submit(request(null, "a2"), "client-a").id();
+        String b1 = service.submit(request(null, "b1"), "client-b").id();
+
+        // The first hand-off takes client A's lane head; one worker, so the rest wait in lanes.
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(a1 + "@1"));
+        assertThat(dispatcher.dispatchOrder()).containsExactly(a1 + "@1");
+
+        // Release the held A1: B's single attempt is served before A's remaining lane entry.
+        dispatcher.release().countDown();
+        awaitCondition(() -> dispatcher.dispatchOrder().size() >= 3);
+        assertThat(dispatcher.dispatchOrder()).containsExactly(a1 + "@1", b1 + "@1", a2 + "@1");
+        pollUntil(a2, ContactStatus.DELIVERED);
+        pollUntil(b1, ContactStatus.DELIVERED);
+    }
+
+    /**
+     * DOD-03 / REQ-04: DELIVERED, FAILED, CANCELLED and DEAD_LETTERED each release the client's
+     * quota and the pending slot exactly once; a rejected retry / redrive / queue-full retry
+     * restores the exact pre-admission snapshot and releases nothing; retention eviction moves
+     * rows without touching a counter a second time.
+     */
+    @Test
+    @DisplayName("DOD-03: quota and pending slots are released exactly once on every terminal path")
+    void shouldReleaseClientQuotaExactlyOnceAcrossTerminalTransitions() {
+        // workerCount 1, gate 2, two non-terminal rows per client, retry budget 2, cap of 2 rows.
+        dispatcher = new ControllableDispatcher();
+        service = new ContactSubmissionService(dispatcher, 1, 1, 0L, 2, LEASE_SECONDS, 2, 0,
+                clock, 1000, 60_000, 1000, 3, 2);
+
+        // -- DELIVERED: the completion releases both the client's charge and the pending slot.
+        String delivered = service.submit(request("k-d", "delivered"), "client-a").id();
+        pollUntil(delivered, ContactStatus.DELIVERED);
+        assertCounters(service, 0);
+
+        // -- FAILED: attempt 1 of 2 fails; the terminal transition releases the charge too.
+        dispatcher.failGenerations.add(1);
+        String failed = service.submit(request("k-f", "failed"), "client-a").id();
+        pollUntil(failed, ContactStatus.FAILED);
+        assertCounters(service, 0);
+
+        // -- CANCELLED: one held row in flight, a second row waiting in its lane.
+        dispatcher.holdGenerations.add(1);
+        dispatcher.failGenerations.clear();
+        String held = service.submit(request("k-h", "held"), "client-a").id();
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(held + "@1"));
+        String waiting = service.submit(request("k-w", "waiting"), "client-a").id();
+        assertCounters(service, 2); // both rows charged, one in flight
+        assertThat(service.cancel(waiting).status()).isEqualTo(ContactStatus.CANCELLED);
+        assertCounters(service, 1); // only the held row still holds a slot
+
+        // -- DEAD_LETTERED: the held row fails attempt 1, its retry fails attempt 2.
+        dispatcher.failGenerations.add(1);
+        dispatcher.failGenerations.add(2);
+        dispatcher.holdGenerations.clear();
+        dispatcher.release().countDown();
+        pollUntil(held, ContactStatus.FAILED);
+        assertCounters(service, 0);
+        assertThat(service.retry(held).attempt()).isEqualTo(2);
+        pollUntil(held, ContactStatus.DEAD_LETTERED);
+        assertCounters(service, 0);
+
+        // -- Rejected retry / redrive: the quota-full client-a rows keep both slots, so a retry of
+        //    the FAILED row and a redrive of the DEAD_LETTERED row are refused and each row is
+        //    restored byte-for-byte with the counters untouched (no slot released twice, none lost).
+        // The release gate is re-armed (a latch counts down only once), so q1 stays in flight.
+        dispatcher.holdGenerations.add(1);
+        dispatcher.failGenerations.clear();
+        String q1 = service.submit(request("k-q1", "q1"), "client-a").id();
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(q1 + "@1"));
+        String q2 = service.submit(request("k-q2", "q2"), "client-a").id();
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(2);
+        assertThatThrownBy(() -> service.retry(failed))
+                .isInstanceOf(ContactQuotaExceededException.class);
+        assertThatThrownBy(() -> service.redrive(held))
+                .isInstanceOf(ContactQuotaExceededException.class);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertCounters(service, 2);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(2);
+        // Both held rows complete: the slot they charged comes back exactly once each.
+        dispatcher.release().countDown();
+        pollUntil(q2, ContactStatus.DELIVERED);
+        assertCounters(service, 0);
+
+        // -- Queue-full rejected retry: client-b's two rows fill the gate of 2; client-a's FAILED
+        //    row fails the gate after passing the quota, and its pre-admission snapshot survives.
+        dispatcher.rearmHold(); // keep the gate closed so b1 stays in flight and b2 waits in its lane
+        String b1 = service.submit(request("k-b1", "b1"), "client-b").id();
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(b1 + "@1"));
+        String b2 = service.submit(request("k-b2", "b2"), "client-b").id();
+        ContactSubmissionResponse failedBefore = service.get(failed);
+        assertThatThrownBy(() -> service.retry(failed)).isInstanceOf(ContactQueueFullException.class);
+        assertThat(service.get(failed)).isEqualTo(failedBefore);
+        assertCounters(service, 2);
+        assertThat(activeSubmissionsOf(service, "client-b")).isEqualTo(2);
+        dispatcher.release().countDown();
+        pollUntil(b2, ContactStatus.DELIVERED);
+        assertCounters(service, 0);
+
+        // -- Retention eviction: eight terminal rows against a cap of two; the sweep drops six and
+        //    releases nothing - every charge was already released on its terminal transition.
+        assertThat(service.evictExpiredSubmissions(clock.instant())).isEqualTo(6);
+        assertCounters(service, 0);
+        assertThat(service.get(b2).status()).isEqualTo(ContactStatus.DELIVERED); // a kept row is intact
+        // Re-admission after the sweep: the freed slots are usable again by the same client.
+        String after = service.submit(request("k-after", "after"), "client-a").id();
+        assertThat(service.get(after).status())
+                .isIn(ContactStatus.QUEUED, ContactStatus.DISPATCHING);
+        pollUntil(after, ContactStatus.DELIVERED);
+        assertCounters(service, 0);
+    }
+
+    /**
+     * DOD-05 / INV-CQ6: the legacy {@code submit(request)} overload still compiles and charges
+     * the {@code unknown} client at the default quota of 20.
+     */
+    @Test
+    @DisplayName("DOD-05: the legacy submit(request) overload charges the unknown client")
+    void shouldChargeUnknownClientThroughLegacySubmitOverload() {
+        startService(3); // the default per-client quota of 20
+        dispatcher.holdGenerations.add(1);
+        ContactSubmissionResponse legacy = service.submit(request(null, "legacy payload"));
+        assertThat(legacy.status()).isEqualTo(ContactStatus.DISPATCHING);
+        assertThat(service.quarantineStatus().maxActiveSubmissionsPerClient()).isEqualTo(20);
+        assertThat(activeSubmissionsOf(service,
+                com.example.utiltools.ratelimit.ClientKeyResolver.UNKNOWN_CLIENT)).isEqualTo(1);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+        dispatcher.release().countDown();
+        pollUntil(legacy.id(), ContactStatus.DELIVERED);
+        assertCounters(service, 0);
+    }
+
+    /**
+     * DOD-06 / REQ-05: the quarantine projection carries the effective per-client quota next to
+     * the counts it bounds - with a service configured to 1 the projection reports 1 while
+     * {@code pendingCount} still matches the live row, and a second poll is a pure read.
+     */
+    @Test
+    @DisplayName("DOD-06: the quarantine projection exposes the effective per-client quota")
+    void shouldExposeEffectivePerClientQuotaOnQuarantineStatus() {
+        startServiceForQuota(1, 1, 3, 1); // an effective quota of 1
+        dispatcher.holdGenerations.add(1);
+        ContactSubmissionResponse held = service.submit(request("k-held", "held"), "client-a");
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(held.id() + "@1"));
+
+        ContactQuarantineStatusResponse projection = service.quarantineStatus();
+        assertThat(projection.maxActiveSubmissionsPerClient()).isEqualTo(1);
+        assertThat(projection.pendingCount()).isEqualTo(1); // the held DISPATCHING row
+        assertThat(projection.retainedSubmissionCount()).isEqualTo(1);
+
+        // Pure read: the counters and the registry are untouched, and the projection is stable.
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        assertThat(service.quarantineStatus()).isEqualTo(projection);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+        dispatcher.release().countDown();
+        pollUntil(held.id(), ContactStatus.DELIVERED);
     }
 
     private ContactSubmissionResponse pollUntil(String id,
@@ -1059,9 +1300,14 @@ class ContactSubmissionServiceTest {
         ContactSubmissionResponse before = service.get(dead.id());
         String deadEntry = journal.list(10, JournalState.FAILED).get(0).id();
 
-        // The pool can no longer accept work: the redrive's executor.execute is rejected.
-        ThreadPoolExecutor pool = readField(service, "executor");
-        pool.shutdownNow();
+        // The gate (workerCount + queueCapacity = 2) is saturated by two held rows of other
+        // clients, so the redrive's admission is rejected at the queue gate, not by the pool.
+        dispatcher.failGenerations.clear();
+        dispatcher.holdGenerations.add(1);
+        String g1 = service.submit(request("k-gate-1", "gate filler one"), "client-a").id();
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(g1 + "@1"));
+        String g2 = service.submit(request("k-gate-2", "gate filler two"), "client-b").id();
+        assertCounters(service, 2);
 
         assertThatThrownBy(() -> service.redrive(dead.id()))
                 .isInstanceOf(ContactQueueFullException.class);
@@ -1072,6 +1318,11 @@ class ContactSubmissionServiceTest {
         assertThat(submissions).containsKey(dead.id());
         assertThat(index).containsEntry("k-rollback", dead.id());
         assertThat((Object) readField(submissions.get(dead.id()), "redrives")).isEqualTo(0);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(2); // the fillers hold both slots
+        // Let the fillers finish so their audit entries close as SUCCEEDED and the slots come back.
+        dispatcher.holdGenerations.clear();
+        dispatcher.release().countDown();
+        pollUntil(g2, ContactStatus.DELIVERED);
         assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
         // The entry the rejected redrive opened was closed exactly once with CONTACT_QUEUE_FULL:
         // no orphaned PENDING entry, and the quarantined attempt's entry is untouched.
@@ -1288,6 +1539,11 @@ class ContactSubmissionServiceTest {
     /** Per-generation dispatcher behaviour: hold, fail, or complete; counts every call. */
     private static final class ControllableDispatcher implements ContactDispatcher {
         final ConcurrentLinkedQueue<Integer> calls = new ConcurrentLinkedQueue<>();
+        /**
+         * DOD-02 / REQ-03 evidence: the exact hand-off order (submission id + "@" + generation) in
+         * which the dispatcher entered each attempt, so the round-robin lane order is assertable.
+         */
+        final ConcurrentLinkedQueue<String> dispatchOrder = new ConcurrentLinkedQueue<>();
         final Set<Integer> holdGenerations = ConcurrentHashMap.newKeySet();
         final Set<Integer> failGenerations = ConcurrentHashMap.newKeySet();
         /** Generations whose held call ended by propagating an {@link InterruptedException}. */
@@ -1298,26 +1554,36 @@ class ContactSubmissionServiceTest {
         final ConcurrentLinkedQueue<Integer> interruptsSeen = new ConcurrentLinkedQueue<>();
         /** {@code Thread.currentThread().isInterrupted()} sampled as the first dispatch statement. */
         final Map<Integer, Boolean> interruptedAtStart = new ConcurrentHashMap<>();
-        private final CountDownLatch release;
+        private final ReleaseGate gate = new ReleaseGate();
         volatile boolean holdAll;
         /** {@code > 0} makes the held call swallow that many interrupts before staying blocked. */
         volatile int interruptsToIgnore;
 
-        ControllableDispatcher(CountDownLatch release) {
-            this.release = release;
+        ControllableDispatcher() {
         }
 
-        CountDownLatch release() {
-            return release;
+        ReleaseGate release() {
+            return gate;
+        }
+
+        /** Closes the gate again, so the next generation's holds block (a latch is one-shot). */
+        void rearmHold() {
+            gate.rearm();
         }
 
         java.util.List<Integer> calls() {
             return java.util.List.copyOf(calls);
         }
 
+        /** The hand-off order the dispatcher actually entered, as {@code submissionId@generation}. */
+        java.util.List<String> dispatchOrder() {
+            return java.util.List.copyOf(dispatchOrder);
+        }
+
         @Override
         public void dispatch(String submissionId, int generation) throws Exception {
             calls.add(generation);
+            dispatchOrder.add(submissionId + "@" + generation);
             interruptedAtStart.put(generation, Thread.currentThread().isInterrupted());
             if (holdAll || holdGenerations.contains(generation)) {
                 hold(generation);
@@ -1339,8 +1605,9 @@ class ContactSubmissionServiceTest {
             int ignored = 0;
             while (ignored < interruptsToIgnore) {
                 try {
-                    release.await(5, TimeUnit.SECONDS);
-                    return;
+                    if (gate.awaitMillis(5000)) {
+                        return;
+                    }
                 } catch (InterruptedException e) {
                     ignored++;
                     interruptsSeen.add(generation);
@@ -1348,9 +1615,9 @@ class ContactSubmissionServiceTest {
             }
             if (interruptsToIgnore > 0) {
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                while (release.getCount() > 0 && System.nanoTime() < deadline) {
+                while (gate.getCount() > 0 && System.nanoTime() < deadline) {
                     try {
-                        release.await(50, TimeUnit.MILLISECONDS);
+                        gate.awaitMillis(50);
                     } catch (InterruptedException swallowed) {
                         interruptsSeen.add(generation); // hostile: the interrupt is discarded
                     }
@@ -1358,10 +1625,69 @@ class ContactSubmissionServiceTest {
                 return;
             }
             try {
-                release.await(60, TimeUnit.SECONDS);
+                gate.awaitBounded();
             } catch (InterruptedException e) {
                 interruptedGenerations.add(generation);
                 throw e;
+            }
+        }
+    }
+
+    /**
+     * Re-armable stand-in for a {@code CountDownLatch(1)}: a held generation blocks until the
+     * gate is opened ({@link #countDown}), and a test can re-arm it ({@link #rearm}) so the next
+     * section holds the following generations again - a real latch can only count down once.
+     */
+    private static final class ReleaseGate {
+        private final Object monitor = new Object();
+        private boolean open;
+
+        /** Opens the gate: every parked hold returns. Idempotent, like a latch count-down. */
+        ReleaseGate countDown() {
+            synchronized (monitor) {
+                open = true;
+                monitor.notifyAll();
+            }
+            return this;
+        }
+
+        /** Closes the gate again, so the next hold blocks. */
+        void rearm() {
+            synchronized (monitor) {
+                open = false;
+            }
+        }
+
+        /** Latch-style count: 1 while the gate is closed, 0 while it is open. */
+        long getCount() {
+            synchronized (monitor) {
+                return open ? 0 : 1;
+            }
+        }
+
+        /**
+         * Mimics {@code latch.await(60, SECONDS)}: one bounded wait that ends when the gate opens
+         * or after 60 s; the interrupt is rethrown, so a reaper-reclaimed worker is recorded
+         * exactly as before.
+         */
+        void awaitBounded() throws InterruptedException {
+            synchronized (monitor) {
+                if (!open) {
+                    monitor.wait(60_000L); // one bounded wait, like latch.await(60, SECONDS)
+                }
+            }
+        }
+
+        /**
+         * Short poll for the interrupt-hostile modes: blocks up to {@code millis} while the gate
+         * is closed; returns whether the gate is open, like a timed latch await.
+         */
+        boolean awaitMillis(long millis) throws InterruptedException {
+            synchronized (monitor) {
+                if (!open) {
+                    monitor.wait(millis);
+                }
+                return open;
             }
         }
     }
