@@ -933,7 +933,7 @@ same `ApiResponse` envelope, same validation, same replay guarantees, no client-
 | Field | Required | Values |
 | :--- | :--- | :--- |
 | `action` | yes | `ENCODE` \| `DECODE` (case-insensitive) |
-| `content` | yes | non-blank text |
+| `content` | yes | non-blank text, at most 8192 characters |
 | `mode` | no, default `COMPONENT` | `COMPONENT` \| `PATH` \| `FORM` (case-insensitive) |
 
 `content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`, checked before the
