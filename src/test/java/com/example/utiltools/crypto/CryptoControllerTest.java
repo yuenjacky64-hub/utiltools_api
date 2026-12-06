@@ -1037,6 +1037,50 @@ class CryptoControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/crypto/base64 and base32 - should reject 8193-character content and accept 8192")
+    void shouldRejectOverCapContentOnBase64AndBase32() throws Exception {
+        String overCap = objectMapper.writeValueAsString(
+                Map.of("action", "ENCODE", "content", "a".repeat(8193)));
+        String atCap = objectMapper.writeValueAsString(
+                Map.of("action", "ENCODE", "content", "a".repeat(8192)));
+
+        for (String route : new String[] {"/api/v1/utils/crypto/base64", "/api/v1/utils/crypto/base32"}) {
+            mockMvc.perform(post(route)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(overCap))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+            mockMvc.perform(post(route)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(atCap))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.data.action").value("ENCODE"))
+                    .andExpect(jsonPath("$.data.result").isNotEmpty());
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base64 and base32 over-cap - should record no audit-journal entry")
+    void shouldNotJournalOverCapCryptoRequests() throws Exception {
+        int before = journal.list(200, null).size();
+        String overCap = objectMapper.writeValueAsString(
+                Map.of("action", "ENCODE", "content", "a".repeat(8193)));
+
+        for (String route : new String[] {"/api/v1/utils/crypto/base64", "/api/v1/utils/crypto/base32"}) {
+            mockMvc.perform(post(route)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(overCap))
+                    .andExpect(status().isBadRequest());
+        }
+
+        // Bean validation short-circuits before AuditedOperations, so rejected oversized input
+        // records no PENDING entry.
+        assertThat(journal.list(200, null).size()).isEqualTo(before);
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/crypto/base58 - should journal and replay a CRYPTO_BASE58 entry")
     void base58ShouldJournalAndReplayVerified() throws Exception {
         mockMvc.perform(post("/api/v1/utils/crypto/base58")
