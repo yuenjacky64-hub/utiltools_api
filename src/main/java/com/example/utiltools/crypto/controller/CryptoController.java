@@ -9,6 +9,8 @@ import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.HashRequest;
+import com.example.utiltools.crypto.dto.HexRequest;
+import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
@@ -31,7 +33,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/utils/crypto")
-@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, Base58 encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, and UUID generation")
+@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, and UUID generation")
 public class CryptoController {
 
     private final AuditedOperations auditedOperations;
@@ -71,6 +73,17 @@ public class CryptoController {
     public ApiResponse<Base58Response> base58(@Valid @RequestBody Base58Request request) {
         Base58Response result = auditedOperations.base58(request);
         return ApiResponse.success(result, "Base58 operation completed successfully");
+    }
+
+    @PostMapping("/hex")
+    @Operation(summary = "RFC 4648 hexadecimal encode/decode",
+            description = "Deterministic RFC 4648 hexadecimal codec over UTF-8 bytes; encoding emits exactly two "
+                    + "uppercase hex digits per byte, decoding accepts either case after trimming outer whitespace "
+                    + "and rejects odd-length input, non-hex characters or byte sequences that are not valid UTF-8 "
+                    + "with 400 BAD_REQUEST. Content is capped at 8192 characters.")
+    public ApiResponse<HexResponse> hex(@Valid @RequestBody HexRequest request) {
+        HexResponse result = auditedOperations.hex(request);
+        return ApiResponse.success(result, "Hex operation completed successfully");
     }
 
     @PostMapping("/url")

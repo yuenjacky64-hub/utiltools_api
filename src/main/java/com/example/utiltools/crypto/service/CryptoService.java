@@ -8,6 +8,8 @@ import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HashResponse;
+import com.example.utiltools.crypto.dto.HexRequest;
+import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
@@ -74,6 +76,7 @@ public class CryptoService {
     // into an encode/decode allocation.
     private static final int CRYPTO_MAX_CONTENT_LENGTH = 8192;
     private static final int BASE58_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
+    private static final int HEX_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int[] BASE58_INDEX = new int[128];
 
     static {
@@ -400,6 +403,91 @@ public class CryptoService {
             throw new IllegalArgumentException(
                     "content decodes to bytes that are not valid UTF-8: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * RFC 4648 hexadecimal codec. {@code ENCODE} emits exactly two uppercase hex digits per UTF-8 byte (so
+     * leading zero bytes survive); {@code DECODE} accepts hex case-insensitively after trimming outer
+     * whitespace and rejects odd-length input, characters outside {@code 0-9 a-f A-F}, and byte sequences
+     * that are not well-formed UTF-8. Input is capped at {@value #HEX_MAX_CONTENT_LENGTH} characters by this
+     * guard as well as by {@code @Size(max = 8192)} on the DTO, so a direct caller cannot push unbounded
+     * content into the decode allocation.
+     *
+     * <p>Documented limits, inherited from the base58 posture: the invariant {@code decode(encode(x)) == x}
+     * holds for valid UTF-8 text. Content whose UTF-16 form carries an unpaired surrogate is not rejected —
+     * {@link String#getBytes(java.nio.charset.Charset)} substitutes {@code '?'} (0x3F), so such input
+     * round-trips lossily. Empty (or whitespace-only) content is unreachable over HTTP because
+     * {@code @NotBlank} is trim-based and rejects it as a validation error; a direct call with {@code ""}
+     * returns an empty result instead of throwing, matching the codec's zero-length semantics.
+     */
+    public HexResponse hex(HexRequest request) {
+        if (request == null || request.action() == null || request.action().isBlank()) {
+            throw new IllegalArgumentException("action must not be blank");
+        }
+        if (request.content() == null) {
+            throw new IllegalArgumentException("content must not be null");
+        }
+        if (request.content().length() > HEX_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + HEX_MAX_CONTENT_LENGTH + " characters");
+        }
+        return switch (request.action().trim().toUpperCase(Locale.ROOT)) {
+            case "ENCODE" -> new HexResponse("ENCODE",
+                    encodeHex(request.content().getBytes(StandardCharsets.UTF_8)));
+            case "DECODE" -> new HexResponse("DECODE", decodeHex(request.content()));
+            default -> throw new IllegalArgumentException(
+                    "action must be ENCODE or DECODE, got: " + request.action());
+        };
+    }
+
+    /** Two uppercase digits per byte, reusing the shared {@link #HEX_DIGITS} alphabet. */
+    private static String encodeHex(byte[] bytes) {
+        StringBuilder encoded = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            encoded.append(HEX_DIGITS[(b >> 4) & 0x0F]);
+            encoded.append(HEX_DIGITS[b & 0x0F]);
+        }
+        return encoded.toString();
+    }
+
+    /**
+     * Strict decoder: outer whitespace is trimmed, the length must be even, every character must be ASCII
+     * {@code 0-9 a-f A-F}, and the decoded bytes must be well-formed UTF-8.
+     */
+    private static String decodeHex(String content) {
+        String trimmed = content.trim();
+        if ((trimmed.length() & 1) == 1) {
+            throw new IllegalArgumentException(
+                    "content must contain an even number of hexadecimal digits, got: " + trimmed.length());
+        }
+        byte[] decoded = new byte[trimmed.length() / 2];
+        for (int i = 0; i < decoded.length; i++) {
+            int high = hexNibble(trimmed.charAt(2 * i));
+            int low = hexNibble(trimmed.charAt(2 * i + 1));
+            decoded[i] = (byte) ((high << 4) | low);
+        }
+
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return decoder.decode(ByteBuffer.wrap(decoded)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(
+                    "content decodes to bytes that are not valid UTF-8: " + e.getMessage(), e);
+        }
+    }
+
+    /** ASCII-only hexadecimal nibble; {@code Character.digit} is gated on {@code ch < 128} for RFC 4648 strictness. */
+    private static int hexNibble(char ch) {
+        if (ch >= 128) {
+            throw new IllegalArgumentException("content contains a non-hexadecimal character: " + ch);
+        }
+        int value = Character.digit(ch, 16);
+        if (value < 0) {
+            throw new IllegalArgumentException("content contains a non-hexadecimal character: " + ch);
+        }
+        return value;
     }
 
     public UrlResponse url(UrlRequest request) {
