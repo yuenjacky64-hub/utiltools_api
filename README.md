@@ -3083,12 +3083,14 @@ Independent passes share only the pool's capacity, never a per-task slot.
 | `utiltools.scheduling.pass-success-threshold` | `1` | Successful `HALF_OPEN` probes that close a quarantined pass; validated to `1..10` |
 | `utiltools.scheduling.pass-cooldown-ms` | `60000` | Quarantine cooldown before the first recovery probe is admitted, in milliseconds; validated to `>= 0` |
 | `utiltools.scheduling.pass-probe-lease-ms` | `10000` | Lease one admitted `HALF_OPEN` probe holds, so a hanging probe cannot wedge the pass forever; must be `> 0` |
+| `utiltools.scheduling.pass-timeout-ms` | `30000` | Per-tick execution deadline for every pass, in milliseconds; a body that outlives it is interrupted, counted as a timeout failure and quarantined by the pass circuit; validated to `1..3600000` |
 
 **Startup validation:** out-of-range or malformed values fail fast with a clear configuration
 error before the app starts — e.g. `pool-size=0` or `pool-size=65` (must be `1..64`), a blank
 `thread-name-prefix`, a negative `await-termination-seconds` (must be `>= 0`), a
 `pass-failure-threshold` outside `1..100`, a `pass-success-threshold` outside `1..10`, a negative
-`pass-cooldown-ms`, or a `pass-probe-lease-ms` of `0` (must be `> 0`).
+`pass-cooldown-ms`, a `pass-probe-lease-ms` of `0` (must be `> 0`), or a `pass-timeout-ms` outside
+`1..3600000` (default `30000`, i.e. 30s).
 
 ### Per-pass quarantine
 
@@ -3100,12 +3102,24 @@ one fingerprint per `MaintenancePass`), so one failing pass can never starve the
 | :--- | :--- |
 | `CLOSED` -> `OPEN` | `pass-failure-threshold` (`3`) consecutive failed ticks; a `QUARANTINE` row is recorded in the guard's bounded audit trail |
 | `OPEN` -> `OPEN` | A scheduled tick during the cooldown; the tick counts as `skipped` and the pass body is **not** invoked |
+| `CLOSED` -> `OPEN` (timeout) | A tick whose body is still running after `pass-timeout-ms` (`30000`); the body is interrupted, counted as `failed` + `timed out` and the pass quarantines exactly like a throwing tick |
 | `OPEN` -> `HALF_OPEN` | `pass-cooldown-ms` (`60000`) elapsed; exactly one probe is admitted and holds a `pass-probe-lease-ms` (`10000`) lease |
 | `HALF_OPEN` -> `OPEN` | The probe threw: the pass reopens with a fresh cooldown |
 | `HALF_OPEN` -> `CLOSED` | `pass-success-threshold` (`1`) successful probes: `consecutiveFailures` resets to `0` and `succeeded` increments |
 
 Pass failures go to the guard's own bounded audit trail only — never to the audit journal, so a
 failing reaper cannot recursively feed itself.
+
+**Bounded ticks.** Each tick body runs on its own daemon attempt thread
+(`<thread-name-prefix>pass-<PASS>-<n>`) while the lane that holds the breaker admission waits at
+most `pass-timeout-ms` for it. A body that has not finished by then is interrupted and rethrown as
+a `PassTimeoutException`, so the lane is released and the existing failure threshold, cooldown and
+probe lease quarantine the pass instead of letting a hung tick look healthy forever. A body that
+ignores the interrupt stays alive as that pass's single *abandoned* attempt: further ticks for the
+same pass are refused without spawning threads and counted as `overruns`, and at most 8 attempt
+threads can be alive at once. The flag clears as soon as the abandoned body exits, after which
+normal closed or half-open recovery proceeds. Attempt threads are daemons, so they never defeat
+`await-termination-seconds` or block JVM exit.
 
 **Graceful shutdown:** at JVM exit the pool waits up to
 `utiltools.scheduling.await-termination-seconds` for in-flight passes to finish before forcing
@@ -3154,7 +3168,12 @@ termination; maintenance threads are daemons, so a zero grace period never block
         "nextProbeAt": "2026-01-01T00:01:00Z",
         "succeeded": 12,
         "failed": 3,
-        "skipped": 1
+        "skipped": 1,
+        "timeoutMs": 30000,
+        "timeouts": 1,
+        "lastTimeoutAt": "2026-01-01T00:00:00Z",
+        "overrunning": false,
+        "overruns": 0
       }
     ],
     "auditSize": 1,
@@ -3176,10 +3195,15 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | :--- | :--- |
 | `passes[].state` | Per-pass circuit state: `CLOSED` (`1`), `OPEN` (`2`) or `HALF_OPEN` (`3`) |
 | `passes[].consecutiveFailures` | Failed ticks since the last success |
-| `passes[].lastOutcome` | Result of the last tick: `NONE` (never run) / `SUCCEEDED` / `FAILED` / `SKIPPED` (refused while `OPEN`) |
+| `passes[].lastOutcome` | Result of the last tick: `NONE` (never run) / `SUCCEEDED` / `FAILED` / `SKIPPED` (refused while `OPEN`) / `TIMED_OUT` (body outlived `timeoutMs`) / `OVERRUN` (refused because an abandoned attempt is still alive or the attempt cap is reached) |
 | `passes[].lastFailureAt` / `lastSuccessAt` | Timestamps of the last failure / success (`null` until first observed) |
 | `passes[].nextProbeAt` | When the next `HALF_OPEN` probe may be admitted (only while `OPEN`) |
-| `passes[].succeeded` / `failed` / `skipped` | Lifetime tick counters for this pass |
+| `passes[].succeeded` / `failed` / `skipped` | Lifetime tick counters for this pass; a timed-out tick counts as both `failed` and `timeouts`, an `OVERRUN` tick counts only as `overruns` |
+| `passes[].timeoutMs` | Configured per-tick execution deadline (`utiltools.scheduling.pass-timeout-ms`, `30000`) |
+| `passes[].timeouts` | Ticks of this pass that outlived `timeoutMs` and were recorded as failures |
+| `passes[].lastTimeoutAt` | When this pass was last timed out (`null` until it happens) |
+| `passes[].overrunning` | `true` while a timed-out body for this pass is still alive and blocking new attempts |
+| `passes[].overruns` | Ticks refused before admission because of `overrunning` or the 8-attempt cap |
 | `auditSize` / `auditCapacity` | Rows currently held in the guard's bounded audit trail, and its cap (`128`) |
 | `recentTransitions` | Bounded (`<= 20`) newest-first list of state transitions |
 

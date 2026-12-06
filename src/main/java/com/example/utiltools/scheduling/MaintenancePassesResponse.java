@@ -10,8 +10,10 @@ import java.util.List;
  *
  * <p>One {@link Row} per {@link MaintenancePass}, plus the guard's audit bounds and a bounded list
  * of recent transitions (at most {@link MaintenancePassGuard#MAX_RECENT_TRANSITIONS} rows). The
- * payload is a pure projection of read-only guard accessors, so polling it never advances a
- * cooldown, claims a probe lease or moves a counter.</p>
+ * payload is a pure projection of read-only guard accessors — including the configured
+ * {@code pass-timeout-ms}, the per-pass timeout count, the last timeout instant and whether an
+ * abandoned attempt is still overrunning — so polling it never advances a cooldown, claims a probe
+ * lease or moves a counter.</p>
  */
 public record MaintenancePassesResponse(
         List<Row> passes,
@@ -20,7 +22,7 @@ public record MaintenancePassesResponse(
         List<Transition> recentTransitions
 ) {
 
-    /** One pass: circuit state, quarantine telemetry and the probe deadline. */
+    /** One pass: circuit state, quarantine telemetry, the probe deadline and its execution deadline. */
     public record Row(
             String pass,
             CircuitState state,
@@ -31,7 +33,17 @@ public record MaintenancePassesResponse(
             Instant nextProbeAt,
             long succeeded,
             long failed,
-            long skipped
+            long skipped,
+            /** Configured per-tick execution deadline, {@code utiltools.scheduling.pass-timeout-ms}. */
+            long timeoutMs,
+            /** Ticks that outlived {@link #timeoutMs()}, counted as failures at the deadline. */
+            long timeouts,
+            /** When the most recent tick was timed out, or {@code null}. */
+            Instant lastTimeoutAt,
+            /** Whether a timed-out body for this pass is still alive and blocks new attempts. */
+            boolean overrunning,
+            /** Ticks refused before admission because of {@link #overrunning()} or the attempt cap. */
+            long overruns
     ) {
     }
 
