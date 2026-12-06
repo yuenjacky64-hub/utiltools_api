@@ -87,6 +87,8 @@ import com.example.utiltools.text.dto.TextSimilarityRequest;
 import com.example.utiltools.text.dto.TextSimilarityResponse;
 import com.example.utiltools.text.dto.TextWordFrequencyRequest;
 import com.example.utiltools.text.dto.TextWordFrequencyResponse;
+import com.example.utiltools.text.dto.TextWrapRequest;
+import com.example.utiltools.text.dto.TextWrapResponse;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import com.example.utiltools.text.service.TextService;
 import org.springframework.stereotype.Service;
@@ -312,6 +314,10 @@ public class AuditedOperations {
         return record(OperationType.TEXT_TRUNCATE, request, () -> textService.truncate(request));
     }
 
+    public TextWrapResponse wrap(TextWrapRequest request) {
+        return record(OperationType.TEXT_WRAP, request, () -> textService.wrap(request));
+    }
+
     /**
      * Re-runs a stored operation without journalling; the single entry point used by replay.
      */
@@ -362,6 +368,7 @@ public class AuditedOperations {
             case TEXT_SIMILARITY -> textService.similarity((TextSimilarityRequest) request);
             case TEXT_DIFF -> textService.diff((TextDiffRequest) request);
             case TEXT_REGEX_MATCHES -> textService.matches((TextMatchRequest) request);
+            case TEXT_WRAP -> textService.wrap((TextWrapRequest) request);
             // Asynchronous batch hashing is audit-only: a BATCH_HASH entry can never be replayed,
             // because there is no servlet-bound payload to re-run and the operation is
             // non-deterministic. Defence in depth: claimReplay refuses the same entries.
