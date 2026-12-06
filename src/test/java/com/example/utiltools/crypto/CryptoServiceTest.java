@@ -7,6 +7,8 @@ import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.HashRequest;
+import com.example.utiltools.crypto.dto.HexRequest;
+import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
@@ -1181,5 +1183,116 @@ class CryptoServiceTest {
                 new JwtDecodeRequest(compact(base64Url("{\"alg\":\"HS256\",\"typ\":1}"), payload, signature))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("header.typ must be a string");
+    }
+
+    // --- hex (UTILTOOLS-152) ------------------------------------------------------------------
+
+    @Test
+    @DisplayName("hex - should encode two uppercase digits per UTF-8 byte")
+    void hexShouldEncodeUppercasePerByte() {
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "Hello World")))
+                .isEqualTo(new HexResponse("ENCODE", "48656C6C6F20576F726C64"));
+        // Case-insensitive action, output always uppercase.
+        assertThat(cryptoService.hex(new HexRequest("encode", "Hello World")).result())
+                .isEqualTo("48656C6C6F20576F726C64");
+        assertThat(cryptoService.hex(new HexRequest("EnCoDe", "Hello World")).action()).isEqualTo("ENCODE");
+        // RFC 4648 vectors: leading zero byte survives as "00", one byte is always two digits.
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "\u0000")).result()).isEqualTo("00");
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "\u0000\u0000\u0001")).result()).isEqualTo("000001");
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "A")).result()).isEqualTo("41");
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "f")).result()).isEqualTo("66");
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "foobar")).result()).isEqualTo("666F6F626172");
+        // Multi-byte UTF-8 (2-, 3- and 4-byte sequences).
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "\u00e9")).result()).isEqualTo("C3A9");
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "\u65e5")).result()).isEqualTo("E697A5");
+        assertThat(cryptoService.hex(new HexRequest("ENCODE", "\ud83d\ude80")).result()).isEqualTo("F09F9A80");
+    }
+
+    @Test
+    @DisplayName("hex - should decode case-insensitively and round-trip Unicode")
+    void hexShouldDecodeCaseInsensitivelyAndRoundTripUnicode() {
+        assertThat(cryptoService.hex(new HexRequest("DECODE", "48656c6c6f20576f726c64")))
+                .isEqualTo(new HexResponse("DECODE", "Hello World"));
+        assertThat(cryptoService.hex(new HexRequest("DECODE", "48656C6C6F20576F726C64")).result())
+                .isEqualTo("Hello World");
+        assertThat(cryptoService.hex(new HexRequest("decode", "666f6f626172")).action()).isEqualTo("DECODE");
+        // Outer whitespace (including tabs/newlines) is trimmed before decoding.
+        assertThat(cryptoService.hex(new HexRequest("DECODE", "  48656C6C6F20576F726C64\n")).result())
+                .isEqualTo("Hello World");
+        assertThat(cryptoService.hex(new HexRequest("DECODE", "\tE697A5 ")).result()).isEqualTo("\u65e5");
+
+        for (String sample : List.of("Hello World", "Gr\u00fc\u00dfe", "\u65e5\u672c\u8a9e",
+                "\ud83d\ude80 rocket", " caf\u00e9 ", "\u0000null byte", "mixed 123 !@#")) {
+            String encoded = cryptoService.hex(new HexRequest("ENCODE", sample)).result();
+            assertThat(cryptoService.hex(new HexRequest("DECODE", encoded)).result()).isEqualTo(sample);
+        }
+    }
+
+    @Test
+    @DisplayName("hex - should be deterministic across repeated calls")
+    void hexShouldBeDeterministicAcrossRepeatedCalls() {
+        String encoded = cryptoService.hex(new HexRequest("ENCODE", "determinism \u2603")).result();
+        for (int i = 0; i < 5; i++) {
+            assertThat(cryptoService.hex(new HexRequest("ENCODE", "determinism \u2603")).result())
+                    .isEqualTo(encoded);
+        }
+        String decoded = cryptoService.hex(new HexRequest("DECODE", encoded)).result();
+        for (int i = 0; i < 5; i++) {
+            assertThat(cryptoService.hex(new HexRequest("DECODE", encoded)).result()).isEqualTo(decoded);
+        }
+    }
+
+    @Test
+    @DisplayName("hex - should reject odd length, non-hex characters, invalid UTF-8 and bad actions")
+    void hexShouldRejectInvalidInput() {
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "ABC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("even number of hexadecimal digits");
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "4865G6")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-hexadecimal character");
+        // Even-length input carrying an embedded space (the space itself is the offending character).
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "41  42")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-hexadecimal character");
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "0x48")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-hexadecimal character");
+        // 'G' is rejected, and so is a full-width digit that Character.digit(_, 16) would otherwise accept.
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "\uff11\uff12")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("non-hexadecimal character");
+        // 0xFF is never valid UTF-8; 0xC3 alone is a truncated 2-byte sequence.
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "FF")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not valid UTF-8");
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "C3")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not valid UTF-8");
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("ROT13", "foobar")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ENCODE or DECODE");
+        assertThatThrownBy(() -> cryptoService.hex(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("action must not be blank");
+    }
+
+    @Test
+    @DisplayName("hex - should enforce the 8192-character cap in the service guard")
+    void hexShouldEnforceContentCapInServiceGuard() {
+        // 4096 bytes encode to exactly 8192 hex characters, so the encode output sits at the cap and the
+        // decode side can consume it unchanged.
+        String payload = "a".repeat(4096);
+        String atCapEncoded = cryptoService.hex(new HexRequest("ENCODE", payload)).result();
+        assertThat(atCapEncoded).hasSize(8192);
+        assertThat(cryptoService.hex(new HexRequest("DECODE", atCapEncoded)).result()).isEqualTo(payload);
+
+        String overCap = "a".repeat(8193);
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("ENCODE", overCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "A".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
     }
 }
