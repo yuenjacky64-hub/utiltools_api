@@ -91,6 +91,12 @@ public class ContactSubmissionService {
     /** Bounded code stamped on the attempts a shutdown drain cancels or force-fails. */
     public static final String CONTACT_SUBMISSION_CANCELLED = "CONTACT_SUBMISSION_CANCELLED";
 
+    /** Bounded code an admission refused by the per-client quota gate is journaled under. */
+    public static final String CONTACT_QUOTA_EXCEEDED = "CONTACT_QUOTA_EXCEEDED";
+
+    /** Bounded code an admission refused by the global dispatch gate is journaled under. */
+    public static final String CONTACT_QUEUE_FULL = "CONTACT_QUEUE_FULL";
+
     /** Audit failure detail stamped when an attempt-ceiling failure is quarantined as
      *  {@code DEAD_LETTERED}: it closes the attempt's {@code CONTACT_SUBMIT} entry exactly
      *  once (INV-C2), distinct from the bounded row error the attempt already carries. */
@@ -523,14 +529,18 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has exhausted its " + submission.maxAttempts + " attempts");
             }
-            reserveAdmissionLocked(submission.clientKey);
             int nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;
             Instant previousStartedAt = submission.startedAt;
             Instant previousHeartbeatAt = submission.lastHeartbeatAt;
             Instant previousLeaseExpiresAt = submission.executionLeaseExpiresAt;
+            boolean reserved = false;
             try {
+                // REQ-02 / REQ-04: the gate runs inside the try, so a refused admission is
+                // journaled and closed exactly once like every other rejected attempt.
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
                 // REQ-02 / REQ-04: the re-admitted attempt is charged to the row's client until
                 // its next terminal transition.
                 submission.charged = true;
@@ -547,10 +557,16 @@ public class ContactSubmissionService {
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
             } catch (RuntimeException e) {
+                if (!reserved) {
+                    // A gate-refused retry mutates no row and no counter (INV-CQ1); the attempt is
+                    // still audited and closed once with the code its gate carries (REQ-04).
+                    journalRejectedAdmission(submission, nextAttempt, e);
+                    throw e;
+                }
                 // REQ-05: roll the re-queue back to the exact pre-admission snapshot — the row,
                 // its idempotency mapping, and its journal bookkeeping all survive, only the
                 // reserved admission slot and its lane entry are released.
-                failQuietly(submission, nextAttempt, "CONTACT_QUEUE_FULL");
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 submission.attempt = nextAttempt - 1;
                 submission.status = ContactStatus.FAILED;
                 submission.completedAt = previousCompletedAt;
@@ -604,7 +620,6 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has exhausted its " + maxRedrives + " redrives");
             }
-            reserveAdmissionLocked(submission.clientKey);
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
             String previousError = submission.error;
@@ -615,7 +630,12 @@ public class ContactSubmissionService {
             Instant previousNextRetryAt = submission.nextRetryAt;
             int previousRedrives = submission.redrives;
             int nextAttempt = previousAttempt + 1;
+            boolean reserved = false;
             try {
+                // REQ-02 / REQ-04: the gate runs inside the try, so a refused redrive is journaled
+                // and closed exactly once like every other rejected attempt.
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
                 // REQ-02 / REQ-04: the redriven attempt is charged to the row's client until its
                 // next terminal transition.
                 submission.charged = true;
@@ -634,9 +654,15 @@ public class ContactSubmissionService {
                 submission.redrives = previousRedrives + 1;
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
             } catch (RuntimeException e) {
+                if (!reserved) {
+                    // A gate-refused redrive mutates no row and no counter (INV-CQ1); the attempt
+                    // is still audited and closed once with the code its gate carries (REQ-04).
+                    journalRejectedAdmission(submission, nextAttempt, e);
+                    throw e;
+                }
                 // REQ-05: close the entry this redrive just opened, then restore the exact
                 // pre-admission DEAD_LETTERED snapshot and release only the reserved slot.
-                failQuietly(submission, nextAttempt, "CONTACT_QUEUE_FULL");
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 submission.status = ContactStatus.DEAD_LETTERED;
                 submission.attempt = previousAttempt;
                 submission.maxAttempts = previousMaxAttempts;
@@ -933,13 +959,17 @@ public class ContactSubmissionService {
                     || submission.attempt >= submission.maxAttempts) {
                 return false;
             }
-            reserveAdmissionLocked(submission.clientKey);
             nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;
             Instant previousHeartbeatAt = submission.lastHeartbeatAt;
             Instant previousLeaseExpiresAt = submission.executionLeaseExpiresAt;
+            boolean reserved = false;
             try {
+                // REQ-02 / REQ-04: the gate runs inside the try so a refused automatic retry is
+                // audited and closed exactly once like a manual one.
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
                 // REQ-02 / REQ-04: the automatic retry is charged to the row's client exactly
                 // like a manual one.
                 submission.charged = true;
@@ -954,9 +984,14 @@ public class ContactSubmissionService {
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
             } catch (RuntimeException e) {
+                if (!reserved) {
+                    // REQ-04: nothing was mutated, so only the refused attempt itself is recorded.
+                    journalRejectedAdmission(submission, nextAttempt, e);
+                    throw e;
+                }
                 // REQ-04: roll the re-queue back to the exact pre-admission FAILED shape and
                 // release the admission this scan reserved.
-                failQuietly(submission, nextAttempt, "CONTACT_QUEUE_FULL");
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 submission.attempt = nextAttempt - 1;
                 submission.status = ContactStatus.FAILED;
                 submission.completedAt = previousCompletedAt;
@@ -1503,6 +1538,40 @@ public class ContactSubmissionService {
             log.debug("CONTACT_SUBMIT audit fail failed for submission {} attempt {}: {}",
                     submission.submissionId, generation, e.toString());
         }
+    }
+
+    /**
+     * REQ-04: a re-admission the gate refuses before it reserves anything mutates no row, so the
+     * refused attempt is audited on its own — opened and closed in one step with the bounded code
+     * its gate carries. No {@code PENDING} entry is ever left behind (INV-C2).
+     */
+    private void journalRejectedAdmission(MutableSubmission submission, int generation,
+            RuntimeException cause) {
+        String entryId = beginQuietly(submission, generation);
+        if (entryId == null) {
+            return;
+        }
+        try {
+            journal.fail(entryId, admissionErrorCode(cause, CONTACT_DISPATCH_FAILED));
+        } catch (RuntimeException e) {
+            log.debug("CONTACT_SUBMIT audit fail failed for submission {} attempt {}: {}",
+                    submission.submissionId, generation, e.toString());
+        }
+    }
+
+    /**
+     * The bounded code an admission failure is recorded under: the per-client quota gate answers
+     * {@link #CONTACT_QUOTA_EXCEEDED}, the global dispatch gate {@link #CONTACT_QUEUE_FULL}, and
+     * any other failure keeps the caller's fallback instead of being mislabeled as saturation.
+     */
+    private static String admissionErrorCode(RuntimeException cause, String fallback) {
+        if (cause instanceof ContactQuotaExceededException) {
+            return CONTACT_QUOTA_EXCEEDED;
+        }
+        if (cause instanceof ContactQueueFullException) {
+            return CONTACT_QUEUE_FULL;
+        }
+        return fallback;
     }
 
     // ---------------------------------------------------------------------

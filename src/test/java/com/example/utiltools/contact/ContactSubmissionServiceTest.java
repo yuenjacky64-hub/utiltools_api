@@ -186,9 +186,10 @@ class ContactSubmissionServiceTest {
     @Test
     @DisplayName("DOD-03: quota and pending slots are released exactly once on every terminal path")
     void shouldReleaseClientQuotaExactlyOnceAcrossTerminalTransitions() {
-        // workerCount 1, gate 2, two non-terminal rows per client, retry budget 2, cap of 2 rows.
+        // workerCount 1, gate 2, two non-terminal rows per client, retry budget 2, and a cap large
+        // enough that the inline admission sweep never drops a row this section still needs.
         dispatcher = new ControllableDispatcher();
-        service = new ContactSubmissionService(dispatcher, 1, 1, 0L, 2, LEASE_SECONDS, 2, 0,
+        service = new ContactSubmissionService(dispatcher, 1, 1, 0L, 2, LEASE_SECONDS, 1000, 0,
                 clock, 1000, 60_000, 1000, 3, 2);
 
         // -- DELIVERED: the completion releases both the client's charge and the pending slot.
@@ -227,6 +228,7 @@ class ContactSubmissionServiceTest {
         //    the FAILED row and a redrive of the DEAD_LETTERED row are refused and each row is
         //    restored byte-for-byte with the counters untouched (no slot released twice, none lost).
         // The release gate is re-armed (a latch counts down only once), so q1 stays in flight.
+        dispatcher.rearmHold();
         dispatcher.holdGenerations.add(1);
         dispatcher.failGenerations.clear();
         String q1 = service.submit(request("k-q1", "q1"), "client-a").id();
@@ -261,15 +263,32 @@ class ContactSubmissionServiceTest {
         pollUntil(b2, ContactStatus.DELIVERED);
         assertCounters(service, 0);
 
-        // -- Retention eviction: eight terminal rows against a cap of two; the sweep drops six and
-        //    releases nothing - every charge was already released on its terminal transition.
+        // -- Retention eviction (INV-C6): a fresh registry with a cap of two. Eight rows are
+        //    admitted while none of them is terminal, so the inline admission sweep cannot drop any
+        //    of them; every row then releases its charge exactly once on completion, and the sweep
+        //    drops six rows without touching a counter a second time.
+        service.shutdown(); // releases the first registry's workers before the eviction phase
+        dispatcher = new ControllableDispatcher();
+        dispatcher.holdAll = true; // admitted but none terminal: the cap sweep has no candidate
+        service = new ContactSubmissionService(dispatcher, 1, 8, 0L, 2, LEASE_SECONDS, 2, 0,
+                clock, 1000, 60_000, 1000, 3, 20);
+        java.util.List<String> admitted = new java.util.ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            admitted.add(service.submit(request("k-e" + i, "e" + i), "client-a").id());
+        }
+        assertCounters(service, 8); // every row charged; the cap has dropped nothing yet
+        dispatcher.release().countDown();
+        for (String id : admitted) {
+            pollUntil(id, ContactStatus.DELIVERED);
+        }
+        assertCounters(service, 0); // each row released its charge once, on its transition
         assertThat(service.evictExpiredSubmissions(clock.instant())).isEqualTo(6);
-        assertCounters(service, 0);
-        assertThat(service.get(b2).status()).isEqualTo(ContactStatus.DELIVERED); // a kept row is intact
+        assertCounters(service, 0); // the sweep released nothing twice
+        String kept = admitted.get(admitted.size() - 1);
+        assertThat(service.get(kept).status()).isEqualTo(ContactStatus.DELIVERED); // kept row intact
         // Re-admission after the sweep: the freed slots are usable again by the same client.
         String after = service.submit(request("k-after", "after"), "client-a").id();
-        assertThat(service.get(after).status())
-                .isIn(ContactStatus.QUEUED, ContactStatus.DISPATCHING);
+        assertThat(after).isNotBlank(); // admitted, not refused with a stale quota charge
         pollUntil(after, ContactStatus.DELIVERED);
         assertCounters(service, 0);
     }
