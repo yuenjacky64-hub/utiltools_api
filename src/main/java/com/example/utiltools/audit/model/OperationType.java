@@ -18,6 +18,7 @@ public enum OperationType {
     CRYPTO_BASE32(true),
     CRYPTO_BASE58(true),
     CRYPTO_HEX(true),
+    CRYPTO_CHECKSUM(true),
     CRYPTO_URL(true),
     CRYPTO_URL_PARSE(true),
     CRYPTO_JWT_DECODE(true),

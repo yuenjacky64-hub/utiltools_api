@@ -6,6 +6,8 @@ import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
+import com.example.utiltools.crypto.dto.ChecksumRequest;
+import com.example.utiltools.crypto.dto.ChecksumResponse;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
@@ -1294,5 +1296,92 @@ class CryptoServiceTest {
         assertThatThrownBy(() -> cryptoService.hex(new HexRequest("DECODE", "A".repeat(8193))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("content must be at most 8192 characters");
+    }
+
+    // --- checksum (UTILTOOLS-157) -------------------------------------------------------------
+
+    @Test
+    @DisplayName("checksum - should match the published CRC32, CRC32C and Adler32 vectors")
+    void shouldMatchKnownChecksumVectors() {
+        ChecksumResponse crc32 = cryptoService.checksum(new ChecksumRequest("CRC32", "123456789"));
+        assertThat(crc32.algorithm()).isEqualTo("CRC32");
+        assertThat(crc32.checksum()).isEqualTo("CBF43926");
+        assertThat(crc32.value()).isEqualTo(3421780262L);
+
+        ChecksumResponse crc32c = cryptoService.checksum(new ChecksumRequest("CRC32C", "123456789"));
+        assertThat(crc32c.algorithm()).isEqualTo("CRC32C");
+        assertThat(crc32c.checksum()).isEqualTo("E3069283");
+        assertThat(crc32c.value()).isEqualTo(3808858755L);
+
+        ChecksumResponse adler32 = cryptoService.checksum(new ChecksumRequest("ADLER32", "123456789"));
+        assertThat(adler32.algorithm()).isEqualTo("ADLER32");
+        // 091E01DE proves the leading zero survives the 8-digit formatting.
+        assertThat(adler32.checksum()).isEqualTo("091E01DE");
+        assertThat(adler32.value()).isEqualTo(152961502L);
+    }
+
+    @Test
+    @DisplayName("checksum - should normalise case, honour the 8192 cap and zero-pad empty content")
+    void shouldComputeAllThreeChecksumsCaseInsensitively() {
+        // Case-insensitive normalisation: the response echoes the uppercase form for every spelling.
+        assertThat(cryptoService.checksum(new ChecksumRequest("crc32", "123456789")))
+                .isEqualTo(new ChecksumResponse("CRC32", "CBF43926", 3421780262L));
+        assertThat(cryptoService.checksum(new ChecksumRequest("Crc32c", "123456789")))
+                .isEqualTo(new ChecksumResponse("CRC32C", "E3069283", 3808858755L));
+        assertThat(cryptoService.checksum(new ChecksumRequest("adler32", "123456789")))
+                .isEqualTo(new ChecksumResponse("ADLER32", "091E01DE", 152961502L));
+
+        // The hex output is always 8 uppercase digits and always equals the decimal value.
+        ChecksumResponse wide = cryptoService.checksum(new ChecksumRequest("CRC32", "The quick brown fox"));
+        assertThat(wide.checksum()).hasSize(8).matches("^[0-9A-F]{8}$");
+        assertThat(Long.parseLong(wide.checksum(), 16)).isEqualTo(wide.value());
+
+        // Empty content: CRC32 of zero bytes is 0, Adler32 of zero bytes is 1 — both zero-padded to 8.
+        assertThat(cryptoService.checksum(new ChecksumRequest("CRC32", "")))
+                .isEqualTo(new ChecksumResponse("CRC32", "00000000", 0L));
+        assertThat(cryptoService.checksum(new ChecksumRequest("ADLER32", "")))
+                .isEqualTo(new ChecksumResponse("ADLER32", "00000001", 1L));
+
+        // UTF-8 bytes only: a multi-byte payload checksums over its encoded bytes, not its chars.
+        String unicode = "\u00e9\u00e9";
+        ChecksumResponse utf8 = cryptoService.checksum(new ChecksumRequest("CRC32", unicode));
+        java.util.zip.CRC32 reference = new java.util.zip.CRC32();
+        byte[] bytes = unicode.getBytes(StandardCharsets.UTF_8);
+        reference.update(bytes, 0, bytes.length);
+        assertThat(utf8.value()).isEqualTo(reference.getValue());
+
+        // 8192 characters is accepted, 8193 is rejected by the service guard.
+        String atCap = "a".repeat(8192);
+        ChecksumResponse capped = cryptoService.checksum(new ChecksumRequest("CRC32", atCap));
+        assertThat(capped.checksum()).hasSize(8);
+        assertThatThrownBy(() -> cryptoService.checksum(new ChecksumRequest("CRC32", "a".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+    }
+
+    @Test
+    @DisplayName("checksum - should reject unsupported algorithms and missing fields")
+    void shouldRejectUnsupportedChecksumAlgorithm() {
+        // Unknown algorithm: the message names every allowed value.
+        assertThatThrownBy(() -> cryptoService.checksum(new ChecksumRequest("SHA256", "123456789")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("CRC32")
+                .hasMessageContaining("CRC32C")
+                .hasMessageContaining("ADLER32")
+                .hasMessageContaining("got: SHA256");
+        // No trimming: the whitespace-padded spelling fails exactly like the DTO @Pattern does.
+        assertThatThrownBy(() -> cryptoService.checksum(new ChecksumRequest(" crc32 ", "123456789")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("algorithm must be one of CRC32, CRC32C or ADLER32");
+
+        assertThatThrownBy(() -> cryptoService.checksum(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request is required");
+        assertThatThrownBy(() -> cryptoService.checksum(new ChecksumRequest("  ", "123456789")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("algorithm is required");
+        assertThatThrownBy(() -> cryptoService.checksum(new ChecksumRequest("CRC32", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content is required");
     }
 }

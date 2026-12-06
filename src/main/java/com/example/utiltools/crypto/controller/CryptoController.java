@@ -8,6 +8,8 @@ import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
+import com.example.utiltools.crypto.dto.ChecksumRequest;
+import com.example.utiltools.crypto.dto.ChecksumResponse;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
@@ -33,7 +35,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/utils/crypto")
-@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, and UUID generation")
+@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, and UUID generation")
 public class CryptoController {
 
     private final AuditedOperations auditedOperations;
@@ -84,6 +86,18 @@ public class CryptoController {
     public ApiResponse<HexResponse> hex(@Valid @RequestBody HexRequest request) {
         HexResponse result = auditedOperations.hex(request);
         return ApiResponse.success(result, "Hex operation completed successfully");
+    }
+
+    @PostMapping("/checksum")
+    @Operation(summary = "Compute CRC32, CRC32C or Adler32 checksum",
+            description = "Deterministic fast non-cryptographic checksum over the UTF-8 bytes of content; "
+                    + "algorithm is one of CRC32, CRC32C or ADLER32 (case-insensitive) and the response carries "
+                    + "the normalised uppercase algorithm, exactly eight uppercase zero-padded hex digits and the "
+                    + "matching unsigned 32-bit decimal value. Blank content, content over 8192 characters or an "
+                    + "unsupported algorithm is rejected with 400 VALIDATION_ERROR before any checksum runs.")
+    public ApiResponse<ChecksumResponse> checksum(@Valid @RequestBody ChecksumRequest request) {
+        ChecksumResponse result = auditedOperations.checksum(request);
+        return ApiResponse.success(result, "Checksum operation completed successfully");
     }
 
     @PostMapping("/url")
