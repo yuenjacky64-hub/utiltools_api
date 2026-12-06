@@ -19,6 +19,10 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * is quarantined for {@code pass-cooldown-ms}, and the single recovery probe claims a
  * {@code pass-probe-lease-ms} lease before the pass closes after
  * {@code pass-success-threshold} successful probes.</p>
+ *
+ * <p>{@code pass-timeout-ms} bounds how long one tick of a pass may run: a body that has not
+ * completed inside the deadline is interrupted, counted as a timeout failure and quarantined
+ * through the same circuit as any other failure.</p>
  */
 @ConfigurationProperties(prefix = "utiltools.scheduling")
 public record MaintenanceSchedulingProperties(
@@ -28,7 +32,8 @@ public record MaintenanceSchedulingProperties(
         @DefaultValue("3") int passFailureThreshold,
         @DefaultValue("1") int passSuccessThreshold,
         @DefaultValue("60000") long passCooldownMs,
-        @DefaultValue("10000") long passProbeLeaseMs
+        @DefaultValue("10000") long passProbeLeaseMs,
+        @DefaultValue("30000") long passTimeoutMs
 ) {
 
     public static final int DEFAULT_POOL_SIZE = 8;
@@ -38,6 +43,7 @@ public record MaintenanceSchedulingProperties(
     public static final int DEFAULT_PASS_SUCCESS_THRESHOLD = 1;
     public static final long DEFAULT_PASS_COOLDOWN_MS = 60_000L;
     public static final long DEFAULT_PASS_PROBE_LEASE_MS = 10_000L;
+    public static final long DEFAULT_PASS_TIMEOUT_MS = 30_000L;
 
     @ConstructorBinding
     public MaintenanceSchedulingProperties {
@@ -72,6 +78,11 @@ public record MaintenanceSchedulingProperties(
             throw new IllegalArgumentException(
                     "utiltools.scheduling.pass-probe-lease-ms must be > 0, got " + passProbeLeaseMs);
         }
+        if (passTimeoutMs < 1 || passTimeoutMs > 3_600_000L) {
+            throw new IllegalArgumentException(
+                    "utiltools.scheduling.pass-timeout-ms must be between 1 and 3600000, got "
+                            + passTimeoutMs);
+        }
     }
 
     /**
@@ -82,12 +93,13 @@ public record MaintenanceSchedulingProperties(
             int awaitTerminationSeconds) {
         this(poolSize, threadNamePrefix, awaitTerminationSeconds, DEFAULT_PASS_FAILURE_THRESHOLD,
                 DEFAULT_PASS_SUCCESS_THRESHOLD, DEFAULT_PASS_COOLDOWN_MS,
-                DEFAULT_PASS_PROBE_LEASE_MS);
+                DEFAULT_PASS_PROBE_LEASE_MS, DEFAULT_PASS_TIMEOUT_MS);
     }
 
     /**
      * The documented defaults: 8 lanes, {@code maintenance-} naming, 30s shutdown grace, and a
-     * quarantine of 3 failures / 1 success / 60s cooldown / 10s probe lease.
+     * quarantine of 3 failures / 1 success / 60s cooldown / 10s probe lease with a 30s per-tick
+     * execution deadline.
      */
     public static MaintenanceSchedulingProperties defaults() {
         return new MaintenanceSchedulingProperties(DEFAULT_POOL_SIZE,

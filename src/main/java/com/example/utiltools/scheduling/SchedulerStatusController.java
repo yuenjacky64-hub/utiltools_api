@@ -46,6 +46,7 @@ public class SchedulerStatusController {
         body.put("poolSize", properties.poolSize());
         body.put("threadNamePrefix", properties.threadNamePrefix());
         body.put("awaitTerminationSeconds", properties.awaitTerminationSeconds());
+        body.put("passTimeoutMs", properties.passTimeoutMs());
         body.put("activeThreadCount", taskScheduler.activeCount());
         body.put("completedTaskCount", taskScheduler.completedTaskCount());
         body.put("queueDepth", taskScheduler.queueDepth());
@@ -62,7 +63,9 @@ public class SchedulerStatusController {
         List<MaintenancePassesResponse.Row> rows = guard.snapshot().stream()
                 .map(p -> new MaintenancePassesResponse.Row(p.pass().name(), p.state(),
                         p.consecutiveFailures(), p.lastOutcome().name(), p.lastFailureAt(),
-                        p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped()))
+                        p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped(),
+                        p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(),
+                        p.overruns()))
                 .toList();
         List<MaintenancePassesResponse.Transition> recent = guard
                 .recentTransitions(MaintenancePassGuard.MAX_RECENT_TRANSITIONS).stream()
