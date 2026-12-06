@@ -409,8 +409,9 @@ public class ContactSubmissionService {
                 enqueueLocked(submission.submissionId, 1, resolvedClient);
             } catch (RuntimeException e) {
                 // INV-C4: atomic rollback — close the opened journal entry, drop the row and its
-                // lane entry, release the reserved charge.
-                failQuietly(submission, 1, "CONTACT_QUEUE_FULL");
+                // lane entry, release the reserved charge. The code is taken from the failure
+                // itself (quota vs. global gate) rather than assumed to be saturation.
+                failQuietly(submission, 1, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 rollbackAdmissionLocked(submission);
                 throw e;
             }
