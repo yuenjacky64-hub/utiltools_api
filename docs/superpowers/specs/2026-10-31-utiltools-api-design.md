@@ -786,8 +786,12 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `TEXT_REGEX_MATCHES` | true | `POST /api/v1/utils/text/matches` |
 | `TEXT_WRAP` | true | `POST /api/v1/utils/text/wrap` |
 | `TEXT_LINES` | true | `POST /api/v1/utils/text/lines` |
-| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/hash`, `POST /api/v1/utils/jobs/{jobId}/retry`, `POST /api/v1/utils/jobs/{jobId}/heartbeat` |
-| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions`, `POST /api/v1/utils/contact/submissions/{id}/retry`, `POST /api/v1/utils/contact/submissions/{id}/redrive` |
+| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/hash` |
+| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/retry` |
+| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/heartbeat` |
+| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions` |
+| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions/{id}/retry` |
+| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions/{id}/redrive` |
 
 ---
 

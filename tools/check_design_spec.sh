@@ -7,21 +7,36 @@
 # the document disagrees. Read-only: nothing outside a `mktemp -d` scratch dir is ever written.
 #
 # Modes (combinable; `--all` is the default when no mode is given):
-#   --packages        §3 tree covers every package dir and every *.java basename under it;
-#                     prints `spec-packages=<n> pkg-dirs=<m>` (n must equal m + 1: the app file)
-#   --require LIST    every comma-separated package name is a §3 tree entry (pairs with --packages)
-#   --routes          every shipped `METHOD /api/v1/utils/...` route is named in the spec, and no
-#                     documented route is unserved
-#   --dto             every @RequestBody / ApiResponse<T> payload name used by a controller is named
-#   --ops             every OperationType constant is catalogued in §4.4, no invented token appears in
-#                     §4.3/§4.4, and a constant with no emitting route is labelled `defined, not routed`
-#   --counts          print `spec-route-mentions=<n> spec-route-paths=<m> shipped-routes=<k>`
-#                     (m must equal k exactly)
+#   --packages        §3 tree covers every package dir and every *.java under it at its real parent
+#                     path (a basename listed under the wrong package fails); prints
+#                     `spec-packages=<n> pkg-dirs=<m>` (n must equal m + 1: the app file)
+#   --require LIST    every comma-separated package name is a §3 top-level tree entry
+#   --routes          every shipped `METHOD /api/v1/utils/...` route is named in the spec, no
+#                     documented route is unserved, and every §4.3 `Handler`/`Mapping` cell quotes the
+#                     real controller method and annotation
+#   --dto             §4.3 Request/Response DTO tokens resolve to `<Token>.java` under src/main, and
+#                     every @RequestBody / ApiResponse<T> payload used by a controller is named
+#   --ops             every OperationType constant is catalogued in §4.4 with its real determinism
+#                     flag, no invented token appears, and a constant with no emitting route is
+#                     labelled `defined, not routed`
+#   --counts          one route path per line, then `spec-route-mentions=<n> spec-route-paths=<m>
+#                     shipped-routes=<k>` (m must equal k exactly)
 #   --report-block ID reproduce the `- output:` tail of GAP block ID in the discovery report from that
 #                     block's own (unchanged) `- evidence:` command
 #   --self-test       fail-closed proof: a mutated scratch copy of the spec must fire each check's
 #                     pinned literal, and the pristine copy must exit 0
 #   --all             --packages --routes --dto --ops --counts
+#
+# Pinned FAIL literals (every diagnostic also carries a `path:line` citation):
+#   FAIL: spec not found                      FAIL: unknown route
+#   FAIL: missing package                     FAIL: unresolved dto
+#   FAIL: missing file                        FAIL: unknown operation
+#   FAIL: unknown file                        FAIL: missing operation
+#   FAIL: required package                    FAIL: determinism mismatch
+#   FAIL: tree line                           FAIL: multiple routes on one line
+#   FAIL: missing route                       FAIL: route-mentions
+#   FAIL: unknown handler                     FAIL: GAP-04 '- output:' not reproduced
+#   FAIL: mapping mismatch                    FAIL: self-test <case>
 #
 # Exit code 0 = every requested check passed, 1 = at least one check failed, 2 = usage error.
 # Env overrides (used by --self-test only): DESIGN_SPEC_FILE, DESIGN_SPEC_REPORT.
@@ -33,29 +48,37 @@ SELF="$TOP/tools/check_design_spec.sh"
 SPEC="${DESIGN_SPEC_FILE:-$TOP/docs/superpowers/specs/2026-10-31-utiltools-api-design.md}"
 REPORT="${DESIGN_SPEC_REPORT:-$TOP/docs/superpowers/plans/2026-11-07-utiltools-next-implementation-task.md}"
 ROOT="$TOP/src/main/java/com/example/utiltools"
+ENUM="$ROOT/audit/model/OperationType.java"
+ROOT_REL="src/main/java/com/example/utiltools"
+
+case "$SPEC" in "$TOP"/*) SPEC_REL="${SPEC#"$TOP"/}" ;; *) SPEC_REL="$SPEC" ;; esac
+case "$REPORT" in "$TOP"/*) REPORT_REL="${REPORT#"$TOP"/}" ;; *) REPORT_REL="$REPORT" ;; esac
 
 fail=0
 ok()  { printf 'PASS %s\n' "$*"; }
-bad() { printf 'FAIL %s\n' "$*"; fail=$((fail + 1)); }
+bad() { printf 'FAIL: %s\n' "$*"; fail=$((fail + 1)); }
 err() { printf 'error %s\n' "$*" >&2; exit 2; }
+cite() { printf '%s:%s' "$SPEC_REL" "$1"; }
 
-[ -f "$SPEC" ] || { printf 'FAIL spec-missing %s\n' "$SPEC"; exit 1; }
-[ -d "$ROOT" ] || { printf 'FAIL src-missing %s\n' "$ROOT"; exit 1; }
+[ -f "$SPEC" ] || { printf 'FAIL: spec not found — %s\n' "$SPEC_REL"; exit 1; }
+[ -d "$ROOT" ] || { printf 'FAIL: spec not found — %s is missing\n' "$ROOT_REL"; exit 1; }
 
-# ---------------------------------------------------------------- ground truth
-# One `METHOD /path` per controller mapping annotation, base path from the class-level @RequestMapping.
+tree_head_line="$(grep -nE '^### Package Structure' "$SPEC" | head -1 | cut -d: -f1)"
+[ -n "$tree_head_line" ] || tree_head_line=0
+
+# ---------------------------------------------------------------- ground truth: sources
+# One `METHOD /path<TAB>file:line` per controller mapping annotation; base path from the
+# class-level @RequestMapping. An annotation without a path argument resolves to that prefix.
 shipped_routes() {
     local f
     while IFS= read -r f; do
-        awk '
+        awk -v file="${f#"$TOP"/}" '
             { line[NR] = $0 }
             END {
                 prefix = ""
                 for (i = 1; i <= NR; i++) {
                     if (line[i] ~ /^@RequestMapping\(/) {
-                        if (match(line[i], /"[^"]*"/)) {
-                            prefix = substr(line[i], RSTART + 1, RLENGTH - 2)
-                        }
+                        if (match(line[i], /"[^"]*"/)) prefix = substr(line[i], RSTART + 1, RLENGTH - 2)
                         break
                     }
                 }
@@ -72,217 +95,517 @@ shipped_routes() {
                     if (match(line[i], /"[^"]*"/)) sp = substr(line[i], RSTART + 1, RLENGTH - 2)
                     path = prefix sp
                     gsub(/\/+/, "/", path)
-                    print verb " " path
+                    print verb " " path "\t" file ":" i
                 }
             }
         ' "$f"
     done < <(find "$ROOT" -name '*Controller.java' | LC_ALL=C sort)
 }
 
-# Every `METHOD /api/v1/utils/...` occurrence in the spec (duplicates kept: they are repeated mentions).
-spec_route_mentions() {
-    grep -oE '`(GET|POST|PUT|PATCH|DELETE) /api/v1/utils[^`]*`' "$SPEC" | tr -d '`'
+# Per mapped controller method: `name<TAB>annotation text<TAB>derived route<TAB>file:line`.
+controller_methods() { # $1 = class file
+    awk -v file="${1#"$TOP"/}" '
+        { line[NR] = $0 }
+        END {
+            prefix = ""
+            for (i = 1; i <= NR; i++) {
+                if (line[i] ~ /^@RequestMapping\(/) {
+                    if (match(line[i], /"[^"]*"/)) prefix = substr(line[i], RSTART + 1, RLENGTH - 2)
+                    break
+                }
+            }
+            for (i = 1; i <= NR; i++) {
+                if (line[i] !~ /^[ \t]+@(Get|Post|Put|Patch|Delete)Mapping/) continue
+                verb = ""
+                if      (line[i] ~ /@GetMapping/)    verb = "GET"
+                else if (line[i] ~ /@PostMapping/)   verb = "POST"
+                else if (line[i] ~ /@PutMapping/)    verb = "PUT"
+                else if (line[i] ~ /@PatchMapping/)  verb = "PATCH"
+                else if (line[i] ~ /@DeleteMapping/) verb = "DELETE"
+                if (verb == "") continue
+                ann = line[i]
+                gsub(/^[ \t]+/, "", ann); sub(/[ \t]+$/, "", ann)
+                sp = ""
+                if (match(line[i], /"[^"]*"/)) sp = substr(line[i], RSTART + 1, RLENGTH - 2)
+                path = prefix sp
+                gsub(/\/+/, "/", path)
+                j = i + 1
+                while (j <= NR && line[j] !~ /^[ \t]*(public|protected|private)[ \t]/) j++
+                method = ""
+                if (j <= NR && match(line[j], /[A-Za-z0-9_]+[ \t]*\(/)) {
+                    method = substr(line[j], RSTART, RLENGTH)
+                    sub(/[ \t]*\($/, "", method)
+                }
+                if (method != "") printf "%s\t%s\t%s %s\t%s:%d\n", method, ann, verb, path, file, i
+            }
+        }
+    ' "$1"
 }
 
-# Every OperationType constant declared in the enum.
-enum_constants() {
-    local enum="$ROOT/audit/model/OperationType.java"
-    [ -f "$enum" ] && grep -oE '^    [A-Z][A-Z0-9_]*\(' "$enum" | tr -d '( '
-}
-
-# Operation tokens named in §4.3's `Operation` column and in §4.4's first column.
-spec_operation_tokens() {
+# §3 tree: `line<TAB>depth<TAB>name<TAB>isdir<TAB>path` with the path resolved through the glyph
+# indentation (so a file under the wrong parent is a different path, not the same basename).
+spec_tree() {
     awk '
-        /^### 4\.3/ { sec = "43"; next }
-        /^### 4\.4/ { sec = "44"; next }
-        /^## /      { sec = "";   next }
-        sec == "43" && /^\| [0-9]+ \|/ { print $0; next }
-        sec == "44" && /^\| `/ { print $0 }
-    ' "$SPEC" | grep -oE '`[A-Z][A-Z0-9_]+`' | tr -d '`' | LC_ALL=C sort -u
+        /^### Package Structure/ { ins = 1; next }
+        ins && /^```/ { f++; next }
+        ins && f == 2 { exit }
+        ins && f == 1 { print NR "\t" $0 }
+    ' "$SPEC" \
+    | sed -e 's/│/|/g' -e 's/├/+/g' -e 's/└/+/g' -e 's/─/-/g' \
+    | awk -F'\t' '
+        {
+            ln = $1; s = $2
+            sub(/[ \t]+$/, "", s)
+            if (s == "") next
+            if (!rooted) stack[0] = ""
+            pos = index(s, "+-- ")
+            if (pos == 0) {
+                # The root line (the base package) is written without a glyph.
+                if (rooted) { print ln "\tBAD\t" s "\t\t"; next }
+                rooted = 1
+                name = s
+                if (name ~ /\/$/) { sub(/\/$/, "", name); isdir = 1 } else isdir = 0
+                print ln "\t0\t" name "\t" isdir "\t."
+                next
+            }
+            pre = substr(s, 1, pos - 1)
+            d = 0; good = 1
+            while (length(pre) > 0) {
+                seg = substr(pre, 1, 4); pre = substr(pre, 5)
+                if (seg == "|   " || seg == "    ") d++
+                else { good = 0; break }
+            }
+            name = substr(s, pos + 4)
+            if (!good || name == "") { print ln "\tBAD\t" name "\t\t"; next }
+            isdir = 0
+            if (name ~ /\/$/) { isdir = 1; name = substr(name, 1, length(name) - 1) }
+            depth = d + 1
+            parent = stack[d]
+            path = (parent == "") ? name : parent "/" name
+            stack[depth] = path
+            print ln "\t" depth "\t" name "\t" isdir "\t" path
+        }'
 }
 
-# §4.4 row bodies, one per line, for the "defined, not routed" labelling check.
+# Every `METHOD /api/v1/utils/...` occurrence in the spec, as `line<TAB>METHOD /path`.
+spec_routes() {
+    grep -noE '(GET|POST|PUT|PATCH|DELETE) /api/v1/utils[^`|,]*' "$SPEC" \
+        | sed -E 's/[[:space:]]+$//' \
+        | awk -F: '{ line = $1; sub(/^[0-9]+:/, ""); print line "\t" $0 }'
+}
+
+# OperationType constants with their constructor flag: `NAME<TAB>true|false<TAB>line`.
+enum_constants() {
+    [ -f "$ENUM" ] || return 0
+    awk '/^    [A-Z][A-Z0-9_]*\(/ {
+            name = $0; sub(/^[ \t]+/, "", name); sub(/\(.*/, "", name)
+            flag = "?"
+            if (match($0, /\((true|false)\)/)) flag = substr($0, RSTART + 1, RLENGTH - 2)
+            printf "%s\t%s\t%s\n", name, flag, FNR
+         }' "$ENUM"
+}
+
+# §4.3 rows as `line<TAB>body`.
+contract_rows() {
+    awk '
+        /^### 4\.3/ { s = 1; next }
+        s && /^### 4\./ && $0 !~ /^### 4\.3/ { exit }
+        s && /^## / { exit }
+        s && /^\| [0-9]+ \|/ { print NR "\t" $0 }
+    ' "$SPEC"
+}
+
+# §4.4 rows (first column is an OperationType token) as `line<TAB>body`.
 catalogue_rows() {
-    awk '/^### 4\.4/ { s = 1; next } /^## / { s = 0 } s && /^\| `[A-Z][A-Z0-9_]+`/' "$SPEC"
+    awk '/^### 4\.4/ { s = 1; next } /^## / { s = 0 } s && /^\| `[A-Z][A-Z0-9_]+`/ { print NR "\t" $0 }' "$SPEC"
 }
 
-shipped="$(shipped_routes | LC_ALL=C sort -u)"
-shipped_n="$(printf '%s\n' "$shipped" | grep -c .)"
+# nth `|`-separated cell of a table row (1 = first cell between the outer bars).
+cell() { printf '%s' "$1" | awk -F'|' -v n="$2" '{ v = $(n + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); printf "%s", v }'; }
+untick() { printf '%s' "$1" | tr -d '`' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g'; }
+norm_route() { printf '%s' "$1" | sed -E 's/[[:space:]]+/ /g; s/ +$//'; }
+
+JAVA_INDEX="$(find "$ROOT" -name '*.java' | LC_ALL=C sort)"
+java_file_for() { printf '%s\n' "$JAVA_INDEX" | grep -E "/${1//./\\.}\.java$" | head -1; }
+
+# A dotted type such as `CircuitBreaker.ProbeResult` is a nested declaration: the outer file must
+# exist and must declare each following segment.
+type_defined() {
+    local tok="$1" outer="${1%%.*}" rest f seg
+    f="$(java_file_for "$outer")"
+    [ -n "$f" ] || return 1
+    [ "$tok" = "$outer" ] && return 0
+    rest="${tok#*.}"
+    while IFS= read -r seg; do
+        [ -n "$seg" ] || continue
+        grep -qE "(class|record|enum|interface)[[:space:]]+${seg}([^A-Za-z0-9_]|$)" "$f" || return 1
+    done < <(printf '%s\n' "${rest//./$'\n'}")
+    return 0
+}
+
+SHIPPED="$(shipped_routes | LC_ALL=C sort -u)"
+SHIPPED_N="$(printf '%s\n' "$SHIPPED" | grep -c .)"
 
 # ---------------------------------------------------------------- modes
 mode_packages() {
-    local d f base dirs=0 files=0 missing=0 spec_pkgs
-    for d in $(cd "$ROOT" && ls -d */ | tr -d /); do
+    local d base rel hit hline files=0 dirs=0 missing=0 spec_pkgs line depth name isdir path
+    local -A tree_path=() base_seen=()
+    while IFS=$'\t' read -r line depth name isdir path; do
+        [ -n "${line:-}" ] || continue
+        if [ "$depth" = "BAD" ]; then
+            bad "tree line — $(cite "$line") carries no tree glyph"
+            continue
+        fi
+        tree_path["$path"]="$line"
+        [ "$isdir" = "0" ] && base_seen["$name"]="${base_seen[$name]:-}$line "
+    done < <(spec_tree)
+
+    for d in $(cd "$ROOT" && ls -d */ | tr -d / | LC_ALL=C sort); do
         dirs=$((dirs + 1))
-        grep -qxE "[├└]── ${d}/" "$SPEC" || { bad "package-not-in-tree $d/"; missing=$((missing + 1)); }
-        while IFS= read -r f; do
+        if [ -z "${tree_path[$d]:-}" ]; then
+            bad "missing package — '$d/' has no top-level tree entry ($ROOT_REL/$d; $(cite "$tree_head_line"))"
+            missing=$((missing + 1))
+        fi
+        while IFS= read -r rel; do
             files=$((files + 1))
-            base="$(basename "$f")"
-            grep -qF "$base" "$SPEC" || { bad "file-not-in-tree $d/$base"; missing=$((missing + 1)); }
-        done < <(find "$ROOT/$d" -name '*.java' | LC_ALL=C sort)
+            if [ -z "${tree_path[$rel]:-}" ]; then
+                base="$(basename "$rel")"
+                if [ -n "${base_seen[$base]:-}" ]; then
+                    hline="$(printf '%s' "${base_seen[$base]}" | awk '{print $1}')"
+                    bad "missing file — '$rel' is not listed under '$(dirname "$rel")/'; that basename appears at $(cite "$hline")"
+                else
+                    bad "missing file — '$rel' is listed nowhere in the tree ($(cite "$tree_head_line"))"
+                fi
+                missing=$((missing + 1))
+            fi
+        done < <(find "$ROOT/$d" -name '*.java' | sed "s|^$ROOT/||" | LC_ALL=C sort)
     done
-    spec_pkgs="$(grep -cE '^(├──|└──) ' "$SPEC")"
+
+    # Reverse direction: a tree entry naming a file the sources do not ship.
+    while IFS=$'\t' read -r line depth name isdir path; do
+        [ -n "${line:-}" ] || continue
+        [ "$depth" = "BAD" ] && continue
+        [ "$isdir" = "0" ] || continue
+        [ "$path" = "$name" ] && continue
+        [ -f "$ROOT/$path" ] && continue
+        bad "unknown file — $(cite "$line") lists '$path' but $ROOT_REL/$path does not exist"
+        missing=$((missing + 1))
+    done < <(spec_tree)
+
+    spec_pkgs="$(spec_tree | awk -F'\t' '$2 == 1' | grep -c .)"
     printf 'spec-packages=%s pkg-dirs=%s\n' "$spec_pkgs" "$dirs"
     [ "$spec_pkgs" -eq $((dirs + 1)) ] ||
-        bad "package-count spec-packages=$spec_pkgs != pkg-dirs+1=$((dirs + 1))"
-    [ "$missing" -eq 0 ] && ok "packages dirs=$dirs files=$files"
+        bad "package count — spec-packages=$spec_pkgs != pkg-dirs+1=$((dirs + 1)) ($(cite "$tree_head_line"))"
+    [ "$missing" -eq 0 ] && ok "packages dirs=$dirs files=$files tree-paths-resolve"
 }
 
 mode_require() {
-    local list="$1" name missing=0
+    local list="$1" name missing=0 line depth isdir path
+    local -A tree_dir=()
+    while IFS=$'\t' read -r line depth name isdir path; do
+        [ "${depth:-}" = "1" ] && [ "$isdir" = "1" ] && tree_dir["$name"]="$line"
+    done < <(spec_tree)
     local IFS=','
     for name in $list; do
         [ -n "$name" ] || continue
-        grep -qxE "[├└]── ${name}/" "$SPEC" || { bad "package-not-in-tree $name/"; missing=$((missing + 1)); }
+        [ -n "${tree_dir[$name]:-}" ] ||
+            { bad "required package — '$name/' is not a top-level tree entry ($(cite "$tree_head_line"))"; missing=$((missing + 1)); }
     done
     [ "$missing" -eq 0 ] && ok "required-packages all-present"
 }
 
 mode_routes() {
-    local spec_uniq missing extra
-    spec_uniq="$(spec_route_mentions | LC_ALL=C sort -u)"
-    missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$shipped") <(printf '%s\n' "$spec_uniq") | grep -c .)"
-    extra="$(LC_ALL=C comm -13 <(printf '%s\n' "$shipped") <(printf '%s\n' "$spec_uniq") | grep -c .)"
-    while IFS= read -r r; do
-        [ -n "$r" ] && bad "route-not-in-spec $r"
-    done < <(LC_ALL=C comm -23 <(printf '%s\n' "$shipped") <(printf '%s\n' "$spec_uniq"))
-    while IFS= read -r r; do
-        [ -n "$r" ] && bad "spec-route-not-shipped $r"
-    done < <(LC_ALL=C comm -13 <(printf '%s\n' "$shipped") <(printf '%s\n' "$spec_uniq"))
-    [ "$missing" -eq 0 ] && [ "$extra" -eq 0 ] && ok "routes shipped=$shipped_n all-named-in-spec"
+    local line route where missing=0 extra=0 body handler mapping ann derived rline
+    local cls meth mfile sig ann_name cell_name cell_arg
+    local -A spec_seen=() spec_first=() cls_file=()
+    while IFS=$'\t' read -r line route; do
+        [ -n "${line:-}" ] || continue
+        route="$(norm_route "$route")"
+        spec_seen["$route"]=1
+        [ -n "${spec_first[$route]:-}" ] || spec_first["$route"]="$line"
+    done < <(spec_routes)
+
+    while IFS=$'\t' read -r route where; do
+        [ -n "$route" ] || continue
+        if [ -z "${spec_seen[$route]:-}" ]; then
+            bad "missing route — '$route' (shipped by $where) is named nowhere in the spec ($(cite "$tree_head_line"))"
+            missing=$((missing + 1))
+        fi
+    done <<< "$SHIPPED"
+
+    while IFS= read -r route; do
+        [ -n "$route" ] || continue
+        printf '%s\n' "$SHIPPED" | awk -F'\t' '{print $1}' | grep -qxF "$route" && continue
+        bad "unknown route — '$route' at $(cite "${spec_first[$route]}") is served by no controller"
+        extra=$((extra + 1))
+    done < <(printf '%s\n' "${!spec_seen[@]}" | LC_ALL=C sort)
+
+    # §4.3 Handler / Mapping cells must quote the real controller method and annotation.
+    while IFS=$'\t' read -r line body; do
+        [ -n "${line:-}" ] || continue
+        route="$(untick "$(cell "$body" 2)")"
+        handler="$(untick "$(cell "$body" 3)")"
+        mapping="$(untick "$(cell "$body" 4)")"
+        case "$handler" in
+            ""|"—")
+                bad "unknown handler — $(cite "$line") has no 'Class.method' handler cell"
+                missing=$((missing + 1)); continue ;;
+        esac
+        cls="${handler%%.*}"; meth="${handler#*.}"
+        if [ "$cls" = "$handler" ]; then
+            bad "unknown handler — '$handler' at $(cite "$line") is not 'Class.method'"
+            missing=$((missing + 1)); continue
+        fi
+        mfile="${cls_file[$cls]:-}"
+        if [ -z "$mfile" ]; then
+            mfile="$(java_file_for "$cls")"
+            cls_file["$cls"]="$mfile"
+        fi
+        if [ -z "$mfile" ]; then
+            bad "unknown handler — '$handler' at $(cite "$line"): no $cls.java under $ROOT_REL"
+            missing=$((missing + 1)); continue
+        fi
+        sig="$(controller_methods "$mfile" | awk -F'\t' -v m="$meth" '$1 == m')"
+        if [ -z "$sig" ]; then
+            bad "unknown handler — '$handler' at $(cite "$line"): $cls declares no handler '$meth'"
+            missing=$((missing + 1)); continue
+        fi
+        IFS=$'\t' read -r _ ann derived rline <<< "$sig"
+        if [ "$(norm_route "$derived")" != "$(norm_route "$route")" ]; then
+            bad "mapping mismatch — '$handler' at $(cite "$line") says '$route' but $rline serves '$(norm_route "$derived")'"
+            missing=$((missing + 1)); continue
+        fi
+        ann_name="$(printf '%s' "$ann" | grep -oE '^@[A-Za-z]+Mapping' | head -1)"
+        cell_name="$(printf '%s' "$mapping" | grep -oE '^@[A-Za-z]+Mapping' | head -1)"
+        if [ -z "$cell_name" ]; then
+            bad "mapping mismatch — $(cite "$line") Mapping cell '$mapping' is not an @…Mapping annotation"
+            missing=$((missing + 1)); continue
+        fi
+        if [ "$cell_name" != "$ann_name" ]; then
+            bad "mapping mismatch — '$handler' at $(cite "$line") says $cell_name but $rline has $ann_name"
+            missing=$((missing + 1)); continue
+        fi
+        cell_arg="$(printf '%s' "$mapping" | grep -oE '"[^"]*"' | head -1)"
+        if [ -n "$cell_arg" ] && ! printf '%s' "$ann" | grep -qF -- "$cell_arg"; then
+            bad "mapping mismatch — '$handler' at $(cite "$line") says '$cell_arg' but $rline has '$ann'"
+            missing=$((missing + 1)); continue
+        fi
+    done < <(contract_rows)
+
+    [ "$missing" -eq 0 ] && [ "$extra" -eq 0 ] && ok "routes shipped=$SHIPPED_N all-named-and-quoted"
 }
 
 mode_dto() {
-    local names missing=0 n=0 name
-    names="$( {
-        find "$ROOT" -name '*Controller.java' -print0 |
-            xargs -0 grep -hoE '@RequestBody[[:space:]]+[A-Za-z0-9_.]+' |
-            awk '{print $2}'
-        find "$ROOT" -name '*Controller.java' -print0 |
-            xargs -0 grep -hoE 'ApiResponse<[A-Za-z0-9_.]+' |
-            sed -e 's/^ApiResponse<//'
-    } | LC_ALL=C sort -u)"
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
+    local tok line body cellv col missing=0 n=0
+    local -A reported=()
+    # Direction 1: a DTO the controllers use must be named in the spec.
+    while IFS= read -r tok; do
+        [ -n "$tok" ] || continue
         n=$((n + 1))
-        grep -qF "\`$name" "$SPEC" || { bad "dto-not-in-spec $name"; missing=$((missing + 1)); }
-    done <<< "$names"
-    [ "$missing" -eq 0 ] && ok "dto payload-types=$n all-named-in-spec"
+        grep -qF "\`$tok" "$SPEC" ||
+            { bad "unresolved dto — '$tok' is used by a controller but named nowhere in the spec"; missing=$((missing + 1)); }
+    done < <( {
+        find "$ROOT" -name '*Controller.java' -print0 |
+            xargs -0 grep -hoE '@RequestBody[[:space:]]+[A-Za-z0-9_.]+' | awk '{print $2}'
+        find "$ROOT" -name '*Controller.java' -print0 |
+            xargs -0 grep -hoE 'ApiResponse<[A-Za-z0-9_.]+' | sed -e 's/^ApiResponse<//'
+    } | LC_ALL=C sort -u)
+
+    # Direction 2 (INV-04 inverse): every §4.3 DTO token must be a real .java basename, so the
+    # contract table cannot document a type that does not exist.
+    while IFS=$'\t' read -r line body; do
+        [ -n "${line:-}" ] || continue
+        for col in 5 6; do
+            cellv="$(untick "$(cell "$body" "$col")")"
+            [ -n "$cellv" ] && [ "$cellv" != "—" ] || continue
+            while IFS= read -r tok; do
+                [ -n "$tok" ] && [ -z "${reported[$tok]:-}" ] || continue
+                case "$tok" in List|Map|Set|Optional|String|Object|Integer|Long|Boolean|Double) continue ;; esac
+                type_defined "$tok" && continue
+                reported["$tok"]=1
+                bad "unresolved dto — '$tok' at $(cite "$line") has no $tok.java under $ROOT_REL"
+                missing=$((missing + 1))
+            done < <(printf '%s' "$cellv" | grep -oE '[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*' | LC_ALL=C sort -u)
+        done
+    done < <(contract_rows)
+    [ "$missing" -eq 0 ] && ok "dto payload-types=$n all-named-and-resolved"
 }
 
 mode_ops() {
-    local constants missing=0 n=0 name tok routed
-    constants="$(enum_constants | LC_ALL=C sort -u)"
-    [ -n "$constants" ] || { bad "enum-missing $ROOT/audit/model/OperationType.java"; return; }
-    while IFS= read -r name; do
-        [ -n "$name" ] || continue
+    local line body tok flag name eflag eline missing=0 n=0
+    local -A consts=() const_line=()
+    while IFS=$'\t' read -r name flag eline; do
+        [ -n "${name:-}" ] || continue
+        consts["$name"]="$flag"; const_line["$name"]="$ENUM:$eline"
         n=$((n + 1))
-        grep -qF "\`$name\`" "$SPEC" || { bad "operation-not-catalogued $name"; missing=$((missing + 1)); }
-    done <<< "$constants"
-    # Reverse direction: a token the enum does not declare is a documented operation that cannot be
-    # journalled — a plausible-looking invention is still an invention.
-    while IFS= read -r tok; do
+        grep -qF "\`$name\`" "$SPEC" ||
+            { bad "missing operation — '$name' ($ENUM:$eline) is catalogued nowhere in the spec"; missing=$((missing + 1)); }
+    done < <(enum_constants)
+    [ "$n" -gt 0 ] || { bad "missing operation — $ENUM declares no constants"; return; }
+
+    while IFS=$'\t' read -r line body; do
+        [ -n "${line:-}" ] || continue
+        tok="$(untick "$(cell "$body" 1)")"
         [ -n "$tok" ] || continue
-        printf '%s\n' "$constants" | grep -qxF "$tok" || { bad "unknown-operation $tok"; missing=$((missing + 1)); }
-    done < <(spec_operation_tokens)
-    # A constant with no emitting route must say so on its §4.4 row instead of carrying a route.
-    while IFS= read -r routed; do
-        [ -n "$routed" ] || continue
-        printf '%s' "$routed" | grep -qE '`(GET|POST|PUT|PATCH|DELETE) /api/v1/utils' && continue
-        printf '%s' "$routed" | grep -qi 'defined, not routed' && continue
-        bad "operation-unrouted-unlabelled $routed"
-        missing=$((missing + 1))
+        if [ -z "${consts[$tok]:-}" ]; then
+            bad "unknown operation — '$tok' at $(cite "$line") is not an OperationType constant"
+            missing=$((missing + 1)); continue
+        fi
+        flag="$(cell "$body" 2)"
+        case "$flag" in
+            true|false)
+                [ "$flag" = "${consts[$tok]}" ] ||
+                    { bad "determinism mismatch — '$tok' at $(cite "$line") says $flag, ${const_line[$tok]} says ${consts[$tok]}"; missing=$((missing + 1)); } ;;
+            *)
+                bad "determinism mismatch — '$tok' at $(cite "$line") carries no true/false determinism flag"
+                missing=$((missing + 1)) ;;
+        esac
+        # A constant with no emitting route must say so instead of carrying no route.
+        if ! printf '%s' "$body" | grep -qE '`(GET|POST|PUT|PATCH|DELETE) /api/v1/utils'; then
+            printf '%s' "$body" | grep -qi 'defined, not routed' ||
+                { bad "missing operation — '$tok' at $(cite "$line") names no emitting route and is not labelled 'defined, not routed'"; missing=$((missing + 1)); }
+        fi
     done < <(catalogue_rows)
-    [ "$missing" -eq 0 ] && ok "ops constants=$n all-catalogued"
+
+    # §4.3 operation cells must also be declared constants.
+    while IFS=$'\t' read -r line body; do
+        [ -n "${line:-}" ] || continue
+        tok="$(untick "$(cell "$body" 7)")"
+        [ -n "$tok" ] && [ "$tok" != "—" ] || continue
+        [ -n "${consts[$tok]:-}" ] ||
+            { bad "unknown operation — '$tok' at $(cite "$line") is not an OperationType constant"; missing=$((missing + 1)); }
+    done < <(contract_rows)
+
+    [ "$missing" -eq 0 ] && ok "ops constants=$n all-catalogued flags-match"
 }
 
 mode_counts() {
-    local m u
-    m="$(spec_route_mentions | grep -c .)"
-    u="$(spec_route_mentions | LC_ALL=C sort -u | grep -c .)"
-    printf 'spec-route-mentions=%s spec-route-paths=%s shipped-routes=%s\n' "$m" "$u" "$shipped_n"
-    [ "$u" -eq "$shipped_n" ] || bad "counts spec-route-paths=$u != shipped-routes=$shipped_n"
+    local line route m u count badlines=0
+    while IFS=$'\t' read -r line count; do
+        [ -n "${line:-}" ] || continue
+        if [ "$count" -ge 2 ]; then
+            bad "multiple routes on one line — $(cite "$line") carries $count route paths"
+            badlines=$((badlines + 1))
+        fi
+    done < <(spec_routes | awk -F'\t' '{c[$1]++} END {for (l in c) print l "\t" c[l]}' | LC_ALL=C sort)
+
+    m="$(spec_routes | grep -c .)"
+    u="$(spec_routes | cut -f2 | LC_ALL=C sort -u | grep -c .)"
+    printf 'spec-route-mentions=%s spec-route-paths=%s shipped-routes=%s\n' "$m" "$u" "$SHIPPED_N"
+    if [ "$u" -ne "$SHIPPED_N" ]; then
+        bad "route-mentions — spec-route-paths=$u != shipped-routes=$SHIPPED_N ($(cite "$tree_head_line"))"
+        badlines=$((badlines + 1))
+    fi
+    [ "$badlines" -eq 0 ] && ok "counts mentions=$m paths=$u one-route-per-line"
 }
 
 mode_report_block() {
     local id="$1" block out_text ev_cmd ev_real
-    [ -f "$REPORT" ] || { bad "report-missing $REPORT"; return; }
+    [ -f "$REPORT" ] || { bad "report-output — $REPORT_REL not found"; return; }
     block="$(awk -v id="### $id" '
         index($0, id) == 1 { s = 1; next }
         s && /^### / { s = 0 }
         s
     ' "$REPORT")"
-    [ -n "$block" ] || { bad "report-block-missing $id"; return; }
+    [ -n "$block" ] || { bad "report-output — no '### $id' block in $REPORT_REL"; return; }
     out_text="$(printf '%s\n' "$block" | grep -E '^- output: ' | head -1 | sed -E 's/^- output: //; s/^`//; s/`$//')"
-    [ -n "$out_text" ] || { bad "report-output-missing $id"; return; }
+    [ -n "$out_text" ] || { bad "report-output — '$id' has no '- output:' line ($REPORT_REL)"; return; }
     ev_cmd="$(printf '%s\n' "$block" | grep -E '^- evidence: ' | head -1 | sed -E 's/^- evidence: //; s/^`//; s/`$//')"
-    [ -n "$ev_cmd" ] || { bad "report-evidence-missing $id"; return; }
+    [ -n "$ev_cmd" ] || { bad "report-output — '$id' has no '- evidence:' line ($REPORT_REL)"; return; }
     ev_real="$(cd "$TOP" && eval "$ev_cmd" 2>&1)"
     if printf '%s' "$ev_real" | grep -qF -- "$out_text"; then
         ok "report-block $id output-reproduced"
     else
-        bad "report-output-drift $id recorded=[$out_text] actual=[$(printf '%s' "$ev_real" | tr '\n' ';')]"
+        bad "$id '- output:' not reproduced — $REPORT_REL records [$out_text] but its evidence command printed [$(printf '%s' "$ev_real" | tr '\n' ';')]"
     fi
 }
 
 # Fail-closed proof. Each mutation of a scratch copy must fire its pinned literal; the pristine copy
 # must exit 0 — so a check that silently stops matching cannot pass as green.
 mode_self_test() {
-    local tmp rc mutated expect name
+    local tmp rc out expect label
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '$tmp'" RETURN
 
-    run_on() { DESIGN_SPEC_FILE="$tmp/spec.md" bash "$SELF" --packages --routes --dto --ops >"$tmp/out" 2>&1; echo $?; }
+    run_on() { DESIGN_SPEC_FILE="$tmp/spec.md" DESIGN_SPEC_REPORT="$REPORT" \
+                 bash "$SELF" --packages --routes --dto --ops --counts >"$tmp/out" 2>&1; echo $?; }
+    assert() { # $1 = label, $2 = literal expected after 'FAIL: '
+        local rc2
+        rc2="$(run_on)"
+        if [ "$rc2" -ne 0 ] && grep -qF "FAIL: $2" "$tmp/out"; then
+            ok "self-test $1 fires '$2'"
+        else
+            bad "self-test $1 — expected 'FAIL: $2', rc=$rc2, got: $(grep -m2 '^FAIL' "$tmp/out" | tr '\n' ';')"
+        fi
+    }
 
     cp "$SPEC" "$tmp/spec.md"
     rc="$(run_on)"
     if [ "$rc" -eq 0 ]; then ok "self-test pristine-exits-0"
-    else bad "self-test pristine-exits-$rc"; sed -n '1,5p' "$tmp/out"; fi
+    else bad "self-test pristine — expected exit 0, got $rc: $(grep -m3 '^FAIL' "$tmp/out" | tr '\n' ';')"; fi
 
     # 1. a shipped package entry removed from the tree
-    expect="package-not-in-tree"
-    cp "$SPEC" "$tmp/spec.md"
-    grep -vE '^(├──|└──) text/' "$SPEC" > "$tmp/spec.md"
-    assert "package-line-deleted"
+    sed -E '/^[├└]── text\/$/d' "$SPEC" > "$tmp/spec.md"
+    assert "package-line-deleted" "missing package"
 
-    # 2. a file basename removed from the tree
-    expect="file-not-in-tree"
+    # 2. a file entry removed from the tree
     grep -vF 'OpenApiConfig.java' "$SPEC" > "$tmp/spec.md"
-    assert "file-line-deleted"
+    assert "file-line-deleted" "missing file"
 
-    # 3. a shipped route expunged from the document
-    expect="route-not-in-spec"
-    grep -vF 'GET /api/v1/utils/audit/reaps' "$SPEC" > "$tmp/spec.md"
-    assert "route-line-deleted"
+    # 3. a file re-parented: the basename survives elsewhere in the document, so a whole-document
+    #    substring test still passes — only a parent-path test catches this.
+    sed -E -e '/JobStatus\.java/d' \
+           -e '0,/^│   ├── controller\/TextController\.java$/s//│   ├── JobStatus.java/' \
+           "$SPEC" > "$tmp/spec.md"
+    if grep -qF 'JobStatus.java' "$tmp/spec.md"; then
+        assert "file-reparented" "missing file"
+    else
+        bad "self-test file-reparented — fixture could not move the entry"
+    fi
 
-    # 4. a documented route the server does not serve
-    expect="spec-route-not-shipped"
-    cp "$SPEC" "$tmp/spec.md"
-    printf '`GET /api/v1/utils/phantom/nope`\n' >> "$tmp/spec.md"
-    assert "phantom-route-added"
+    # 4. a shipped route expunged from the document
+    grep -vF '/api/v1/utils/text/lines' "$SPEC" > "$tmp/spec.md"
+    assert "route-line-deleted" "missing route"
 
-    # 5. an operation token the enum does not declare, inserted as a §4.3 row
-    expect="unknown-operation"
-    awk '{ if ($0 ~ /^### 4\.4/ && !done) {
-               print "| 999 | `POST /api/v1/utils/text/transform` | `TextController.transform` | `@PostMapping(\"/transform\")` | `TextTransformRequest` | `TextTransformResponse` | `PHANTOM_OPERATION` |"
+    # 5. a documented route the server does not serve
+    { cat "$SPEC"; printf '| 999 | `GET /api/v1/utils/phantom/nope` | `TextController.lines` | `@PostMapping("/lines")` | `—` | `TextLinesResponse` | `—` |\n'; } > "$tmp/spec.md"
+    assert "phantom-route-added" "unknown route"
+
+    # 6. an operation token the enum does not declare, added as a §4.4 row
+    #    (print first, then insert, so the row lands *under* the §4.4 heading)
+    awk '{ print } $0 ~ /^### 4\.4/ && !done {
+               print "| `PHANTOM_OPERATION` | false | `POST /api/v1/utils/text/diff` |"
                done = 1
-           }
-           print }' "$SPEC" > "$tmp/spec.md"
-    assert "invented-operation-added"
+           }' "$SPEC" > "$tmp/spec.md"
+    assert "invented-operation-added" "unknown operation"
+
+    # 7. a DTO that has no .java file — the contract table must not document invented types
+    sed -E 's/`DateTimeConvertRequest`/`TotallyInventedRequest`/' "$SPEC" > "$tmp/spec.md"
+    assert "invented-dto-added" "unresolved dto — 'TotallyInventedRequest'"
+
+    # 8. a handler the controller does not declare
+    sed -E 's/`CryptoController\.hash`/`AuditController.phantomHandler`/' "$SPEC" > "$tmp/spec.md"
+    assert "phantom-handler-added" "unknown handler — 'AuditController.phantomHandler'"
+
+    # 9. a Mapping cell that does not quote the controller annotation
+    sed -E '0,/`@PostMapping\("\/hash"\)`/s//`@DeleteMapping("\/hash")`/' "$SPEC" > "$tmp/spec.md"
+    assert "wrong-mapping-annotation" "mapping mismatch"
+
+    # 10. two route paths on one line (INV-02)
+    { cat "$SPEC"; printf '| 999 | `POST /api/v1/utils/jobs/hash` `POST /api/v1/utils/text/diff` | `—` | `—` | `—` | `—` | `—` |\n'; } > "$tmp/spec.md"
+    assert "two-routes-on-one-line" "multiple routes on one line"
+
+    # 11. a tree line without its glyph
+    sed -E '0,/^├── common\/$/s//common\//' "$SPEC" > "$tmp/spec.md"
+    assert "tree-glyph-stripped" "tree line"
+
+    # 12. a determinism flag that contradicts the enum constructor
+    sed -E '0,/^\| `DATETIME_CONVERT` \| true \|/s//| `DATETIME_CONVERT` | false |/' "$SPEC" > "$tmp/spec.md"
+    assert "determinism-flag-flipped" "determinism mismatch"
 
     rm -f "$tmp/spec.md" "$tmp/out"
     rmdir "$tmp" 2>/dev/null
-}
-
-assert() { # literal already in $expect, label in $1
-    local rc
-    rc="$(run_on)"
-    if [ "$rc" -ne 0 ] && grep -qF "$expect" "$tmp/out"; then
-        ok "self-test $1 fires-$expect"
-    else
-        bad "self-test $1 expected-$expect rc=$rc"
-    fi
 }
 
 # ---------------------------------------------------------------- dispatch
@@ -292,11 +615,11 @@ report_id=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --packages|--routes|--dto|--ops|--counts|--self-test) modes+=("$1") ;;
-        --require)     require_list="${2:-}"; [ -n "$require_list" ] || err "--require needs a comma list"; shift ;;
+        --require)      require_list="${2:-}"; [ -n "$require_list" ] || err "--require needs a comma list"; shift ;;
         --report-block) report_id="${2:-}"; [ -n "$report_id" ] || err "--report-block needs a GAP id"; shift ;;
-        --all)         modes=(--packages --routes --dto --ops --counts) ;;
-        -h|--help)     sed -n '2,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
-        *)             err "unknown-mode $1" ;;
+        --all)          modes=(--packages --routes --dto --ops --counts) ;;
+        -h|--help)      sed -n '2,42p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        *)              err "unknown-mode $1" ;;
     esac
     shift
 done
@@ -304,12 +627,12 @@ done
 
 for m in "${modes[@]:-}"; do
     case "$m" in
-        --packages)     mode_packages ;;
-        --routes)       mode_routes ;;
-        --dto)          mode_dto ;;
-        --ops)          mode_ops ;;
-        --counts)       mode_counts ;;
-        --self-test)    mode_self_test ;;
+        --packages) mode_packages ;;
+        --routes)   mode_routes ;;
+        --dto)      mode_dto ;;
+        --ops)      mode_ops ;;
+        --counts)   mode_counts ;;
+        --self-test) mode_self_test ;;
     esac
 done
 [ -n "$require_list" ] && mode_require "$require_list"
