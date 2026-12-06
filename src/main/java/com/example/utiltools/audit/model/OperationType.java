@@ -8,6 +8,7 @@ public enum OperationType {
     DATETIME_SHIFT(true),
     DATETIME_DURATION(true),
     DATETIME_BUSINESS_DAYS(true),
+    DATETIME_BUSINESS_DAYS_BETWEEN(true),
     DATETIME_RANGE(true),
     DATETIME_OVERLAP(true),
     DATETIME_CRON_NEXT(true),

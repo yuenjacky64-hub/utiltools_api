@@ -21,6 +21,8 @@ import com.example.utiltools.crypto.dto.UrlResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.service.CryptoService;
 import com.example.utiltools.datetime.dto.CurrentTimeResponse;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenRequest;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenResponse;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysRequest;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysResponse;
 import com.example.utiltools.datetime.dto.DateTimeConvertRequest;
@@ -140,6 +142,12 @@ public class AuditedOperations {
     public DateTimeBusinessDaysResponse businessDays(DateTimeBusinessDaysRequest request) {
         return record(OperationType.DATETIME_BUSINESS_DAYS, request,
                 () -> dateTimeService.businessDays(request));
+    }
+
+    public DateTimeBusinessDaysBetweenResponse businessDaysBetween(
+            DateTimeBusinessDaysBetweenRequest request) {
+        return record(OperationType.DATETIME_BUSINESS_DAYS_BETWEEN, request,
+                () -> dateTimeService.businessDaysBetween(request));
     }
 
     public DateTimeRangeResponse range(DateTimeRangeRequest request) {
@@ -308,6 +316,8 @@ public class AuditedOperations {
             case DATETIME_SHIFT -> dateTimeService.shift((DateTimeShiftRequest) request);
             case DATETIME_DURATION -> dateTimeService.duration((DateTimeDurationRequest) request);
             case DATETIME_BUSINESS_DAYS -> dateTimeService.businessDays((DateTimeBusinessDaysRequest) request);
+            case DATETIME_BUSINESS_DAYS_BETWEEN ->
+                    dateTimeService.businessDaysBetween((DateTimeBusinessDaysBetweenRequest) request);
             case DATETIME_RANGE -> dateTimeService.range((DateTimeRangeRequest) request);
             case DATETIME_OVERLAP -> dateTimeService.overlap((DateTimeOverlapRequest) request);
             case DATETIME_CRON_NEXT -> dateTimeService.cronNext((DateTimeCronRequest) request);
