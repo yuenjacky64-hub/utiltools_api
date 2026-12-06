@@ -1,6 +1,8 @@
 package com.example.utiltools.datetime;
 
 import com.example.utiltools.datetime.dto.CurrentTimeResponse;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenRequest;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenResponse;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysRequest;
 import com.example.utiltools.datetime.dto.DateTimeCronRequest;
 import com.example.utiltools.datetime.dto.DateTimeCronResponse;
@@ -1341,5 +1343,148 @@ class DateTimeServiceTest {
                 new DateTimeCronRequest("0 0 0 31 2 *", "2026-01-01T00:00:00Z", "UTC", 3)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("no occurrence after from");
+    }
+
+    // ------------------------------------------------------------------------------------
+    // businessDaysBetween: calendar / business / weekend / holiday counts over an ISO range
+    // ------------------------------------------------------------------------------------
+
+    private DateTimeBusinessDaysBetweenResponse between(String start, String end, Boolean inclusive,
+                                                        List<String> holidays) {
+        return dateTimeService.businessDaysBetween(
+                new DateTimeBusinessDaysBetweenRequest(start, end, inclusive, holidays));
+    }
+
+    @Test
+    @DisplayName("Should count 7 calendar, 5 business and 2 weekend days for an inclusive 2026-01-01..2026-01-07 range")
+    void businessDaysBetweenInclusiveWeek() {
+        DateTimeBusinessDaysBetweenResponse response = between("2026-01-01", "2026-01-07", null, null);
+
+        assertThat(response.startDate()).isEqualTo("2026-01-01");
+        assertThat(response.endDate()).isEqualTo("2026-01-07");
+        assertThat(response.inclusive()).isTrue();
+        assertThat(response.calendarDays()).isEqualTo(7);
+        assertThat(response.businessDays()).isEqualTo(5);
+        assertThat(response.weekendDays()).isEqualTo(2);
+        assertThat(response.holidayDays()).isZero();
+    }
+
+    @Test
+    @DisplayName("Should exclude the end date and report 6 calendar, 4 business and 2 weekend days when inclusive is false")
+    void businessDaysBetweenExclusiveRange() {
+        DateTimeBusinessDaysBetweenResponse response = between("2026-01-01", "2026-01-07", false, null);
+
+        assertThat(response.inclusive()).isFalse();
+        // 2026-01-01..2026-01-06 minus Sat 2026-01-03 and Sun 2026-01-04
+        assertThat(response.calendarDays()).isEqualTo(6);
+        assertThat(response.businessDays()).isEqualTo(4);
+        assertThat(response.weekendDays()).isEqualTo(2);
+        assertThat(response.holidayDays()).isZero();
+    }
+
+    @Test
+    @DisplayName("Should treat an inclusive same-day range as one calendar day and an exclusive one as zero")
+    void businessDaysBetweenSameDay() {
+        DateTimeBusinessDaysBetweenResponse inclusive = between("2026-01-05", "2026-01-05", true, null);
+        assertThat(inclusive.calendarDays()).isEqualTo(1);
+        assertThat(inclusive.businessDays()).isEqualTo(1);
+        assertThat(inclusive.weekendDays()).isZero();
+        assertThat(inclusive.holidayDays()).isZero();
+
+        DateTimeBusinessDaysBetweenResponse exclusive = between("2026-01-05", "2026-01-05", false, null);
+        assertThat(exclusive.calendarDays()).isZero();
+        assertThat(exclusive.businessDays()).isZero();
+        assertThat(exclusive.weekendDays()).isZero();
+        assertThat(exclusive.holidayDays()).isZero();
+
+        DateTimeBusinessDaysBetweenResponse saturday = between("2026-01-03", "2026-01-03", null, null);
+        assertThat(saturday.calendarDays()).isEqualTo(1);
+        assertThat(saturday.businessDays()).isZero();
+        assertThat(saturday.weekendDays()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Should count a weekday holiday as a holiday day and drop one business day")
+    void businessDaysBetweenWeekdayHoliday() {
+        DateTimeBusinessDaysBetweenResponse response =
+                between("2026-01-01", "2026-01-07", null, List.of("2026-01-05"));
+
+        assertThat(response.calendarDays()).isEqualTo(7);
+        assertThat(response.businessDays()).isEqualTo(4);
+        assertThat(response.weekendDays()).isEqualTo(2);
+        assertThat(response.holidayDays()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Should not double-count a holiday that falls on a weekend")
+    void businessDaysBetweenWeekendHoliday() {
+        DateTimeBusinessDaysBetweenResponse response =
+                between("2026-01-01", "2026-01-07", null, List.of("2026-01-03"));
+
+        assertThat(response.calendarDays()).isEqualTo(7);
+        assertThat(response.businessDays()).isEqualTo(5);
+        assertThat(response.weekendDays()).isEqualTo(2);
+        assertThat(response.holidayDays()).isZero();
+    }
+
+    @Test
+    @DisplayName("Should count duplicate holidays only once")
+    void businessDaysBetweenDuplicateHolidays() {
+        DateTimeBusinessDaysBetweenResponse response =
+                between("2026-01-01", "2026-01-07", null, List.of("2026-01-05", "2026-01-05"));
+
+        assertThat(response.businessDays()).isEqualTo(4);
+        assertThat(response.holidayDays()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Should reject an end date before the start date")
+    void businessDaysBetweenReversedRangeThrows() {
+        assertThatThrownBy(() -> between("2026-01-07", "2026-01-01", null, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("endDate must not be before startDate");
+    }
+
+    @Test
+    @DisplayName("Should reject a malformed date value with the 400-path IllegalArgumentException")
+    void businessDaysBetweenMalformedDateThrows() {
+        assertThatThrownBy(() -> between("2026-02-30", "2026-03-01", null, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid startDate")
+                .hasMessageContaining("2026-02-30");
+
+        assertThatThrownBy(() -> between("2026-02-01", "20260201", null, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid endDate");
+    }
+
+    @Test
+    @DisplayName("Should accept exactly 40000 counted days and reject 40001")
+    void businessDaysBetweenSpanBoundThrows() {
+        // 2026-01-01 + 39999 days = 2135-07-08, so the inclusive range is exactly 40000 counted days.
+        DateTimeBusinessDaysBetweenResponse boundary = between("2026-01-01", "2135-07-08", null, null);
+        assertThat(boundary.calendarDays()).isEqualTo(40000);
+        assertThat(boundary.calendarDays()).isEqualTo(
+                boundary.businessDays() + boundary.weekendDays() + boundary.holidayDays());
+
+        assertThatThrownBy(() -> between("2026-01-01", "2135-07-09", null, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("date span must not exceed 40000 days");
+    }
+
+    @Test
+    @DisplayName("Should reject more than 366 holidays and blank holiday entries")
+    void businessDaysBetweenHolidayValidationThrows() {
+        List<String> tooMany = new ArrayList<>();
+        for (int i = 0; i < 367; i++) {
+            tooMany.add("2026-01-05");
+        }
+        assertThatThrownBy(() -> between("2026-01-01", "2026-01-07", null, tooMany))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("holidays must contain at most 366 entries");
+
+        assertThatThrownBy(() -> between("2026-01-01", "2026-01-07", null, List.of(" ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("holiday entries must not be blank");
     }
 }
