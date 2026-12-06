@@ -2,26 +2,39 @@ package com.example.utiltools.scheduling;
 
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import com.example.utiltools.common.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Read-only operator endpoint for the shared maintenance scheduler pool.
+ * Operator endpoint for the shared maintenance scheduler pool.
  *
- * <p>Serving these routes must not schedule, cancel, or otherwise mutate any maintenance
+ * <p>Serving the two {@code GET} routes must not schedule, cancel, or otherwise mutate any maintenance
  * pass (REQ-03 / REQ-05); they only report the configured shape of the pool plus live thread and
  * queue counters from the underlying {@link java.util.concurrent.ThreadPoolExecutor}, and the
- * per-pass quarantine state held by {@link MaintenancePassGuard}.
+ * per-pass quarantine state held by {@link MaintenancePassGuard}.</p>
+ *
+ * <p>The only mutating route is {@code POST /passes/{pass}/reset}: one audited, operator-fenced
+ * {@code OPEN -> CLOSED} transition of a quarantined pass (REQ-04). It refuses every other state, a
+ * stale failure count, a live probe lease and a pass whose timed-out attempt is still alive.</p>
  */
-@Tag(name = "Maintenance Scheduling", description = "Read-only status of the shared maintenance scheduler pool")
+@Tag(name = "Maintenance Scheduling",
+        description = "Status of the shared maintenance scheduler pool plus the operator pass reset")
 @RestController
 @RequestMapping("/api/v1/utils/maintenance")
 public class SchedulerStatusController {
+
+    /** Bound on the pass name echoed in a 400 message. */
+    private static final int MAX_PASS_ECHO = 40;
 
     private final MaintenanceTaskScheduler taskScheduler;
     private final MaintenanceSchedulingProperties properties;
@@ -61,11 +74,7 @@ public class SchedulerStatusController {
     @GetMapping("/passes")
     public ApiResponse<MaintenancePassesResponse> maintenancePasses() {
         List<MaintenancePassesResponse.Row> rows = guard.snapshot().stream()
-                .map(p -> new MaintenancePassesResponse.Row(p.pass().name(), p.state(),
-                        p.consecutiveFailures(), p.lastOutcome().name(), p.lastFailureAt(),
-                        p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped(),
-                        p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(),
-                        p.overruns()))
+                .map(SchedulerStatusController::row)
                 .toList();
         List<MaintenancePassesResponse.Transition> recent = guard
                 .recentTransitions(MaintenancePassGuard.MAX_RECENT_TRANSITIONS).stream()
@@ -74,5 +83,60 @@ public class SchedulerStatusController {
                 .toList();
         return ApiResponse.success(new MaintenancePassesResponse(rows, guard.auditSize(),
                 guard.auditCapacity(), recent));
+    }
+
+    @Operation(summary = "Reset one quarantined maintenance pass from OPEN to CLOSED",
+            description = "Single-winner operator reset: the pass must still be OPEN with exactly the "
+                    + "expected consecutive-failure count, must not hold a live probe lease and must "
+                    + "not have a live timed-out attempt. A successful reset records one "
+                    + "OPERATOR_RESET audit row and increments the pass's resets counter; any "
+                    + "mismatch is a bounded 409 PASS_RESET_CONFLICT with no state change.")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                description = "The pass is CLOSED; the updated pass row is returned"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                description = "VALIDATION_ERROR for a malformed body, BAD_REQUEST for an unknown pass"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                description = "PASS_RESET_CONFLICT: not OPEN, stale failure count, live probe lease "
+                        + "or a live timed-out attempt")
+    })
+    @PostMapping("/passes/{pass}/reset")
+    public ApiResponse<MaintenancePassesResponse.Row> resetPass(@PathVariable("pass") String pass,
+            @Valid @RequestBody PassResetRequest request) {
+        MaintenancePass target = resolvePass(pass);
+        MaintenancePassGuard.PassSnapshot snapshot = guard.reset(target, request.expectedState(),
+                request.expectedConsecutiveFailures());
+        return ApiResponse.success(row(snapshot));
+    }
+
+    /** Enum-name lookup that never echoes the raw path value (REQ-04). */
+    private MaintenancePass resolvePass(String pass) {
+        try {
+            return MaintenancePass.valueOf(pass.trim().toUpperCase(Locale.ROOT));
+        } catch (RuntimeException unknown) {
+            throw new IllegalArgumentException("unknown maintenance pass: " + boundedEcho(pass));
+        }
+    }
+
+    /** Path echo bound: at most {@value #MAX_PASS_ECHO} printable characters. */
+    private static String boundedEcho(String pass) {
+        if (pass == null) {
+            return "";
+        }
+        StringBuilder printable = new StringBuilder(MAX_PASS_ECHO);
+        for (int i = 0; i < pass.length() && printable.length() < MAX_PASS_ECHO; i++) {
+            char c = pass.charAt(i);
+            printable.append(Character.isISOControl(c) ? '?' : c);
+        }
+        return printable.toString();
+    }
+
+    /** Projection shared by {@code GET /passes} and the reset response. */
+    private static MaintenancePassesResponse.Row row(MaintenancePassGuard.PassSnapshot p) {
+        return new MaintenancePassesResponse.Row(p.pass().name(), p.state(),
+                p.consecutiveFailures(), p.lastOutcome().name(), p.lastFailureAt(),
+                p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped(),
+                p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(), p.overruns(),
+                p.resets(), p.lastResetAt());
     }
 }

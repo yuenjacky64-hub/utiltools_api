@@ -212,6 +212,7 @@ utiltools_api/
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
 | `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, plus `auditSize`, `auditCapacity` and a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`; never schedules, cancels, resets or mutates a maintenance pass |
+| `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
@@ -3303,6 +3304,7 @@ one fingerprint per `MaintenancePass`), so one failing pass can never starve the
 | `OPEN` -> `HALF_OPEN` | `pass-cooldown-ms` (`60000`) elapsed; exactly one probe is admitted and holds a `pass-probe-lease-ms` (`10000`) lease |
 | `HALF_OPEN` -> `OPEN` | The probe threw: the pass reopens with a fresh cooldown |
 | `HALF_OPEN` -> `CLOSED` | `pass-success-threshold` (`1`) successful probes: `consecutiveFailures` resets to `0` and `succeeded` increments |
+| `OPEN` -> `CLOSED` (operator reset) | `POST /api/v1/utils/maintenance/passes/{pass}/reset` with matching `expectedState` (`OPEN`) and `expectedConsecutiveFailures`: one `OPERATOR_RESET` audit row, `resets` increments and `lastResetAt` is stamped |
 
 Pass failures go to the guard's own bounded audit trail only — never to the audit journal, so a
 failing reaper cannot recursively feed itself.
@@ -3370,7 +3372,9 @@ termination; maintenance threads are daemons, so a zero grace period never block
         "timeouts": 1,
         "lastTimeoutAt": "2026-01-01T00:00:00Z",
         "overrunning": false,
-        "overruns": 0
+        "overruns": 0,
+        "resets": 1,
+        "lastResetAt": "2026-01-01T00:02:00Z"
       }
     ],
     "auditSize": 1,
@@ -3401,13 +3405,58 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | `passes[].lastTimeoutAt` | When this pass was last timed out (`null` until it happens) |
 | `passes[].overrunning` | `true` while a timed-out body for this pass is still alive and blocking new attempts |
 | `passes[].overruns` | Ticks refused before admission because of `overrunning` or the 8-attempt cap |
+| `passes[].resets` | Accepted operator resets of this pass (`POST .../reset`); refused resets never move it |
+| `passes[].lastResetAt` | When this pass was last reset by an operator (`null` until one is accepted) |
 | `auditSize` / `auditCapacity` | Rows currently held in the guard's bounded audit trail, and its cap (`128`) |
 | `recentTransitions` | Bounded (`<= 20`) newest-first list of state transitions |
 
 The route is a pure projection of read-only guard accessors: polling it never advances a cooldown,
 claims a probe lease or moves a counter, and it cannot quarantine or reset a pass.
 
-The route is strictly read-only: it schedules, cancels, and mutates no maintenance pass.
+Both `GET` routes are strictly read-only: they schedule, cancel, and mutate no maintenance pass.
+The only mutating maintenance route is the operator reset below.
+
+### Pass reset endpoint (operator)
+
+An operator who repaired the root cause of a quarantined pass no longer has to wait out
+`pass-cooldown-ms` or restart the process:
+
+```http
+POST /api/v1/utils/maintenance/passes/RATE_LIMIT_EVICT_IDLE_BUCKETS/reset
+Content-Type: application/json
+
+{ "expectedState": "OPEN", "expectedConsecutiveFailures": 3 }
+```
+
+| Component | Rule |
+| :--- | :--- |
+| `{pass}` | A `MaintenancePass` name (case-insensitive); anything else is `400 BAD_REQUEST` with a bounded (<= 40 char) echo of the value |
+| `expectedState` | Required; must be `OPEN` — any other value is `400 VALIDATION_ERROR` |
+| `expectedConsecutiveFailures` | Required; a positive integer (`>= 1`); anything else is `400 VALIDATION_ERROR` |
+
+**Success (`200`).** Exactly one caller wins: the pass moves `OPEN` -> `CLOSED`, `consecutiveFailures`
+drops to `0`, `openedAt` / `resetAt` / `probeLeaseExpiresAt` and the failure window are cleared, one
+`OPERATOR_RESET` row is appended to the guard's bounded audit trail, `resets` increments and
+`lastResetAt` is stamped. The response body is the updated `passes[]` row, so the caller can render
+the post-reset state without a follow-up `GET`. The next tick for that pass executes its body again.
+
+**Refusal (`409 PASS_RESET_CONFLICT`).** The reset is refused *before* any mutation — state,
+counters, timestamps and the audit trail are all unchanged, and no `resets`/`lastResetAt` movement is
+recorded. `details.reason` carries the stable token:
+
+| `details.reason` | Meaning |
+| :--- | :--- |
+| `UNKNOWN_PASS` | The breaker tracks no machine for that fingerprint |
+| `NOT_OPEN` | The pass is `CLOSED` or `HALF_OPEN` (it is not quarantined any more) |
+| `FAILURE_COUNT_MISMATCH` | The pass moved since the operator read its count (another tick failed, or it recovered) |
+| `PROBE_LEASE_LIVE` | A `HALF_OPEN` probe holds its `pass-probe-lease-ms` lease; the reset cannot pre-empt it |
+| `ATTEMPT_ALIVE` | A timed-out body for this pass is still running (`overrunning`), so closing the circuit would hide it |
+
+`details` also echoes the bounded `pass`, `actualState`, `actualConsecutiveFailures` and
+`expectedConsecutiveFailures`. The message is clamped to 200 characters and is assembled only from
+the normalised pass name, `CircuitState` enum names and integer counters — never from an attempt
+body's exception text or any other caller-supplied text. Concurrent or retried resets are
+single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no extra audit row.
 
 ---
 
