@@ -1644,8 +1644,11 @@ class TextServiceTest {
             assertThat(unknownOperation).extracting(ConstraintViolation::getMessage)
                     .contains("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC");
 
-            // a lowercase operation is part of the contract, exactly like TextTransformRequest
-            assertThat(validator.validate(new TextLinesRequest("abc", "sort_asc", null))).isEmpty();
+            // the operation token is case-sensitive on the wire (plan §4.1), unlike TextTransformRequest
+            Set<ConstraintViolation<TextLinesRequest>> lowercaseOperation =
+                    validator.validate(new TextLinesRequest("abc", "sort_asc", null));
+            assertThat(lowercaseOperation).extracting(ConstraintViolation::getMessage)
+                    .containsExactly("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC");
 
             Set<ConstraintViolation<TextLinesRequest>> oversized =
                     validator.validate(new TextLinesRequest("a".repeat(1_000_001), "TRIM", null));

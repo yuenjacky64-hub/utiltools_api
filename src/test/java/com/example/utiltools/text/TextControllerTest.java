@@ -2042,7 +2042,7 @@ class TextControllerTest {
     }
 
     @Test
-    @DisplayName("POST /api/v1/utils/text/lines - blank text and an unknown operation return 400 VALIDATION_ERROR (DOD-03)")
+    @DisplayName("POST /api/v1/utils/text/lines - blank text and an unknown operation return 400 VALIDATION_ERROR (DOD-04)")
     void shouldRejectInvalidLinesRequestWith400ValidationError() throws Exception {
         int entriesBefore = journal.size();
 
@@ -2059,6 +2059,16 @@ class TextControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
                                 "text", "abc", "operation", "SHUFFLE"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details",
+                        hasItem("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC")));
+
+        // the operation token is case-sensitive on the wire, so a lowercase token is a validation error
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "abc", "operation", "sort_asc"))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details",
@@ -2085,7 +2095,7 @@ class TextControllerTest {
     }
 
     @Test
-    @DisplayName("POST /api/v1/utils/text/lines - an oversized result returns 400 BAD_REQUEST (DOD-03)")
+    @DisplayName("POST /api/v1/utils/text/lines - an oversized result returns 400 BAD_REQUEST (DOD-05)")
     void shouldRejectOversizedLinesResultWith400BadRequest() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -2105,7 +2115,7 @@ class TextControllerTest {
     }
 
     @Test
-    @DisplayName("a lines call is journalled as TEXT_LINES and replays as VERIFIED without a new entry (DOD-04)")
+    @DisplayName("a lines call is journalled as TEXT_LINES and replays as VERIFIED without a new entry (DOD-06)")
     void shouldJournalAndReplayTextLines() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)

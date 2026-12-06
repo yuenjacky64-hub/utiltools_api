@@ -25,9 +25,8 @@ import jakarta.validation.constraints.Pattern;
  * code-point budget.</p>
  *
  * @param text          the text block to operate on; must be non-blank and at most 1000000 code points
- * @param operation     one of {@code TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC}; matched
- *                      case-insensitively and echoed upper-cased, exactly as {@link TextTransformRequest}
- *                      canonicalises its operation
+ * @param operation     one of {@code TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC}; a
+ *                      case-sensitive token on the wire, echoed upper-cased
  * @param caseSensitive optional; {@code true} compares lines exactly, absent or {@code false} compares
  *                      their {@code Locale.ROOT}-lowercased form for {@code DEDUPE}, {@code SORT_ASC}
  *                      and {@code SORT_DESC}
@@ -37,7 +36,7 @@ public record TextLinesRequest(
         String text,
 
         @NotBlank(message = "operation is required")
-        @Pattern(regexp = "(?i)\\b(TRIM|REMOVE_EMPTY|DEDUPE|SORT_ASC|SORT_DESC)\\b",
+        @Pattern(regexp = "\\b(TRIM|REMOVE_EMPTY|DEDUPE|SORT_ASC|SORT_DESC)\\b",
                 message = "Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC")
         String operation,
 
