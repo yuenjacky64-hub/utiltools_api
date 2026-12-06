@@ -2572,7 +2572,7 @@ curl -X POST http://localhost:8080/api/v1/utils/text/lines \
 | Field | Type | Required | Default | Meaning |
 | :--- | :--- | :--- | :--- | :--- |
 | `text` | string | yes | — | Input text, non-blank, at most 1000000 code points |
-| `operation` | string | yes | — | One of `TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC` (matched case-insensitively, echoed upper-cased) |
+| `operation` | string | yes | — | One of `TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`, matched **case-sensitively** (unlike the other text routes, `sort_asc` is a `400 VALIDATION_ERROR`) and echoed upper-cased |
 | `caseSensitive` | boolean | no | `false` | `false` folds `DEDUPE`/`SORT_*` comparisons with `Locale.ROOT`; `TRIM` and `REMOVE_EMPTY` ignore it |
 
 | Response field | Definition |
@@ -2594,10 +2594,11 @@ a trailing newline is a trailing **empty line**, not a terminator: `"a\nb\n"` is
 `DEDUPE` and the sort operations emit the original, untrimmed line text.
 
 **Folding and stability.** With `caseSensitive` absent or `false`, `DEDUPE` keys lines by their `Locale.ROOT`
-upper-cased form and keeps the **first** occurrence verbatim, so `Apple`/`apple`/`APPLE` collapse to `Apple`;
-`SORT_ASC`/`SORT_DESC` sort by the same folded key with a stable sort, so equal keys keep their input order
-(`"b\nA\na\nB"` sorts to `"A\na\nb\nB"`). `caseSensitive: true` compares the raw lines, which for
-`SORT_ASC` is plain code-point order (`"A\nB\na\nb"`). No locale-sensitive collator is used, so the order
+lower-cased form — the fold the code actually applies, not the upper-cased one, so `ß` and `ss` stay distinct
+even though `ß` upper-cases to `SS` — and keeps the **first** occurrence verbatim, so `Apple`/`apple`/`APPLE`
+collapse to `Apple`; `SORT_ASC`/`SORT_DESC` sort by the same folded key with a stable sort, so equal keys keep
+their input order (`"b\nA\na\nB"` sorts to `"A\na\nb\nB"`). `caseSensitive: true` compares the raw lines, which
+for `SORT_ASC` is plain code-point order (`"A\nB\na\nb"`). No locale-sensitive collator is used, so the order
 is identical on every JVM.
 
 **Bounds and journal.** `text` is bounded at 1,000,000 code points by bean validation, so a violation answers
