@@ -43,7 +43,11 @@ public record MaintenancePassesResponse(
             /** Whether a timed-out body for this pass is still alive and blocks new attempts. */
             boolean overrunning,
             /** Ticks refused before admission because of {@link #overrunning()} or the attempt cap. */
-            long overruns
+            long overruns,
+            /** Accepted {@code POST /passes/{pass}/reset} transitions for this pass. */
+            long resets,
+            /** When the last reset was accepted, or {@code null} if never. */
+            Instant lastResetAt
     ) {
     }
 
