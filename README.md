@@ -46,7 +46,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, current global time |
-| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
+| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
@@ -157,6 +157,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base58` | Encode or decode Bitcoin-alphabet Base58 strings (leading-zero preserving) |
 | `POST` | `/api/v1/utils/crypto/hex` | Encode UTF-8 text to uppercase RFC 4648 hex or decode strict hex back to UTF-8 (content capped at 8192 characters) |
+| `POST` | `/api/v1/utils/crypto/checksum` | Compute a fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksum over UTF-8 content (algorithm case-insensitive), returning eight uppercase zero-padded hex digits plus the unsigned 32-bit decimal value (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/url` | Percent-encode or decode a URL component, path segment list or form value (`COMPONENT`, `PATH`, `FORM`); content capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/url/parse` | Decompose a URL into `scheme`, `userInfo`, `host`, `port`, `path`, raw `query`, `fragment` and an ordered, duplicate-preserving list of decoded query `parameters` (absent components are `null`) |
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
@@ -1128,6 +1129,76 @@ The response never echoes the raw token or the raw signature segment, and the jo
 `SUCCEEDED`/`FAILED`; the entry is replayable and `POST /api/v1/utils/audit/entries/{id}/replay` re-runs the
 decode and answers `replay.state = VERIFIED` without appending a second journal entry.
 
+#### I. CRC32 / CRC32C / Adler32 Checksum
+`POST /api/v1/utils/crypto/checksum` computes a **fast non-cryptographic** checksum over the UTF-8 bytes of
+`content` and returns it twice: as eight uppercase zero-padded hex digits (`checksum`) and as the matching
+unsigned 32-bit decimal value (`value`, `0`–`4294967295`). Use it for download/file integrity, cache keys and
+protocol validation — never as a signature or password digest, since anyone can forge a checksum.
+
+| `algorithm` | Polynomial / standard | Reach for it when |
+| :--- | :--- | :--- |
+| `CRC32` | IEEE 802.3 (zlib, gzip, PNG, ZIP) | interoperating with the most common checksum in the wild |
+| `CRC32C` | Castagnoli (iSCSI, ext4, Btrfs, SCTP) | you want hardware-accelerated CRC32C strength (SSE4.2) as used by storage stacks |
+| `ADLER32` | zlib rolling checksum | you want the cheapest possible additive checksum for short payloads |
+
+`algorithm` is matched **case-insensitively** and the response always echoes the normalised uppercase form.
+`content` is required, non-blank and capped at **8192 characters**.
+
+```bash
+# CRC32 — the classic "123456789" check vector
+curl -X POST http://localhost:8080/api/v1/utils/crypto/checksum \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm": "CRC32", "content": "123456789"}'
+
+# CRC32C (Castagnoli)
+curl -X POST http://localhost:8080/api/v1/utils/crypto/checksum \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm": "CRC32C", "content": "123456789"}'
+
+# Adler32 — lowercase algorithm demonstrates case-insensitive normalisation
+curl -X POST http://localhost:8080/api/v1/utils/crypto/checksum \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm": "adler32", "content": "123456789"}'
+```
+
+**Response** (`adler32` request above):
+```json
+{
+  "success": true,
+  "message": "Checksum operation completed successfully",
+  "data": {
+    "algorithm": "ADLER32",
+    "checksum": "091E01DE",
+    "value": 152961502
+  },
+  "timestamp": "2026-10-31T00:50:00Z"
+}
+```
+
+`checksum` is **always** eight digits, so leading zeros survive (`091E01DE`, not `91E01DE`), and
+`value == Long.parseLong(checksum, 16)` always holds.
+
+Known vectors for the canonical `"123456789"` payload:
+
+| `algorithm` | `checksum` | `value` |
+| :--- | :--- | :--- |
+| `CRC32` | `CBF43926` | `3421780262` |
+| `CRC32C` | `E3069283` | `3808858755` |
+| `ADLER32` | `091E01DE` | `152961502` |
+
+**Validation & limits:** blank content, content longer than 8192 characters and a malformed `algorithm`
+(anything outside `CRC32` / `CRC32C` / `ADLER32`, including whitespace-padded spellings such as `" crc32 "`)
+are rejected with HTTP `400` and error `VALIDATION_ERROR` **before** any checksum runs, so a rejected call
+never reaches the journal. Empty content is not accepted over HTTP; a direct `CryptoService.checksum` call
+with `""` checksums zero bytes and an unknown algorithm raises `IllegalArgumentException` naming the three
+allowed values.
+
+**Journal & replay:** each call is recorded as a `CRYPTO_CHECKSUM` entry that moves `PENDING` →
+`SUCCEEDED`/`FAILED`. Because the checksum is a pure function of `(algorithm, content)`, the entry is
+replayable: `POST /api/v1/utils/audit/entries/{id}/replay` re-runs the same computation and answers
+`replay.state = VERIFIED` with an identical `checksum` / `value`, without rewriting the stored entry and
+without appending a second journal entry.
+
 ---
 
 ### 3. JSON & Data Processor Utility
@@ -1671,10 +1742,10 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All thirty-nine journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All forty journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `crypto/hash`,
-`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
+`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
@@ -3555,7 +3626,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | HTTP Status | Error Code | Trigger Condition |
 | :--- | :--- | :--- |
 | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Missing required fields (`@NotBlank`, `@NotNull`, etc.) |
-| `400 BAD_REQUEST` | `BAD_REQUEST` | Invalid timezone ID, unsupported hash algorithm, corrupt Base64, Base32/Base58 text outside its alphabet or decoding to non-UTF-8 bytes, malformed or non-UTF-8 percent escape on `crypto/url`, malformed compact JWT (segment count, base64url, UTF-8, JSON shape, `alg`/`typ`) on `crypto/jwt/decode` |
+| `400 BAD_REQUEST` | `BAD_REQUEST` | Invalid timezone ID, unsupported hash algorithm, unsupported checksum algorithm on `crypto/checksum` (anything outside `CRC32`/`CRC32C`/`ADLER32` from a direct service call), corrupt Base64, Base32/Base58 text outside its alphabet or decoding to non-UTF-8 bytes, malformed or non-UTF-8 percent escape on `crypto/url`, malformed compact JWT (segment count, base64url, UTF-8, JSON shape, `alg`/`typ`) on `crypto/jwt/decode` |
 | `400 BAD_REQUEST` | `BAD_REQUEST` | Malformed HTTP request body |
 | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Unknown or evicted batch job id |
 | `404 NOT_FOUND` | `NOT_FOUND` | Unknown audit journal entry id |
