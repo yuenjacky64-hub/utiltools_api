@@ -1,0 +1,125 @@
+package com.example.utiltools.bulkhead;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import com.example.utiltools.common.RequestIdFilter;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@DisplayName("BulkheadStatusController")
+class BulkheadStatusControllerTest {
+
+    private static final String STATUS_PATH = "/api/v1/utils/bulkhead/status";
+
+    private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+
+    private MockMvc mockMvc(RequestBulkhead bulkhead, BulkheadProperties properties) {
+        return MockMvcBuilders.standaloneSetup(new BulkheadStatusController(bulkhead))
+                .addFilters(new RequestIdFilter(),
+                        new RequestBulkheadFilter(bulkhead, properties, objectMapper))
+                .build();
+    }
+
+    @Test
+    @DisplayName("GET status answers 200 with the eight documented fields")
+    void statusReturnsAllFields() throws Exception {
+        BulkheadProperties properties = new BulkheadProperties(true, 4, 250L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+
+        mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.requestId").isNotEmpty())
+                .andExpect(jsonPath("$.data.enabled").value(true))
+                .andExpect(jsonPath("$.data.maxConcurrent").value(4))
+                .andExpect(jsonPath("$.data.maxWaitMs").value(250))
+                .andExpect(jsonPath("$.data.active").value(0))
+                .andExpect(jsonPath("$.data.available").value(4))
+                .andExpect(jsonPath("$.data.waiting").value(0))
+                .andExpect(jsonPath("$.data.admittedTotal").value(0))
+                .andExpect(jsonPath("$.data.rejectedTotal").value(0));
+    }
+
+    @Test
+    @DisplayName("status stays 200 and accurate while every permit is held")
+    void statusWorksWhileSaturated() throws Exception {
+        BulkheadProperties properties = new BulkheadProperties(true, 2, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+
+        RequestBulkhead.Permit first = bulkhead.tryAdmit().orElseThrow();
+        RequestBulkhead.Permit second = bulkhead.tryAdmit().orElseThrow();
+        assertThat(bulkhead.tryAdmit()).isEmpty();
+
+        MvcResult result = mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.enabled").value(true))
+                .andExpect(jsonPath("$.data.maxConcurrent").value(2))
+                .andExpect(jsonPath("$.data.active").value(2))
+                .andExpect(jsonPath("$.data.available").value(0))
+                .andExpect(jsonPath("$.data.waiting").value(0))
+                .andExpect(jsonPath("$.data.admittedTotal").value(2))
+                .andExpect(jsonPath("$.data.rejectedTotal").value(1))
+                .andReturn();
+
+        JsonNode data = objectMapper.readTree(result.getResponse().getContentAsString()).get("data");
+        List<String> fields = new ArrayList<>();
+        data.fieldNames().forEachRemaining(fields::add);
+        assertThat(fields).containsExactlyInAnyOrder("enabled", "maxConcurrent", "maxWaitMs", "active",
+                "available", "waiting", "admittedTotal", "rejectedTotal");
+
+        first.release();
+        second.release();
+    }
+
+    @Test
+    @DisplayName("reading status never admits, releases or mutates a counter")
+    void statusDoesNotMutateCounters() throws Exception {
+        BulkheadProperties properties = new BulkheadProperties(true, 3, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkhead.Permit held = bulkhead.tryAdmit().orElseThrow();
+        RequestBulkhead.Snapshot before = bulkhead.snapshot();
+
+        MockMvc mockMvc = mockMvc(bulkhead, properties);
+        for (int i = 0; i < 5; i++) {
+            mockMvc.perform(get(STATUS_PATH))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.active").value(1))
+                    .andExpect(jsonPath("$.data.available").value(2));
+        }
+
+        RequestBulkhead.Snapshot after = bulkhead.snapshot();
+        assertThat(after.active()).isEqualTo(before.active());
+        assertThat(after.available()).isEqualTo(before.available());
+        assertThat(after.admittedTotal()).isEqualTo(before.admittedTotal());
+        assertThat(after.rejectedTotal()).isEqualTo(before.rejectedTotal());
+        assertThat(after.waiting()).isZero();
+        held.release();
+    }
+
+    @Test
+    @DisplayName("a disabled bulkhead is still observable and reports enabled=false")
+    void statusReportsDisabledBulkhead() throws Exception {
+        BulkheadProperties properties = new BulkheadProperties(false, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+
+        mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.enabled").value(false))
+                .andExpect(jsonPath("$.data.maxConcurrent").value(1))
+                .andExpect(jsonPath("$.data.available").value(1))
+                .andExpect(jsonPath("$.data.active").value(0));
+    }
+}
