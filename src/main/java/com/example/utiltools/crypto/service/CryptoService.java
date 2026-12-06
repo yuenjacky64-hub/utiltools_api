@@ -69,9 +69,11 @@ public class CryptoService {
     private static final char[] BASE58_ALPHABET =
             "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".toCharArray(); // 58 chars, no 0 O I l
     private static final int BASE58_RADIX = 58;
-    // Mirrors @Size(max = 8192) on Base58Request.content: the O(n^2) BigInteger digit fold must stay
-    // bounded for direct (non-HTTP) callers that never run bean validation.
-    private static final int BASE58_MAX_CONTENT_LENGTH = 8192;
+    // One documented cap for every char-taking codec in this service. Mirrors @Size(max = 8192) on the
+    // Base64/Base32/Base58 request DTOs, so a direct (non-HTTP) caller cannot push unbounded content
+    // into an encode/decode allocation.
+    private static final int CRYPTO_MAX_CONTENT_LENGTH = 8192;
+    private static final int BASE58_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int[] BASE58_INDEX = new int[128];
 
     static {
@@ -146,6 +148,10 @@ public class CryptoService {
     }
 
     public Base64Response base64(Base64Request request) {
+        if (request.content() != null && request.content().length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
         boolean urlSafe = Boolean.TRUE.equals(request.urlSafe());
         String action = request.action().trim().toUpperCase(Locale.ROOT);
 
@@ -168,6 +174,10 @@ public class CryptoService {
     }
 
     public Base32Response base32(Base32Request request) {
+        if (request.content() != null && request.content().length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
         String action = request.action().trim().toUpperCase(Locale.ROOT);
 
         if ("ENCODE".equals(action)) {

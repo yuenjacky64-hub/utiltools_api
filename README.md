@@ -153,8 +153,8 @@ utiltools_api/
 | `GET` | `/api/v1/utils/datetime/week` | Resolve a yyyy-MM-dd date to ISO week-year, week, day of week, day of year and weekend flag (2024-12-30 is 2025-W01); read-only, not journalled |
 | `GET` | `/api/v1/utils/datetime/week-date` | Resolve an ISO week (`year`, `week`, optional `day` = MONDAY..SUNDAY case-insensitive or 1..7, default MONDAY) back to its calendar date via `WeekFields.ISO`; rejects weeks that do not exist in that ISO week-year (e.g. 2021-W53). Read-only: not journalled |
 | `POST` | `/api/v1/utils/crypto/hash` | Compute cryptographic digest (SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1) or HMAC |
-| `POST` | `/api/v1/utils/crypto/base64` | Encode or decode standard / URL-safe Base64 strings |
-| `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings |
+| `POST` | `/api/v1/utils/crypto/base64` | Encode or decode standard / URL-safe Base64 strings (content capped at 8192 characters) |
+| `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base58` | Encode or decode Bitcoin-alphabet Base58 strings (leading-zero preserving) |
 | `POST` | `/api/v1/utils/crypto/url` | Percent-encode or decode a URL component, path segment list or form value (`COMPONENT`, `PATH`, `FORM`) |
 | `POST` | `/api/v1/utils/crypto/url/parse` | Decompose a URL into `scheme`, `userInfo`, `host`, `port`, `path`, raw `query`, `fragment` and an ordered, duplicate-preserving list of decoded query `parameters` (absent components are `null`) |
@@ -782,6 +782,10 @@ curl -X POST http://localhost:8080/api/v1/utils/crypto/base64 \
     "content": "SGVsbG8gV29ybGQ="
   }'
 ```
+
+`content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`) and re-checked by
+the service guard (`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. The same cap applies to
+`POST /api/v1/utils/crypto/base32`, so all three codecs share one documented posture.
 
 **Response:**
 ```json

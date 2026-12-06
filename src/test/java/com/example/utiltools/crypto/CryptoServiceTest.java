@@ -408,6 +408,34 @@ class CryptoServiceTest {
     }
 
     @Test
+    @DisplayName("base64 - should enforce the 8192-character cap in the service guard")
+    void base64ShouldEnforceContentCapInServiceGuard() {
+        String atCap = "a".repeat(8192);
+        assertThat(cryptoService.base64(new Base64Request("ENCODE", atCap, false)).result()).isNotEmpty();
+        // Exact-cap round-trip is decode-side only: encode output is always longer than the input, so a
+        // 8192-character input cannot round-trip back through an 8192-cap decoder. 6144 bytes encode to
+        // exactly 8192 standard-Base64 characters (2048 triples, no padding), so DECODE of an
+        // 8192-character string returns the original.
+        String payload = "a".repeat(6144);
+        String atCapEncoded = cryptoService.base64(new Base64Request("ENCODE", payload, false)).result();
+        assertThat(atCapEncoded).hasSize(8192);
+        assertThat(cryptoService.base64(new Base64Request("DECODE", atCapEncoded, false)).result())
+                .isEqualTo(payload);
+
+        String overCap = "a".repeat(8193);
+        assertThatThrownBy(() -> cryptoService.base64(new Base64Request("ENCODE", overCap, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.base64(new Base64Request("DECODE", "A".repeat(8193), false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        // urlSafe = true at 8193 proves the guard runs ahead of encoder/decoder selection.
+        assertThatThrownBy(() -> cryptoService.base64(new Base64Request("ENCODE", overCap, true)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+    }
+
+    @Test
     @DisplayName("Should generate requested number of valid UUIDs")
     void shouldGenerateUuids() {
         UuidResponse standard = cryptoService.generateUuids(3, false);
@@ -862,6 +890,30 @@ class CryptoServiceTest {
         assertThatThrownBy(() -> cryptoService.base32(new Base32Request("ROT13", "foobar")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid action");
+    }
+
+    @Test
+    @DisplayName("base32 - should enforce the 8192-character cap in the service guard")
+    void base32ShouldEnforceContentCapInServiceGuard() {
+        String atCap = "a".repeat(8192);
+        assertThat(cryptoService.base32(new Base32Request("ENCODE", atCap)).result()).isNotEmpty();
+        // Exact-cap round-trip is decode-side only: encode output is always longer than the input, so a
+        // 8192-character input cannot round-trip back through an 8192-cap decoder. 5120 bytes encode to
+        // exactly 8192 Base32 characters (5120 * 8 / 5, no padding), so DECODE of an 8192-character
+        // string returns the original.
+        String payload = "a".repeat(5120);
+        String atCapEncoded = cryptoService.base32(new Base32Request("ENCODE", payload)).result();
+        assertThat(atCapEncoded).hasSize(8192);
+        assertThat(cryptoService.base32(new Base32Request("DECODE", atCapEncoded)).result())
+                .isEqualTo(payload);
+
+        String overCap = "a".repeat(8193);
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("ENCODE", overCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("DECODE", "A".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
     }
     @Test
     @DisplayName("base58 - should encode and decode the known Bitcoin-alphabet vector")
