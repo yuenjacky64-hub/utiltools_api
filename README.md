@@ -218,6 +218,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
+| `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
 
 ---
 
