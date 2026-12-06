@@ -2,6 +2,7 @@ package com.example.utiltools.common;
 
 import com.example.utiltools.contact.ContactIdempotencyConflictException;
 import com.example.utiltools.contact.ContactQueueFullException;
+import com.example.utiltools.contact.ContactQuotaExceededException;
 import com.example.utiltools.contact.ContactSubmissionNotFoundException;
 import com.example.utiltools.contact.ContactTransitionConflictException;
 import com.example.utiltools.json.exception.JsonPatchRollbackException;
@@ -184,6 +185,18 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ContactQueueFullException.class)
     public ResponseEntity<ApiResponse<Void>> handleContactQueueFull(ContactQueueFullException ex) {
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "CONTACT_QUEUE_FULL", null);
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
+    }
+
+    @ExceptionHandler(ContactQuotaExceededException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactQuotaExceeded(ContactQuotaExceededException ex) {
+        // Bounded integers only: no client key and no submission id, so a 429 cannot reveal
+        // another client's activity.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("limit", ex.limit());
+        details.put("activeSubmissions", ex.activeSubmissions());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "CONTACT_QUOTA_EXCEEDED", details);
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
     }
 
