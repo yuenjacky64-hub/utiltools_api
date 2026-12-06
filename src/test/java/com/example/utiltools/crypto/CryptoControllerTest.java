@@ -509,6 +509,65 @@ class CryptoControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/crypto/url - should reject 8193-character content for ENCODE and DECODE")
+    void shouldRejectOverCapUrlContentForEncodeAndDecode() throws Exception {
+        for (String action : new String[] {"ENCODE", "DECODE"}) {
+            String body = objectMapper.writeValueAsString(
+                    Map.of("action", action, "content", "a".repeat(8193)));
+            mockMvc.perform(post("/api/v1/utils/crypto/url")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/url over-cap - should record no audit-journal entry")
+    void shouldNotJournalOverCapUrlRequests() throws Exception {
+        int before = journal.list(200, null).size();
+
+        for (String action : new String[] {"ENCODE", "DECODE"}) {
+            String body = objectMapper.writeValueAsString(
+                    Map.of("action", action, "content", "a".repeat(8193)));
+            mockMvc.perform(post("/api/v1/utils/crypto/url")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest());
+        }
+
+        // Bean validation short-circuits before AuditedOperations, so rejected oversized input
+        // records no PENDING entry.
+        assertThat(journal.list(200, null).size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/url - should accept exactly 8192 characters")
+    void shouldAcceptAtCapUrlContent() throws Exception {
+        // Every 'a' is an RFC 3986 unreserved byte, so COMPONENT encoding is the identity.
+        String atCap = "a".repeat(8192);
+        mockMvc.perform(post("/api/v1/utils/crypto/url")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "content", atCap, "mode", "COMPONENT"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("ENCODE"))
+                .andExpect(jsonPath("$.data.result").value(atCap));
+
+        String atCapForm = "a%20".repeat(2048);
+        assertThat(atCapForm).hasSize(8192);
+        mockMvc.perform(post("/api/v1/utils/crypto/url")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "DECODE", "content", atCapForm, "mode", "FORM"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("DECODE"))
+                .andExpect(jsonPath("$.data.result").value("a ".repeat(2048)));
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/crypto/url - should default mode to COMPONENT and decode round trips")
     void shouldDecodeUrlWithModeSemantics() throws Exception {
         mockMvc.perform(post("/api/v1/utils/crypto/url")
