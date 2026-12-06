@@ -440,6 +440,36 @@ class CryptoServiceTest {
     }
 
     @Test
+    @DisplayName("url - should enforce the 8192-character cap in the service guard")
+    void urlShouldEnforceContentCapInServiceGuard() {
+        // At-cap input is legal on both paths and still encodes/decodes correctly.
+        String atCap = "a".repeat(8192);
+        assertThat(cryptoService.url(new UrlRequest("ENCODE", atCap, "COMPONENT")).result()).isEqualTo(atCap);
+        String atCapForm = "a%20".repeat(2048);
+        assertThat(atCapForm).hasSize(8192);
+        assertThat(cryptoService.url(new UrlRequest("DECODE", atCapForm, "FORM")).result())
+                .isEqualTo("a ".repeat(2048));
+
+        String overCap = "a".repeat(8193);
+        assertThatThrownBy(() -> cryptoService.url(new UrlRequest("ENCODE", overCap, "COMPONENT")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.url(new UrlRequest("DECODE", overCap, "COMPONENT")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        // The guard precedes mode resolution and action resolution: an over-cap request with a bogus
+        // mode/action must report the cap, never "Invalid mode:" / "Invalid action:".
+        assertThatThrownBy(() -> cryptoService.url(new UrlRequest("ENCODE", overCap, "BOGUS")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters")
+                .hasMessageNotContaining("Invalid mode:");
+        assertThatThrownBy(() -> cryptoService.url(new UrlRequest("BOGUS", overCap, "COMPONENT")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters")
+                .hasMessageNotContaining("Invalid action:");
+    }
+
+    @Test
     @DisplayName("Should generate requested number of valid UUIDs")
     void shouldGenerateUuids() {
         UuidResponse standard = cryptoService.generateUuids(3, false);

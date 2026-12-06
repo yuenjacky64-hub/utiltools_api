@@ -7,5 +7,7 @@ public enum CircuitTrigger {
     PROBE_SUCCEEDED,
     PROBE_LEASE_EXPIRED,
     /** A non-default fingerprint was isolated into {@code OPEN}; names the fingerprint it belongs to. */
-    QUARANTINE
+    QUARANTINE,
+    /** An operator reset closed an {@code OPEN} pass after matching expected state and failure count. */
+    OPERATOR_RESET
 }

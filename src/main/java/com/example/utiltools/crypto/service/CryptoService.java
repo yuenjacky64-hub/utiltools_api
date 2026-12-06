@@ -554,7 +554,16 @@ public class CryptoService {
         return new String(digits);
     }
 
+    /**
+     * URL percent-encode/decode. Input is capped at {@value #CRYPTO_MAX_CONTENT_LENGTH} characters by this
+     * guard as well as by {@code @Size(max = 8192)} on the DTO, so a direct caller cannot push unbounded
+     * content into the encoder's threefold expansion of every UTF-8 byte.
+     */
     public UrlResponse url(UrlRequest request) {
+        if (request.content() != null && request.content().length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
         String action = request.action().trim().toUpperCase(Locale.ROOT);
         String mode = resolveUrlMode(request.mode());
 

@@ -2,6 +2,7 @@ package com.example.utiltools.contact;
 
 import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.service.AuditJournalService;
+import com.example.utiltools.ratelimit.ClientKeyResolver;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,12 +18,17 @@ import java.time.Clock;
 import com.example.utiltools.scheduling.MaintenancePassGuard;
 import com.example.utiltools.scheduling.MaintenancePass;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
@@ -32,6 +38,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import java.util.HexFormat;
 
 /**
@@ -84,6 +91,12 @@ public class ContactSubmissionService {
     /** Bounded code stamped on the attempts a shutdown drain cancels or force-fails. */
     public static final String CONTACT_SUBMISSION_CANCELLED = "CONTACT_SUBMISSION_CANCELLED";
 
+    /** Bounded code an admission refused by the per-client quota gate is journaled under. */
+    public static final String CONTACT_QUOTA_EXCEEDED = "CONTACT_QUOTA_EXCEEDED";
+
+    /** Bounded code an admission refused by the global dispatch gate is journaled under. */
+    public static final String CONTACT_QUEUE_FULL = "CONTACT_QUEUE_FULL";
+
     /** Audit failure detail stamped when an attempt-ceiling failure is quarantined as
      *  {@code DEAD_LETTERED}: it closes the attempt's {@code CONTACT_SUBMIT} entry exactly
      *  once (INV-C2), distinct from the bounded row error the attempt already carries. */
@@ -98,6 +111,8 @@ public class ContactSubmissionService {
     private static final int DEFAULT_RETRY_BACKOFF_MAX_MS = 60_000;
     private static final int DEFAULT_RETRY_SCAN_INTERVAL_MS = 1000;
     private static final int DEFAULT_MAX_REDRIVES = 3;
+    /** REQ-02 default per-client cap on non-terminal ({@code QUEUED}/{@code DISPATCHING}) rows. */
+    public static final int DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT = 20;
     private static final long DRAIN_AWAIT_SECONDS = 30;
 
     private final ContactDispatcher dispatcher;
@@ -114,6 +129,7 @@ public class ContactSubmissionService {
     private final int retryScanIntervalMs;
     /** Bounded operator redrive budget per submission; {@code 0} disables redrive. */
     private final int maxRedrives;
+    private final int maxActiveSubmissionsPerClient;
     private final Clock clock;
     /** Optional audit journal; stays absent in test slices and direct construction. */
     private volatile AuditJournalService journal;
@@ -143,6 +159,20 @@ public class ContactSubmissionService {
     private final Object registryLock = new Object();
     /** Attempts currently QUEUED or DISPATCHING; the dispatch admission gate (REQ-05). */
     private int pendingAttempts;
+    /** Normalized client key -> non-terminal (QUEUED/DISPATCHING) submissions (REQ-02). */
+    private final Map<String, Integer> activeSubmissions = new HashMap<>();
+    /** Normalized client key -> FIFO lane of admitted attempts awaiting a dispatch slot (REQ-03). */
+    private final Map<String, Deque<LaneEntry>> lanes = new HashMap<>();
+    /** Round-robin ring over the non-empty lanes; an emptied lane drops its slot (INV-CQ4). */
+    private final Deque<String> laneOrder = new ArrayDeque<>();
+    /** Ring positions already served in the current round - the round barrier (INV-CQ3). */
+    private final Set<String> servedThisRound = new HashSet<>();
+    /** Attempts handed to a worker that have not returned yet; capped at {@code workerCount}. */
+    private int dispatchedInFlight;
+    /** Set by {@link #shutdown()}: the daemon dispatcher hands off what it holds, then exits. */
+    private boolean shutdownRequested;
+    /** The single daemon dispatcher that serves the lanes round-robin (REQ-03). */
+    private final Thread fairDispatcher;
 
     /**
      * Production wiring: a bounded pool per the {@code utiltools.contact.*} properties and the
@@ -163,6 +193,8 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.retry-backoff-max-ms:60000}") int retryBackoffMaxMs,
             @Value("${utiltools.contact.retry-scan-interval-ms:1000}") int retryScanIntervalMs,
             @Value("${utiltools.contact.max-redrives:3}") int maxRedrives,
+            @Value("${utiltools.contact.max-active-submissions-per-client:20}")
+            int maxActiveSubmissionsPerClient,
             Clock clock) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
@@ -177,7 +209,8 @@ public class ContactSubmissionService {
                 retryBackoffBaseMs,
                 retryBackoffMaxMs,
                 retryScanIntervalMs,
-                maxRedrives);
+                maxRedrives,
+                maxActiveSubmissionsPerClient);
     }
 
     /**
@@ -191,7 +224,8 @@ public class ContactSubmissionService {
         this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, DEFAULT_MAX_RETAINED_SUBMISSIONS, DEFAULT_CLEANUP_INTERVAL_MS,
                 clock, DEFAULT_RETRY_BACKOFF_BASE_MS, DEFAULT_RETRY_BACKOFF_MAX_MS,
-                DEFAULT_RETRY_SCAN_INTERVAL_MS, DEFAULT_MAX_REDRIVES);
+                DEFAULT_RETRY_SCAN_INTERVAL_MS, DEFAULT_MAX_REDRIVES,
+                DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT);
     }
 
     /**
@@ -205,7 +239,8 @@ public class ContactSubmissionService {
             int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs) {
         this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
-                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, DEFAULT_MAX_REDRIVES);
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, DEFAULT_MAX_REDRIVES,
+                DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT);
     }
 
     /**
@@ -218,6 +253,23 @@ public class ContactSubmissionService {
             int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
             int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
             int maxRedrives) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT);
+    }
+
+    /**
+     * Test-visible constructor with the per-client admission quota explicit (REQ-02):
+     * {@code maxActiveSubmissionsPerClient} bounds how many non-terminal submissions one client
+     * may hold at once; a non-positive value fails construction, exactly like the startup
+     * property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -229,6 +281,14 @@ public class ContactSubmissionService {
         this.retryBackoffMaxMs = retryBackoffMaxMs;
         this.retryScanIntervalMs = retryScanIntervalMs;
         this.maxRedrives = maxRedrives;
+        this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
+        // REQ-02: fail startup on a non-positive quota instead of silently disabling the bound.
+        if (maxActiveSubmissionsPerClient <= 0) {
+            throw new IllegalStateException(
+                    "invalid contact admission configuration: utiltools.contact."
+                            + "max-active-submissions-per-client=" + maxActiveSubmissionsPerClient
+                            + " must be positive");
+        }
         if (retryBackoffBaseMs <= 0 || retryBackoffMaxMs < retryBackoffBaseMs
                 || retryScanIntervalMs <= 0) {
             throw new IllegalArgumentException(
@@ -263,6 +323,11 @@ public class ContactSubmissionService {
             // The sweep is a test-only kill switch; leave the (daemon) executor inert.
             cleanup.shutdown();
         }
+        // REQ-03: one daemon dispatcher owns every hand-off to the pool, so the lanes — not the
+        // pool queue — decide which client's attempt takes the next worker slot.
+        this.fairDispatcher = new Thread(this::dispatchLoop, "contact-fair-dispatcher");
+        this.fairDispatcher.setDaemon(true);
+        this.fairDispatcher.start();
     }
 
     /** Optional journal injection; auditing stays best effort (INV-C2 / INV-C3). */
@@ -277,12 +342,31 @@ public class ContactSubmissionService {
      * <p>Same key + same normalized payload returns the existing snapshot without a second
      * dispatch; the same key + a different payload answers 409
      * {@code CONTACT_IDEMPOTENCY_CONFLICT} and leaves the original row untouched; a saturated
-     * pool answers 429 {@code CONTACT_QUEUE_FULL} with the admission fully rolled back.</p>
+     * registry answers 429 {@code CONTACT_QUEUE_FULL}, and a client that already holds its quota
+     * of non-terminal submissions answers 429 {@code CONTACT_QUOTA_EXCEEDED} — both with the
+     * admission fully rolled back.</p>
      *
      * @return a snapshot of the accepted submission: {@code DISPATCHING} (the attempt is
      *         admitted and its execution lease stamped the moment its pool slot is reserved)
      */
     public ContactSubmissionResponse submit(ContactSubmissionRequest request) {
+        return submit(request, ClientKeyResolver.UNKNOWN_CLIENT);
+    }
+
+    /**
+     * Registers a submission on behalf of one client (REQ-01 / REQ-02 / REQ-03).
+     *
+     * <p>The non-terminal submissions of {@code clientKey} are counted against
+     * {@code utiltools.contact.max-active-submissions-per-client}, and the admitted attempt waits
+     * on that client's lane until the fair dispatcher serves it, so one caller can no longer occupy
+     * every worker slot and head-of-line-block the others.</p>
+     *
+     * @param request   the submission payload
+     * @param clientKey the caller identity from {@link ClientKeyResolver} (normalized)
+     * @return a snapshot of the accepted submission
+     */
+    public ContactSubmissionResponse submit(ContactSubmissionRequest request, String clientKey) {
+        String resolvedClient = clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
         String name = request.name().trim();
         String email = request.email().trim();
         String message = request.message().trim();
@@ -300,28 +384,36 @@ public class ContactSubmissionService {
                         idempotencyIndex.remove(key);
                     } else {
                         if (existing.fingerprint.equals(fingerprint)) {
-                            return snapshot(existing); // Idempotent duplicate: no second dispatch.
+                            // Idempotent duplicate: no second dispatch and no second charge
+                            // (REQ-04) — the existing row keeps its single quota slot.
+                            return snapshot(existing);
                         }
                         throw new ContactIdempotencyConflictException(key, existing.submissionId);
                     }
                 }
             }
-            reserveAdmissionLocked();
+            reserveAdmissionLocked(resolvedClient);
             MutableSubmission submission = new MutableSubmission(UUID.randomUUID().toString(), name,
                     email, message, key, fingerprint, Instant.now(clock),
                     admissionOrder.incrementAndGet(), maxAttempts);
+            submission.clientKey = resolvedClient;
             submissions.put(submission.submissionId, submission);
             if (key != null) {
                 idempotencyIndex.put(key, submission.submissionId);
             }
-            admitAttemptLocked(submission, 1);
             try {
-                executor.execute(() -> runAttempt(submission.submissionId, 1));
-            } catch (RejectedExecutionException e) {
-                // INV-C4: atomic rollback — close the opened journal entry, drop the row.
-                failQuietly(submission, 1, "CONTACT_QUEUE_FULL");
+                // REQ-02 / REQ-04: the row is charged before it can be dispatched, so the release
+                // on its terminal transition is exactly one slot.
+                submission.charged = true;
+                admitAttemptLocked(submission, 1);
+                enqueueLocked(submission.submissionId, 1, resolvedClient);
+            } catch (RuntimeException e) {
+                // INV-C4: atomic rollback — close the opened journal entry, drop the row and its
+                // lane entry, release the reserved charge. The code is taken from the failure
+                // itself (quota vs. global gate) rather than assumed to be saturation.
+                failQuietly(submission, 1, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 rollbackAdmissionLocked(submission);
-                throw new ContactQueueFullException();
+                throw e;
             }
             return snapshot(submission);
         }
@@ -405,7 +497,8 @@ public class ContactSubmissionService {
                 }
             }
             return new ContactQuarantineStatusResponse(maxRedrives, deadLettered, redriveExhausted,
-                    pending, workerCount + queueCapacity, submissions.size());
+                    pending, workerCount + queueCapacity, submissions.size(),
+                    maxActiveSubmissionsPerClient);
         }
     }
 
@@ -437,31 +530,44 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has exhausted its " + submission.maxAttempts + " attempts");
             }
-            reserveAdmissionLocked();
             int nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;
             Instant previousStartedAt = submission.startedAt;
             Instant previousHeartbeatAt = submission.lastHeartbeatAt;
             Instant previousLeaseExpiresAt = submission.executionLeaseExpiresAt;
-            submission.attempt = nextAttempt;
-            submission.status = ContactStatus.QUEUED;
-            submission.startedAt = null;
-            submission.completedAt = null;
-            submission.error = null;
-            submission.lastHeartbeatAt = null;
-            submission.executionLeaseExpiresAt = null;
-            // REQ-05: clear the pending automatic-retry schedule before admission so a due scan
-            // cannot double-admit the same generation.
-            submission.nextRetryAt = null;
-            admitAttemptLocked(submission, nextAttempt);
+            boolean reserved = false;
             try {
-                executor.execute(() -> runAttempt(submission.submissionId, nextAttempt));
-            } catch (RejectedExecutionException e) {
+                // REQ-02 / REQ-04: the gate runs inside the try, so a refused admission is
+                // journaled and closed exactly once like every other rejected attempt.
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
+                // REQ-02 / REQ-04: the re-admitted attempt is charged to the row's client until
+                // its next terminal transition.
+                submission.charged = true;
+                submission.attempt = nextAttempt;
+                submission.status = ContactStatus.QUEUED;
+                submission.startedAt = null;
+                submission.completedAt = null;
+                submission.error = null;
+                submission.lastHeartbeatAt = null;
+                submission.executionLeaseExpiresAt = null;
+                // REQ-05: clear the pending automatic-retry schedule before admission so a due scan
+                // cannot double-admit the same generation.
+                submission.nextRetryAt = null;
+                admitAttemptLocked(submission, nextAttempt);
+                enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+            } catch (RuntimeException e) {
+                if (!reserved) {
+                    // A gate-refused retry mutates no row and no counter (INV-CQ1); the attempt is
+                    // still audited and closed once with the code its gate carries (REQ-04).
+                    journalRejectedAdmission(submission, nextAttempt, e);
+                    throw e;
+                }
                 // REQ-05: roll the re-queue back to the exact pre-admission snapshot — the row,
                 // its idempotency mapping, and its journal bookkeeping all survive, only the
-                // reserved admission slot is released.
-                failQuietly(submission, nextAttempt, "CONTACT_QUEUE_FULL");
+                // reserved admission slot and its lane entry are released.
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 submission.attempt = nextAttempt - 1;
                 submission.status = ContactStatus.FAILED;
                 submission.completedAt = previousCompletedAt;
@@ -472,9 +578,10 @@ public class ContactSubmissionService {
                 // REQ-05: restore the automatic-retry schedule the manual retry cleared.
                 submission.nextRetryAt = computeNextRetryAt(submission, previousCompletedAt,
                         previousError);
-                releaseAdmissionLocked();
-                throw new ContactQueueFullException();
+                releaseAdmissionLocked(submission, nextAttempt);
+                throw e;
             }
+            // The reject is charged on admission and released once the row completes.
             return snapshot(submission);
         }
     }
@@ -514,7 +621,6 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has exhausted its " + maxRedrives + " redrives");
             }
-            reserveAdmissionLocked();
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
             String previousError = submission.error;
@@ -525,25 +631,39 @@ public class ContactSubmissionService {
             Instant previousNextRetryAt = submission.nextRetryAt;
             int previousRedrives = submission.redrives;
             int nextAttempt = previousAttempt + 1;
-            // REQ-03: the redrive extends the budget by exactly one attempt, so the quarantined
-            // row is admissible again as attempt+1 (and only once).
-            submission.maxAttempts = nextAttempt;
-            submission.attempt = nextAttempt;
-            submission.status = ContactStatus.QUEUED;
-            submission.startedAt = null;
-            submission.completedAt = null;
-            submission.error = null;
-            submission.lastHeartbeatAt = null;
-            submission.executionLeaseExpiresAt = null;
-            submission.nextRetryAt = null;
-            admitAttemptLocked(submission, nextAttempt);
-            submission.redrives = previousRedrives + 1;
+            boolean reserved = false;
             try {
-                executor.execute(() -> runAttempt(submission.submissionId, nextAttempt));
-            } catch (RejectedExecutionException e) {
+                // REQ-02 / REQ-04: the gate runs inside the try, so a refused redrive is journaled
+                // and closed exactly once like every other rejected attempt.
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
+                // REQ-02 / REQ-04: the redriven attempt is charged to the row's client until its
+                // next terminal transition.
+                submission.charged = true;
+                // REQ-03: the redrive extends the budget by exactly one attempt, so the
+                // quarantined row is admissible again as attempt+1 (and only once).
+                submission.maxAttempts = nextAttempt;
+                submission.attempt = nextAttempt;
+                submission.status = ContactStatus.QUEUED;
+                submission.startedAt = null;
+                submission.completedAt = null;
+                submission.error = null;
+                submission.lastHeartbeatAt = null;
+                submission.executionLeaseExpiresAt = null;
+                submission.nextRetryAt = null;
+                admitAttemptLocked(submission, nextAttempt);
+                submission.redrives = previousRedrives + 1;
+                enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+            } catch (RuntimeException e) {
+                if (!reserved) {
+                    // A gate-refused redrive mutates no row and no counter (INV-CQ1); the attempt
+                    // is still audited and closed once with the code its gate carries (REQ-04).
+                    journalRejectedAdmission(submission, nextAttempt, e);
+                    throw e;
+                }
                 // REQ-05: close the entry this redrive just opened, then restore the exact
                 // pre-admission DEAD_LETTERED snapshot and release only the reserved slot.
-                failQuietly(submission, nextAttempt, "CONTACT_QUEUE_FULL");
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 submission.status = ContactStatus.DEAD_LETTERED;
                 submission.attempt = previousAttempt;
                 submission.maxAttempts = previousMaxAttempts;
@@ -554,8 +674,8 @@ public class ContactSubmissionService {
                 submission.executionLeaseExpiresAt = previousLeaseExpiresAt;
                 submission.nextRetryAt = previousNextRetryAt;
                 submission.redrives = previousRedrives;
-                releaseAdmissionLocked();
-                throw new ContactQueueFullException();
+                releaseAdmissionLocked(submission, nextAttempt);
+                throw e;
             }
             return snapshot(submission);
         }
@@ -728,6 +848,13 @@ public class ContactSubmissionService {
         }
         cleanup.shutdown();
         synchronized (registryLock) {
+            // REQ-03: stop the dispatcher first — it exits at its next barrier — so no attempt is
+            // handed to the draining pool behind the drain's back.
+            shutdownRequested = true;
+            lanes.clear();
+            laneOrder.clear();
+            servedThisRound.clear();
+            registryLock.notifyAll();
             for (MutableSubmission submission : submissions.values()) {
                 switch (submission.status) {
                     case QUEUED -> terminalizeLocked(submission, ContactStatus.CANCELLED,
@@ -796,10 +923,11 @@ public class ContactSubmissionService {
                 if (admitAutomaticRetry(submission, now)) {
                     admitted++;
                 }
-            } catch (ContactQueueFullException e) {
-                // REQ-04: the dispatch pool is saturated. The row stays FAILED with its attempt
-                // and error untouched and the admission was never reserved — just push the
-                // schedule to the next backoff slot so a later scan retries it.
+            } catch (ContactQueueFullException | ContactQuotaExceededException e) {
+                // REQ-04: the dispatch gate or the client's quota is saturated. The row stays
+                // FAILED with its attempt and error untouched and the admission was never
+                // reserved — just push the schedule to the next backoff slot so a later scan
+                // retries it.
                 synchronized (registryLock) {
                     if (submission.status == ContactStatus.FAILED
                             && submission.nextRetryAt != null) {
@@ -832,33 +960,49 @@ public class ContactSubmissionService {
                     || submission.attempt >= submission.maxAttempts) {
                 return false;
             }
-            reserveAdmissionLocked();
             nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;
-            submission.attempt = nextAttempt;
-            submission.status = ContactStatus.QUEUED;
-            submission.startedAt = null;
-            submission.completedAt = null;
-            submission.error = null;
-            submission.lastHeartbeatAt = null;
-            submission.executionLeaseExpiresAt = null;
-            submission.nextRetryAt = null;
-            admitAttemptLocked(submission, nextAttempt);
+            Instant previousHeartbeatAt = submission.lastHeartbeatAt;
+            Instant previousLeaseExpiresAt = submission.executionLeaseExpiresAt;
+            boolean reserved = false;
             try {
-                executor.execute(() -> runAttempt(submission.submissionId, nextAttempt));
-            } catch (RejectedExecutionException e) {
+                // REQ-02 / REQ-04: the gate runs inside the try so a refused automatic retry is
+                // audited and closed exactly once like a manual one.
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
+                // REQ-02 / REQ-04: the automatic retry is charged to the row's client exactly
+                // like a manual one.
+                submission.charged = true;
+                submission.attempt = nextAttempt;
+                submission.status = ContactStatus.QUEUED;
+                submission.startedAt = null;
+                submission.completedAt = null;
+                submission.error = null;
+                submission.lastHeartbeatAt = null;
+                submission.executionLeaseExpiresAt = null;
+                submission.nextRetryAt = null;
+                admitAttemptLocked(submission, nextAttempt);
+                enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+            } catch (RuntimeException e) {
+                if (!reserved) {
+                    // REQ-04: nothing was mutated, so only the refused attempt itself is recorded.
+                    journalRejectedAdmission(submission, nextAttempt, e);
+                    throw e;
+                }
                 // REQ-04: roll the re-queue back to the exact pre-admission FAILED shape and
                 // release the admission this scan reserved.
-                failQuietly(submission, nextAttempt, "CONTACT_QUEUE_FULL");
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
                 submission.attempt = nextAttempt - 1;
                 submission.status = ContactStatus.FAILED;
                 submission.completedAt = previousCompletedAt;
                 submission.error = previousError;
-                // The pool is still saturated: push the schedule to the next backoff slot so a
+                submission.lastHeartbeatAt = previousHeartbeatAt;
+                submission.executionLeaseExpiresAt = previousLeaseExpiresAt;
+                // The gate is still saturated: push the schedule to the next backoff slot so a
                 // later scan retries it without burning the attempt.
                 submission.nextRetryAt = computeNextRetryAt(submission, now, previousError);
-                releaseAdmissionLocked();
+                releaseAdmissionLocked(submission, nextAttempt);
             }
         }
         return true;
@@ -1045,6 +1189,9 @@ public class ContactSubmissionService {
             submission.startedAt = null;
         }
         int generation = submission.attempt;
+        // REQ-03 / REQ-04: a still-waiting lane entry for this generation dies with the
+        // transition, and the client's charge is released exactly once (INV-CQ2).
+        withdrawLaneEntryLocked(submission.submissionId, generation);
         if (target == ContactStatus.DELIVERED) {
             succeedQuietly(submission, generation);
         } else if (deadLettered) {
@@ -1052,7 +1199,7 @@ public class ContactSubmissionService {
         } else {
             failQuietly(submission, generation, error);
         }
-        pendingAttempts--;
+        releaseChargeLocked(submission);
     }
 
     // ---------------------------------------------------------------------
@@ -1060,34 +1207,239 @@ public class ContactSubmissionService {
     // ---------------------------------------------------------------------
 
     /**
-     * The dispatch admission gate (REQ-05): at most {@code workerCount + queueCapacity} attempts
-     * may sit in QUEUED or DISPATCHING at once; a caller that cannot reserve answers 429.
+     * The admission gate (REQ-02 / REQ-05): one client may hold at most
+     * {@code maxActiveSubmissionsPerClient} non-terminal submissions, and the registry at most
+     * {@code workerCount + queueCapacity} pending attempts. Both counters are read before either is
+     * written, and the caller sets {@code charged} right after, so a refused caller leaves no
+     * counter residue behind.
      */
-    private void reserveAdmissionLocked() {
+    private void reserveAdmissionLocked(String clientKey) {
+        int active = activeSubmissions.getOrDefault(clientKey, 0);
+        if (active >= maxActiveSubmissionsPerClient) {
+            throw new ContactQuotaExceededException(maxActiveSubmissionsPerClient, active);
+        }
         if (pendingAttempts >= workerCount + queueCapacity) {
             throw new ContactQueueFullException();
         }
+        activeSubmissions.put(clientKey, active + 1);
         pendingAttempts++;
     }
 
-    /** INV-C4: the atomic admission rollback — the row and its index entry are removed together. */
+    /**
+     * INV-C4: the atomic admission rollback — the row, its index entry, its waiting lane entry and
+     * its charge are dropped together (REQ-04).
+     */
     private void rollbackAdmissionLocked(MutableSubmission submission) {
+        withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
         submissions.remove(submission.submissionId);
         if (submission.idempotencyKey != null) {
             idempotencyIndex.remove(submission.idempotencyKey, submission.submissionId);
         }
-        pendingAttempts--;
+        releaseChargeLocked(submission);
     }
 
     /**
      * REQ-05: the row-preserving admission rollback — releases only the reservation made by
-     * {@link #reserveAdmissionLocked()} for a submission that already existed. Unlike
-     * {@link #rollbackAdmissionLocked(MutableSubmission)} it never removes the row or its
-     * idempotency mapping, so a rejected {@code retry()} / {@code redrive()} leaves the durable
-     * submission exactly as it was.
+     * {@link #reserveAdmissionLocked(String)} and the lane entry it queued for a submission that
+     * already existed. Unlike {@link #rollbackAdmissionLocked(MutableSubmission)} it never removes
+     * the row or its idempotency mapping, so a rejected {@code retry()} / {@code redrive()} /
+     * automatic retry leaves the durable submission exactly as it was.
      */
-    private void releaseAdmissionLocked() {
-        pendingAttempts--;
+    private void releaseAdmissionLocked(MutableSubmission submission, int generation) {
+        withdrawLaneEntryLocked(submission.submissionId, generation);
+        releaseChargeLocked(submission);
+    }
+
+    /**
+     * REQ-02 / REQ-04: releases this row's quota slot and gate slot exactly once. Terminal
+     * transitions, retention evictions and reverted admissions all funnel here, and the
+     * {@code charged} flag makes the release idempotent, so a late fenced worker can never
+     * under-count another client's budget.
+     */
+    private void releaseChargeLocked(MutableSubmission submission) {
+        if (!submission.charged) {
+            return;
+        }
+        submission.charged = false;
+        int active = activeSubmissions.getOrDefault(submission.clientKey, 1) - 1;
+        if (active <= 0) {
+            activeSubmissions.remove(submission.clientKey);
+        } else {
+            activeSubmissions.put(submission.clientKey, active);
+        }
+        if (pendingAttempts > 0) {
+            pendingAttempts--;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    //  Per-client lanes and the fair dispatcher (REQ-03)
+    // ---------------------------------------------------------------------
+
+    /**
+     * Queues one admitted attempt on its client's FIFO lane and wakes the dispatcher. Called only
+     * under {@link #registryLock}, so the lane map stays bounded by the clients that currently hold
+     * queued work (INV-CQ4).
+     */
+    private void enqueueLocked(String submissionId, int generation, String clientKey) {
+        String key = clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
+        Deque<LaneEntry> lane = lanes.get(key);
+        if (lane == null) {
+            lane = new ArrayDeque<>();
+            lanes.put(key, lane);
+            laneOrder.addLast(key);
+        }
+        lane.addLast(new LaneEntry(submissionId, generation));
+        registryLock.notifyAll();
+    }
+
+    /**
+     * The daemon dispatcher (REQ-03): serves the lanes round-robin and keeps at most
+     * {@code workerCount} attempts in flight, so nothing is handed to the bounded pool while every
+     * worker is busy and the pool queue can no longer become the backlog one client occupies.
+     */
+    private void dispatchLoop() {
+        List<LaneEntry> handOffs = new ArrayList<>();
+        while (true) {
+            handOffs.clear();
+            synchronized (registryLock) {
+                while (handOffs.isEmpty()) {
+                    if (shutdownRequested) {
+                        return;
+                    }
+                    while (dispatchedInFlight < workerCount) {
+                        LaneEntry entry = pollNextLocked();
+                        if (entry == null) {
+                            if (servedThisRound.isEmpty()) {
+                                break;
+                            }
+                            // Every non-empty lane was already served: open the next round
+                            // instead of parking work behind the barrier (INV-CQ3).
+                            servedThisRound.clear();
+                            continue;
+                        }
+                        dispatchedInFlight++;
+                        handOffs.add(entry);
+                    }
+                    if (!handOffs.isEmpty()) {
+                        break;
+                    }
+                    if (dispatchedInFlight == 0 && lanes.isEmpty()) {
+                        // Idle: no per-client round state outlives the work (INV-CQ4).
+                        servedThisRound.clear();
+                    }
+                    try {
+                        registryLock.wait();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+            for (LaneEntry entry : handOffs) {
+                handOff(entry);
+            }
+        }
+    }
+
+    /**
+     * One round-robin step: the least recently served lane with an entry wins, its ring slot moves
+     * to the tail, and its key is marked for the current round. {@code null} means no client is
+     * eligible in this round.
+     */
+    private LaneEntry pollNextLocked() {
+        if (servedThisRound.size() >= workerCount + queueCapacity) {
+            // INV-CQ4: the round mark is bounded by the dispatch gate, so an unbounded client
+            // population can never pin unbounded per-client state.
+            servedThisRound.clear();
+        }
+        int sweep = laneOrder.size();
+        for (int i = 0; i < sweep; i++) {
+            String key = laneOrder.pollFirst();
+            if (key == null) {
+                return null;
+            }
+            Deque<LaneEntry> lane = lanes.get(key);
+            if (lane == null) {
+                continue; // defensive: a lane and its ring slot are dropped together
+            }
+            if (servedThisRound.contains(key)) {
+                laneOrder.addLast(key);
+                continue;
+            }
+            LaneEntry entry = lane.pollFirst();
+            if (lane.isEmpty()) {
+                // An emptied lane drops its ring slot and its map entry immediately (INV-CQ4);
+                // the round mark stays, so a client cannot take two turns inside one round.
+                lanes.remove(key);
+            } else {
+                laneOrder.addLast(key);
+            }
+            servedThisRound.add(key);
+            return entry;
+        }
+        return null;
+    }
+
+    /** Hands one attempt to the pool; the worker's return frees its in-flight slot. */
+    private void handOff(LaneEntry entry) {
+        try {
+            executor.execute(() -> {
+                try {
+                    runAttempt(entry.submissionId(), entry.generation());
+                } finally {
+                    attemptFinished();
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // Backstop only: the dispatcher holds at most workerCount tasks, so a rejection means
+            // the pool was shut down beneath it. Give the worker slot back and re-queue.
+            attemptFinished();
+            LockSupport.parkNanos(1_000_000L); // 1 ms yield instead of spinning the dispatcher
+            reEnqueue(entry);
+        }
+    }
+
+    /** Re-queues a hand-off the pool refused, unless the row already moved past that generation. */
+    private void reEnqueue(LaneEntry entry) {
+        synchronized (registryLock) {
+            MutableSubmission submission = submissions.get(entry.submissionId());
+            if (submission == null || submission.status != ContactStatus.DISPATCHING
+                    || submission.attempt != entry.generation() || !submission.charged) {
+                return; // the row moved on: its charge was already released exactly once (INV-CQ2)
+            }
+            enqueueLocked(entry.submissionId(), entry.generation(), submission.clientKey);
+        }
+    }
+
+    /** One worker returned: frees an in-flight slot and wakes the dispatcher. */
+    private void attemptFinished() {
+        synchronized (registryLock) {
+            if (dispatchedInFlight > 0) {
+                dispatchedInFlight--;
+            }
+            registryLock.notifyAll();
+        }
+    }
+
+    /**
+     * Drops the still-waiting lane entry of one generation (REQ-03 / REQ-04): called when a row
+     * terminalizes, is evicted, or has an admission reverted, so a cancelled, evicted or reverted
+     * attempt can never be dispatched late. A no-op when the entry was already handed to a worker
+     * or never queued.
+     */
+    private void withdrawLaneEntryLocked(String submissionId, int generation) {
+        Iterator<Map.Entry<String, Deque<LaneEntry>>> iterator = lanes.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<String, Deque<LaneEntry>> entry = iterator.next();
+            Deque<LaneEntry> lane = entry.getValue();
+            lane.removeIf(candidate -> candidate.submissionId().equals(submissionId)
+                    && candidate.generation() == generation);
+            if (lane.isEmpty()) {
+                iterator.remove();
+                laneOrder.remove(entry.getKey());
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1103,12 +1455,15 @@ public class ContactSubmissionService {
     }
 
     private void dropRowLocked(MutableSubmission submission) {
+        withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
         submissions.remove(submission.submissionId);
         if (submission.idempotencyKey != null) {
             // Conditional drop: only when the index still maps this key to this row, so a newer
             // holder of the same key is never clobbered (INV-C5).
             idempotencyIndex.remove(submission.idempotencyKey, submission.submissionId);
         }
+        // REQ-04: retention eviction releases the client's quota and gate slot exactly once.
+        releaseChargeLocked(submission);
     }
 
     private ContactSubmissionResponse snapshot(MutableSubmission submission) {
@@ -1186,6 +1541,40 @@ public class ContactSubmissionService {
         }
     }
 
+    /**
+     * REQ-04: a re-admission the gate refuses before it reserves anything mutates no row, so the
+     * refused attempt is audited on its own — opened and closed in one step with the bounded code
+     * its gate carries. No {@code PENDING} entry is ever left behind (INV-C2).
+     */
+    private void journalRejectedAdmission(MutableSubmission submission, int generation,
+            RuntimeException cause) {
+        String entryId = beginQuietly(submission, generation);
+        if (entryId == null) {
+            return;
+        }
+        try {
+            journal.fail(entryId, admissionErrorCode(cause, CONTACT_DISPATCH_FAILED));
+        } catch (RuntimeException e) {
+            log.debug("CONTACT_SUBMIT audit fail failed for submission {} attempt {}: {}",
+                    submission.submissionId, generation, e.toString());
+        }
+    }
+
+    /**
+     * The bounded code an admission failure is recorded under: the per-client quota gate answers
+     * {@link #CONTACT_QUOTA_EXCEEDED}, the global dispatch gate {@link #CONTACT_QUEUE_FULL}, and
+     * any other failure keeps the caller's fallback instead of being mislabeled as saturation.
+     */
+    private static String admissionErrorCode(RuntimeException cause, String fallback) {
+        if (cause instanceof ContactQuotaExceededException) {
+            return CONTACT_QUOTA_EXCEEDED;
+        }
+        if (cause instanceof ContactQueueFullException) {
+            return CONTACT_QUEUE_FULL;
+        }
+        return fallback;
+    }
+
     // ---------------------------------------------------------------------
     //  Normalization
     // ---------------------------------------------------------------------
@@ -1250,6 +1639,10 @@ public class ContactSubmissionService {
      * {@link #registryLock} (INV-C1), and the journal-entry map is the exactly-once close
      * bookkeeping (INV-C2).
      */
+    /** One queued attempt on a client lane: the row id plus the attempt generation it belongs to. */
+    private record LaneEntry(String submissionId, int generation) {
+    }
+
     private static final class MutableSubmission {
         final String submissionId;
         final String name;
@@ -1289,6 +1682,14 @@ public class ContactSubmissionService {
         Instant executionLeaseExpiresAt;
         /** REQ-02: due time of the next automatic retry, null when none is scheduled. */
         Instant nextRetryAt;
+        /** REQ-02: the normalized client this submission's non-terminal attempts are charged to. */
+        String clientKey = ClientKeyResolver.UNKNOWN_CLIENT;
+        /**
+         * REQ-04: whether this row currently holds one quota slot and one pending slot. Set at
+         * admission and cleared only by the single release path, so a late fenced worker or a
+         * repeated terminal transition can never release a slot twice (INV-CQ2).
+         */
+        boolean charged;
 
         MutableSubmission(String submissionId, String name, String email, String message,
                 String idempotencyKey, String fingerprint, Instant createdAt, long admissionOrder,

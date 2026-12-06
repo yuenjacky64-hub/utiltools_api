@@ -2,6 +2,7 @@ package com.example.utiltools.common;
 
 import com.example.utiltools.contact.ContactIdempotencyConflictException;
 import com.example.utiltools.contact.ContactQueueFullException;
+import com.example.utiltools.contact.ContactQuotaExceededException;
 import com.example.utiltools.contact.ContactSubmissionNotFoundException;
 import com.example.utiltools.contact.ContactTransitionConflictException;
 import com.example.utiltools.json.exception.JsonPatchRollbackException;
@@ -12,6 +13,7 @@ import com.example.utiltools.jobs.JobQueueFullException;
 import com.example.utiltools.jobs.JobQuotaExceededException;
 import com.example.utiltools.jobs.JobRetryConflictException;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
+import com.example.utiltools.resilience.PassResetConflictException;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -158,6 +160,19 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
+    @ExceptionHandler(PassResetConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handlePassResetConflict(PassResetConflictException ex) {
+        // Bounded pass/state/count only: the exception already clamps and never carries attempt text.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("pass", ex.pass());
+        details.put("actualState", ex.actualState() != null ? ex.actualState().name() : null);
+        details.put("actualConsecutiveFailures", ex.actualConsecutiveFailures());
+        details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
+        details.put("reason", ex.reason() != null ? ex.reason().name() : null);
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "PASS_RESET_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
     @ExceptionHandler(ContactTransitionConflictException.class)
     public ResponseEntity<ApiResponse<Void>> handleContactTransitionConflict(
             ContactTransitionConflictException ex) {
@@ -184,6 +199,18 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ContactQueueFullException.class)
     public ResponseEntity<ApiResponse<Void>> handleContactQueueFull(ContactQueueFullException ex) {
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "CONTACT_QUEUE_FULL", null);
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
+    }
+
+    @ExceptionHandler(ContactQuotaExceededException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactQuotaExceeded(ContactQuotaExceededException ex) {
+        // Bounded integers only: no client key and no submission id, so a 429 cannot reveal
+        // another client's activity.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("limit", ex.limit());
+        details.put("activeSubmissions", ex.activeSubmissions());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "CONTACT_QUOTA_EXCEEDED", details);
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
     }
 

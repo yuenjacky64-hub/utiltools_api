@@ -6,6 +6,7 @@ import com.example.utiltools.resilience.CircuitBreaker;
 import com.example.utiltools.resilience.CircuitBreakerConfig;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
 import com.example.utiltools.resilience.CircuitState;
+import com.example.utiltools.resilience.PassResetConflictException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -256,6 +257,31 @@ public final class MaintenancePassGuard {
         return List.copyOf(breaker.auditTrail().recent(clamped));
     }
 
+    /**
+     * Operator reset of one quarantined pass (REQ-03 / REQ-07): {@code OPEN} to {@code CLOSED} when
+     * the caller's expected state and consecutive-failure count still match.
+     *
+     * <p>The guard refuses <em>before</em> touching the breaker when an attempt it timed out is
+     * still alive: closing the circuit would let the next tick run beside the abandoned body. Every
+     * other precondition is the breaker's ({@link CircuitBreaker#reset}); a refusal therefore never
+     * moves state, a counter, a timestamp or an audit row.</p>
+     *
+     * @throws PassResetConflictException when the reset is refused; nothing has been mutated
+     */
+    public PassSnapshot reset(MaintenancePass pass, CircuitState expectedState,
+                              int expectedConsecutiveFailures) {
+        Objects.requireNonNull(pass, "pass");
+        PassState state = states.get(pass);
+        if (state.abandoned != null) {
+            throw PassResetConflictException.attemptAlive(pass.name(),
+                    breaker.state(pass.name()), breaker.consecutiveFailures(pass.name()));
+        }
+        breaker.reset(pass.name(), expectedState, expectedConsecutiveFailures);
+        state.resets.incrementAndGet();
+        state.lastResetAt = clock.instant();
+        return snapshot(pass);
+    }
+
     private PassSnapshot snapshot(MaintenancePass pass) {
         PassState state = states.get(pass);
         CircuitState circuitState = breaker.state(pass.name());
@@ -264,7 +290,7 @@ public final class MaintenancePassGuard {
                 state.lastOutcome, state.lastFailureAt, state.lastSuccessAt, nextProbeAt,
                 state.succeeded.get(), state.failed.get(), state.skipped.get(), passTimeoutMs,
                 state.timeouts.get(), state.lastTimeoutAt, state.abandoned != null,
-                state.overruns.get());
+                state.overruns.get(), state.resets.get(), state.lastResetAt);
     }
 
     /** What the last admitted, refused or overrun tick did; {@code NONE} until the first tick. */
@@ -287,7 +313,11 @@ public final class MaintenancePassGuard {
             Outcome lastOutcome, Instant lastFailureAt, Instant lastSuccessAt, Instant nextProbeAt,
             long succeeded, long failed, long skipped,
             long timeoutMs, long timeouts, Instant lastTimeoutAt, boolean overrunning,
-            long overruns) {
+            long overruns,
+            /** Successful operator resets of this pass (REQ-06); refusals never move it. */
+            long resets,
+            /** Guard-clock instant of the last accepted reset, {@code null} until one is accepted. */
+            Instant lastResetAt) {
     }
 
     /**
@@ -304,9 +334,11 @@ public final class MaintenancePassGuard {
         private final AtomicLong skipped = new AtomicLong();
         private final AtomicLong timeouts = new AtomicLong();
         private final AtomicLong overruns = new AtomicLong();
+        private final AtomicLong resets = new AtomicLong();
         private volatile Instant lastFailureAt;
         private volatile Instant lastSuccessAt;
         private volatile Instant lastTimeoutAt;
+        private volatile Instant lastResetAt;
         private volatile Outcome lastOutcome = Outcome.NONE;
         private volatile Attempt abandoned;
     }

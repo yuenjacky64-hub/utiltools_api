@@ -1,9 +1,11 @@
 package com.example.utiltools.contact;
 
 import com.example.utiltools.common.GlobalExceptionHandler;
+import com.example.utiltools.ratelimit.RateLimitProperties;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.http.MediaType;
@@ -34,6 +36,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @WebMvcTest(ContactController.class)
 @Import(GlobalExceptionHandler.class)
+@EnableConfigurationProperties(RateLimitProperties.class)
 class ContactControllerTest {
 
     private static final String BASE = "/api/v1/utils/contact/submissions";
@@ -63,7 +66,7 @@ class ContactControllerTest {
     @Test
     @DisplayName("POST accepts a valid payload with 202 and a QUEUED snapshot in the envelope")
     void shouldReturn202WithQueuedSnapshot() throws Exception {
-        when(service.submit(any(ContactSubmissionRequest.class))).thenReturn(
+        when(service.submit(any(ContactSubmissionRequest.class), anyString())).thenReturn(
                 snapshot("sub-1", ContactStatus.QUEUED, 1, Instant.now()));
 
         mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON).content(VALID_BODY))
@@ -98,7 +101,7 @@ class ContactControllerTest {
     @Test
     @DisplayName("POST answers 409 CONTACT_IDEMPOTENCY_CONFLICT for a reused key with a different payload")
     void shouldReturn409ForIdempotencyConflict() throws Exception {
-        when(service.submit(any(ContactSubmissionRequest.class))).thenThrow(
+        when(service.submit(any(ContactSubmissionRequest.class), anyString())).thenThrow(
                 new ContactIdempotencyConflictException("conflict-key", "sub-original"));
 
         mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON)
@@ -113,13 +116,44 @@ class ContactControllerTest {
     @Test
     @DisplayName("POST answers 429 CONTACT_QUEUE_FULL when the dispatch pool cannot reserve a slot")
     void shouldReturn429WhenQueueFull() throws Exception {
-        when(service.submit(any(ContactSubmissionRequest.class)))
+        when(service.submit(any(ContactSubmissionRequest.class), anyString()))
                 .thenThrow(new ContactQueueFullException());
 
         mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON).content(VALID_BODY))
                 .andExpect(status().isTooManyRequests())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("CONTACT_QUEUE_FULL"));
+    }
+
+    /**
+     * REQ-01 / REQ-02 / REQ-05 (DOD-04): the new {@link ContactQuotaExceededException} reaches the
+     * body as 429 {@code CONTACT_QUOTA_EXCEEDED} carrying only the bounded {@code limit} /
+     * {@code activeSubmissions} integers, and the very next caller - a different client the mock
+     * accepts - still gets its 202, i.e. one client at quota never blocks the endpoint.
+     */
+    @Test
+    @DisplayName("POST answers 429 CONTACT_QUOTA_EXCEEDED with bounded counts, then 202 for the next client")
+    void shouldReturn429WhenClientQuotaExceeded() throws Exception {
+        when(service.submit(any(ContactSubmissionRequest.class), anyString()))
+                .thenThrow(new ContactQuotaExceededException(1, 1))
+                .thenReturn(snapshot("sub-2", ContactStatus.QUEUED, 1, Instant.now()));
+
+        mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON).content(VALID_BODY))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_QUOTA_EXCEEDED"))
+                .andExpect(jsonPath("$.details.limit").value(1))
+                .andExpect(jsonPath("$.details.activeSubmissions").value(1))
+                .andExpect(jsonPath("$.details.id").doesNotExist());
+
+        mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON).content(VALID_BODY))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.id").value("sub-2"))
+                .andExpect(jsonPath("$.data.status").value("QUEUED"));
+
+        // REQ-01: the controller always resolves the caller key and passes it to the service.
+        verify(service, times(2)).submit(any(ContactSubmissionRequest.class), anyString());
     }
 
     @Test
@@ -171,7 +205,7 @@ class ContactControllerTest {
     @DisplayName("GET " + BASE + "/quarantine-status projects the redrive budget and mutates nothing")
     void quarantineStatusReportsAggregateWithoutMutatingCalls() throws Exception {
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -182,6 +216,7 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.data.pendingCount").value(4))
                 .andExpect(jsonPath("$.data.pendingDispatchGate").value(2))
                 .andExpect(jsonPath("$.data.retainedSubmissionCount").value(5))
+                .andExpect(jsonPath("$.data.maxActiveSubmissionsPerClient").value(20))
                 .andExpect(jsonPath("$.data.id").doesNotExist())
                 .andExpect(jsonPath("$.data.status").doesNotExist())
                 .andExpect(jsonPath("$.data.name").doesNotExist())
@@ -189,7 +224,7 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.data.message").doesNotExist());
 
         verify(service, times(1)).quarantineStatus();
-        verify(service, never()).submit(any(ContactSubmissionRequest.class));
+        verify(service, never()).submit(any(ContactSubmissionRequest.class), anyString());
         verify(service, never()).retry(anyString());
         verify(service, never()).redrive(anyString());
         verify(service, never()).cancel(anyString());
@@ -207,7 +242,7 @@ class ContactControllerTest {
         when(service.get("quarantine-status"))
                 .thenThrow(new ContactSubmissionNotFoundException("quarantine-status"));
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())

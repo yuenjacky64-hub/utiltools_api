@@ -5,6 +5,8 @@ import com.example.utiltools.text.dto.TextDiffRequest;
 import com.example.utiltools.text.dto.TextDiffResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
+import com.example.utiltools.text.dto.TextLinesRequest;
+import com.example.utiltools.text.dto.TextLinesResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
 import com.example.utiltools.text.dto.TextReplaceRequest;
@@ -1454,5 +1456,204 @@ class TextServiceTest {
         assertThat(atBound.lineCount()).isEqualTo(1);
         assertThat(atBound.length()).isEqualTo(1_000_000);
         assertThat(atBound.changed()).isFalse();
+    }
+
+    @Test
+    @DisplayName("lines TRIM strips every line and normalises CRLF and CR to LF, keeping a trailing empty line")
+    void shouldNormalizeCrlfAndCrPreservingTrailingEmptyLine() {
+        TextLinesResponse response = service.lines(
+                new TextLinesRequest("  a  \r\n\tb\r c \n", "TRIM", null));
+
+        // the trailing newline survives as an empty line, so the LF count is preserved
+        assertThat(response.result()).isEqualTo("a\nb\nc\n");
+        assertThat(response.operation()).isEqualTo("TRIM");
+        assertThat(response.inputLineCount()).isEqualTo(4);
+        assertThat(response.outputLineCount()).isEqualTo(4);
+        assertThat(response.removedEmptyLines()).isZero();
+        assertThat(response.removedDuplicates()).isZero();
+        assertThat(response.changed()).isTrue();
+        assertThat(response.length()).isEqualTo(6);
+
+        // a lowercase operation is canonicalised in the echo, like every other text route
+        assertThat(service.lines(new TextLinesRequest("x", "trim", false)).operation()).isEqualTo("TRIM");
+
+        // every break flavour becomes LF, and only a trailing break keeps a trailing empty line
+        TextLinesResponse mixedBreaks = service.lines(new TextLinesRequest("a\r\nb\rc\n", "TRIM", false));
+        assertThat(mixedBreaks.result()).isEqualTo("a\nb\nc\n");
+        assertThat(mixedBreaks.inputLineCount()).isEqualTo(4);
+        assertThat(mixedBreaks.outputLineCount()).isEqualTo(4);
+
+        TextLinesResponse noTrailingBreak = service.lines(new TextLinesRequest("a\r\nb", "TRIM", false));
+        assertThat(noTrailingBreak.result()).isEqualTo("a\nb");
+        assertThat(noTrailingBreak.inputLineCount()).isEqualTo(2);
+        assertThat(noTrailingBreak.outputLineCount()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("lines REMOVE_EMPTY drops blank and whitespace-only lines and counts them")
+    void shouldRemoveEmptyLinesAndCountThem() {
+        TextLinesResponse response = service.lines(
+                new TextLinesRequest("  a  \r\n\r\n\tb\n\n", "REMOVE_EMPTY", false));
+
+        // kept lines keep their original text; only the blank ones are counted out
+        assertThat(response.result()).isEqualTo("  a  \n\tb");
+        assertThat(response.inputLineCount()).isEqualTo(5);
+        assertThat(response.outputLineCount()).isEqualTo(2);
+        assertThat(response.removedEmptyLines()).isEqualTo(3);
+        assertThat(response.removedDuplicates()).isZero();
+        assertThat(response.changed()).isTrue();
+        assertThat(response.length()).isEqualTo(8);
+    }
+
+    @Test
+    @DisplayName("lines DEDUPE and SORT fold case by default, keep the first occurrence verbatim and stay stable")
+    void shouldDedupeAndSortCaseInsensitivelyKeepingFirstOccurrence() {
+        String mixed = "Alpha\nalpha\nBETA\nbeta";
+
+        TextLinesResponse folded = service.lines(new TextLinesRequest(mixed, "DEDUPE", null));
+
+        // the folded keys are alpha, alpha, beta, beta: the first occurrence keeps its own casing
+        assertThat(folded.result()).isEqualTo("Alpha\nBETA");
+        assertThat(folded.inputLineCount()).isEqualTo(4);
+        assertThat(folded.outputLineCount()).isEqualTo(2);
+        assertThat(folded.removedDuplicates()).isEqualTo(2);
+        assertThat(folded.removedEmptyLines()).isZero();
+        assertThat(folded.changed()).isTrue();
+        assertThat(folded.length()).isEqualTo(10);
+
+        // caseSensitive=true makes differently-cased lines distinct, so nothing is removed
+        TextLinesResponse exact = service.lines(new TextLinesRequest(mixed, "DEDUPE", true));
+
+        assertThat(exact.result()).isEqualTo(mixed);
+        assertThat(exact.removedDuplicates()).isZero();
+        assertThat(exact.outputLineCount()).isEqualTo(4);
+        assertThat(exact.changed()).isFalse();
+        assertThat(exact.length()).isEqualTo(21);
+
+        // equal folded keys keep their input order: ascending is already the input order
+        TextLinesResponse ascending = service.lines(new TextLinesRequest(mixed, "SORT_ASC", false));
+
+        assertThat(ascending.result()).isEqualTo(mixed);
+        assertThat(ascending.inputLineCount()).isEqualTo(4);
+        assertThat(ascending.outputLineCount()).isEqualTo(4);
+        assertThat(ascending.changed()).isFalse();
+        assertThat(ascending.length()).isEqualTo(21);
+
+        TextLinesResponse descending = service.lines(new TextLinesRequest(mixed, "SORT_DESC", false));
+
+        // the sort is stable in both directions: equal folded keys keep their input order
+        assertThat(descending.result()).isEqualTo("BETA\nbeta\nAlpha\nalpha");
+        assertThat(descending.changed()).isTrue();
+
+        // caseSensitive=true falls back to a plain code-point order
+        assertThat(service.lines(new TextLinesRequest(mixed, "SORT_ASC", true)).result())
+                .isEqualTo("Alpha\nBETA\nalpha\nbeta");
+        assertThat(service.lines(new TextLinesRequest(mixed, "SORT_DESC", true)).result())
+                .isEqualTo("beta\nalpha\nBETA\nAlpha");
+    }
+
+    @Test
+    @DisplayName("lines reports counters, changed and code-point length for every operation")
+    void shouldApplyEveryLinesOperation() {
+        TextLinesResponse dedupe = service.lines(new TextLinesRequest("b\na\nb", "DEDUPE", false));
+        assertThat(dedupe.result()).isEqualTo("b\na");
+        assertThat(dedupe.removedDuplicates()).isEqualTo(1);
+        assertThat(dedupe.removedEmptyLines()).isZero();
+        assertThat(dedupe.inputLineCount()).isEqualTo(3);
+        assertThat(dedupe.outputLineCount()).isEqualTo(2);
+        assertThat(dedupe.changed()).isTrue();
+        assertThat(dedupe.length()).isEqualTo(3);
+
+        TextLinesResponse removeEmpty = service.lines(new TextLinesRequest("a\n\n b \n", "REMOVE_EMPTY", false));
+        assertThat(removeEmpty.result()).isEqualTo("a\n b ");
+        assertThat(removeEmpty.removedEmptyLines()).isEqualTo(2);
+        assertThat(removeEmpty.removedDuplicates()).isZero();
+        assertThat(removeEmpty.inputLineCount()).isEqualTo(4);
+        assertThat(removeEmpty.outputLineCount()).isEqualTo(2);
+        assertThat(removeEmpty.changed()).isTrue();
+
+        // unchanged results report changed=false and the untrimmed line count
+        TextLinesResponse idle = service.lines(new TextLinesRequest("a\nb", "TRIM", false));
+        assertThat(idle.result()).isEqualTo("a\nb");
+        assertThat(idle.changed()).isFalse();
+        assertThat(idle.length()).isEqualTo(3);
+
+        // the trailing empty line is not silently dropped by TRIM
+        TextLinesResponse trailing = service.lines(new TextLinesRequest("a\nb\n", "TRIM", false));
+        assertThat(trailing.result()).isEqualTo("a\nb\n");
+        assertThat(trailing.inputLineCount()).isEqualTo(3);
+        assertThat(trailing.outputLineCount()).isEqualTo(3);
+        assertThat(trailing.changed()).isFalse();
+
+        TextLinesResponse sortedDescending = service.lines(new TextLinesRequest("b\na", "SORT_DESC", false));
+        assertThat(sortedDescending.result()).isEqualTo("b\na");
+        assertThat(sortedDescending.removedEmptyLines()).isZero();
+        assertThat(sortedDescending.removedDuplicates()).isZero();
+        assertThat(sortedDescending.changed()).isFalse();
+
+        // length is measured in code points, not UTF-16 chars
+        TextLinesResponse emoji = service.lines(new TextLinesRequest("😀\n😀", "SORT_ASC", false));
+        assertThat(emoji.length()).isEqualTo(3);
+        assertThat(emoji.changed()).isFalse();
+    }
+
+    @Test
+    @DisplayName("lines rejects blank text, unknown operations, oversized input and oversized results")
+    void shouldRejectOutOfContractLinesRequests() {
+        assertThatThrownBy(() -> service.lines(new TextLinesRequest(null, "TRIM", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must not be blank");
+        assertThatThrownBy(() -> service.lines(new TextLinesRequest("   ", "TRIM", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must not be blank");
+        assertThatThrownBy(() -> service.lines(new TextLinesRequest("abc", "SHUFFLE", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Unsupported operation: 'SHUFFLE'. Allowed values: "
+                        + "TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC");
+        assertThatThrownBy(() -> service.lines(new TextLinesRequest("abc", null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported operation");
+        assertThatThrownBy(() -> service.lines(new TextLinesRequest("a".repeat(1_000_001), "TRIM", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must be at most 1000000 code points");
+
+        // 500_001 astral code points pass the input budget but join to 1_000_002 characters
+        assertThatThrownBy(() -> service.lines(new TextLinesRequest("😀".repeat(500_001), "TRIM", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text-lines result exceeds 1000000 characters");
+
+        // exactly at the result bound is accepted
+        TextLinesResponse atBound = service.lines(new TextLinesRequest("😀".repeat(500_000), "TRIM", null));
+        assertThat(atBound.length()).isEqualTo(500_000);
+        assertThat(atBound.changed()).isFalse();
+    }
+
+    @Test
+    @DisplayName("the lines request contract rejects blank text, an unknown operation and oversized text")
+    void shouldValidateLinesRequest() {
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            Set<ConstraintViolation<TextLinesRequest>> blankText =
+                    validator.validate(new TextLinesRequest("   ", "TRIM", null));
+            assertThat(blankText).extracting(ConstraintViolation::getMessage)
+                    .containsExactly("text is required");
+
+            Set<ConstraintViolation<TextLinesRequest>> unknownOperation =
+                    validator.validate(new TextLinesRequest("abc", "SHUFFLE", null));
+            assertThat(unknownOperation).extracting(ConstraintViolation::getMessage)
+                    .contains("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC");
+
+            // the operation token is case-sensitive on the wire (plan §4.1), unlike TextTransformRequest
+            Set<ConstraintViolation<TextLinesRequest>> lowercaseOperation =
+                    validator.validate(new TextLinesRequest("abc", "sort_asc", null));
+            assertThat(lowercaseOperation).extracting(ConstraintViolation::getMessage)
+                    .containsExactly("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC");
+
+            Set<ConstraintViolation<TextLinesRequest>> oversized =
+                    validator.validate(new TextLinesRequest("a".repeat(1_000_001), "TRIM", null));
+            assertThat(oversized).extracting(ConstraintViolation::getMessage)
+                    .containsExactly("text must be at most 1000000 code points");
+        }
     }
 }

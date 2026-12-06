@@ -75,6 +75,8 @@ import com.example.utiltools.text.dto.TextDiffRequest;
 import com.example.utiltools.text.dto.TextDiffResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
 import com.example.utiltools.text.dto.TextHtmlEntitiesResponse;
+import com.example.utiltools.text.dto.TextLinesRequest;
+import com.example.utiltools.text.dto.TextLinesResponse;
 import com.example.utiltools.text.dto.TextMatchRequest;
 import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
@@ -330,6 +332,10 @@ public class AuditedOperations {
         return record(OperationType.TEXT_WRAP, request, () -> textService.wrap(request));
     }
 
+    public TextLinesResponse lines(TextLinesRequest request) {
+        return record(OperationType.TEXT_LINES, request, () -> textService.lines(request));
+    }
+
     /**
      * Re-runs a stored operation without journalling; the single entry point used by replay.
      */
@@ -383,6 +389,7 @@ public class AuditedOperations {
             case TEXT_DIFF -> textService.diff((TextDiffRequest) request);
             case TEXT_REGEX_MATCHES -> textService.matches((TextMatchRequest) request);
             case TEXT_WRAP -> textService.wrap((TextWrapRequest) request);
+            case TEXT_LINES -> textService.lines((TextLinesRequest) request);
             // Asynchronous batch hashing is audit-only: a BATCH_HASH entry can never be replayed,
             // because there is no servlet-bound payload to re-run and the operation is
             // non-deterministic. Defence in depth: claimReplay refuses the same entries.

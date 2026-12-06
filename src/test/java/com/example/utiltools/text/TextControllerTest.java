@@ -1975,4 +1975,182 @@ class TextControllerTest {
         assertThat(after.result()).isEqualTo(before.result());
         assertThat(journal.size()).isEqualTo(entriesBefore);
     }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/lines - line operations in the standard envelope (DOD-01)")
+    void shouldAnswer200WithLinesEnvelope() throws Exception {
+        // TRIM strips each line, keeps the trailing empty line and counts it as input and output
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "  b  \r\n  a  \r\n b \n", "operation", "TRIM"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Text lines processed successfully"))
+                .andExpect(jsonPath("$.data.operation").value("TRIM"))
+                .andExpect(jsonPath("$.data.result").value("b\na\nb\n"))
+                .andExpect(jsonPath("$.data.inputLineCount").value(4))
+                .andExpect(jsonPath("$.data.outputLineCount").value(4))
+                .andExpect(jsonPath("$.data.removedEmptyLines").value(0))
+                .andExpect(jsonPath("$.data.removedDuplicates").value(0))
+                .andExpect(jsonPath("$.data.changed").value(true))
+                .andExpect(jsonPath("$.data.length").value(6));
+
+        // REMOVE_EMPTY drops the blank line and counts it
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "  b  \r\n  a  \r\n b \n", "operation", "REMOVE_EMPTY"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("  b  \n  a  \n b "))
+                .andExpect(jsonPath("$.data.inputLineCount").value(4))
+                .andExpect(jsonPath("$.data.outputLineCount").value(3))
+                .andExpect(jsonPath("$.data.removedEmptyLines").value(1))
+                .andExpect(jsonPath("$.data.changed").value(true));
+
+        // DEDUPE folds case by default and keeps the first occurrence verbatim
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "Apple\napple\nBANANA", "operation", "DEDUPE"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("Apple\nBANANA"))
+                .andExpect(jsonPath("$.data.removedDuplicates").value(1))
+                .andExpect(jsonPath("$.data.outputLineCount").value(2))
+                .andExpect(jsonPath("$.data.length").value(12));
+
+        // SORT_ASC / SORT_DESC sort by the folded line and stay stable
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "b\nA\na\nB", "operation", "SORT_ASC"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("SORT_ASC"))
+                .andExpect(jsonPath("$.data.result").value("A\na\nb\nB"))
+                .andExpect(jsonPath("$.data.inputLineCount").value(4))
+                .andExpect(jsonPath("$.data.outputLineCount").value(4))
+                .andExpect(jsonPath("$.data.changed").value(true))
+                .andExpect(jsonPath("$.data.length").value(7));
+
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "b\nA\na\nB", "operation", "SORT_DESC", "caseSensitive", true))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("SORT_DESC"))
+                .andExpect(jsonPath("$.data.result").value("b\na\nB\nA"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/lines - blank text and an unknown operation return 400 VALIDATION_ERROR (DOD-04)")
+    void shouldRejectInvalidLinesRequestWith400ValidationError() throws Exception {
+        int entriesBefore = journal.size();
+
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "   ", "operation", "TRIM"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text is required")));
+
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "abc", "operation", "SHUFFLE"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details",
+                        hasItem("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC")));
+
+        // the operation token is case-sensitive on the wire, so a lowercase token is a validation error
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "abc", "operation", "sort_asc"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details",
+                        hasItem("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC")));
+
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of("text", "abc"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("operation is required")));
+
+        // text is bounded in code points, like text/wrap
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "a".repeat(1_000_001), "operation", "TRIM"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 code points")));
+
+        // a rejected request never reaches the service, so it journals nothing
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/lines - an oversized result returns 400 BAD_REQUEST (DOD-05)")
+    void shouldRejectOversizedLinesResultWith400BadRequest() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "\uD83D\uDE00".repeat(500_001), "operation", "TRIM"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("text-lines result exceeds 1000000 characters")));
+
+        // the failure is journalled as FAILED, like every other service-side rejection
+        mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_LINES"))
+                .andExpect(jsonPath("$.data[0].state").value("FAILED"))
+                .andExpect(jsonPath("$.data[0].errorCode").value("BAD_REQUEST"));
+    }
+
+    @Test
+    @DisplayName("a lines call is journalled as TEXT_LINES and replays as VERIFIED without a new entry (DOD-06)")
+    void shouldJournalAndReplayTextLines() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "b\na\nB\n", "operation", "SORT_ASC"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("\na\nb\nB"));
+
+        MvcResult entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_LINES"))
+                .andExpect(jsonPath("$.data[0].state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data[0].result.result").value("\na\nb\nB"))
+                .andReturn();
+
+        JsonNode entry = objectMapper.readTree(entries.getResponse().getContentAsString()).get("data").get(0);
+        String id = entry.get("id").asText();
+        AuditEntry before = journal.find(id).orElseThrow();
+        int entriesBefore = journal.size();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("TEXT_LINES"))
+                .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.result.result").value("\na\nb\nB"))
+                .andExpect(jsonPath("$.data.result.inputLineCount").value(4))
+                .andExpect(jsonPath("$.data.result.outputLineCount").value(4))
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.replay.detail").value("results match"));
+
+        AuditEntry after = journal.find(id).orElseThrow();
+        assertThat(after.operation()).isEqualTo(OperationType.TEXT_LINES);
+        assertThat(OperationType.TEXT_LINES.isDeterministic()).isTrue();
+        assertThat(after.completedAt()).isEqualTo(before.completedAt());
+        assertThat(after.result()).isEqualTo(before.result());
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
 }
