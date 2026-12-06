@@ -1,0 +1,504 @@
+package com.example.utiltools.bulkhead;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+
+import com.example.utiltools.common.ApiResponse;
+import com.example.utiltools.common.RequestIdFilter;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+
+import jakarta.servlet.AsyncContext;
+import jakarta.servlet.FilterChain;
+
+import org.junit.jupiter.api.DisplayName;
+import org.springframework.http.MediaType;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@DisplayName("RequestBulkheadFilter")
+class RequestBulkheadFilterTest {
+
+    private static final String UTILS_PATH = "/api/v1/utils/json/formatted";
+
+    private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+
+    private static BulkheadProperties properties(boolean enabled, int maxConcurrent, long maxWaitMs) {
+        return new BulkheadProperties(enabled, maxConcurrent, maxWaitMs);
+    }
+
+    private RequestBulkheadFilter filter(BulkheadProperties properties) {
+        return new RequestBulkheadFilter(new RequestBulkhead(properties), properties, objectMapper);
+    }
+
+    private RequestBulkheadFilter filter(RequestBulkhead bulkhead, BulkheadProperties properties) {
+        return new RequestBulkheadFilter(bulkhead, properties, objectMapper);
+    }
+
+    private MockHttpServletRequest request(String path) {
+        return new MockHttpServletRequest("GET", path);
+    }
+
+    private static void awaitTrue(String what, BooleanSupplier condition) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            try {
+                Thread.sleep(5L);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("interrupted while waiting for " + what, ex);
+            }
+        }
+        throw new AssertionError("timed out waiting for " + what);
+    }
+
+    @Test
+    @DisplayName("two blocked chain bodies hold the only permits and a third request gets 429 BULKHEAD_FULL")
+    void thirdRequestIsRejectedWithBulkheadFullAndChainNeverCalled() throws Exception {
+        BulkheadProperties properties = properties(true, 2, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+        ProbeController probe = new ProbeController();
+
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(probe)
+                .addFilters(new RequestIdFilter(), filter)
+                .build();
+
+        CountDownLatch entered = new CountDownLatch(2);
+        CountDownLatch unblock = new CountDownLatch(1);
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger maxInFlight = new AtomicInteger();
+        FilterChain blockingChain = (req, res) -> {
+            maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+            entered.countDown();
+            try {
+                unblock.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        };
+
+        List<Thread> holders = new ArrayList<>();
+        List<Throwable> holderFailures = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            Thread holder = new Thread(() -> {
+                try {
+                    filter.doFilter(request(UTILS_PATH), new MockHttpServletResponse(), blockingChain);
+                } catch (Throwable ex) {
+                    synchronized (holderFailures) {
+                        holderFailures.add(ex);
+                    }
+                }
+            }, "bulkhead-holder-" + i);
+            holders.add(holder);
+            holder.start();
+        }
+
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        RequestBulkhead.Snapshot saturated = bulkhead.snapshot();
+        assertThat(saturated.active()).isEqualTo(2);
+        assertThat(saturated.available()).isZero();
+
+        MvcResult rejected = mockMvc.perform(get(UTILS_PATH))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "1"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BULKHEAD_FULL"))
+                .andExpect(jsonPath("$.requestId").isNotEmpty())
+                .andExpect(jsonPath("$.data").doesNotExist())
+                .andReturn();
+
+        JsonNode body = objectMapper.readTree(rejected.getResponse().getContentAsString());
+        JsonNode details = body.get("details");
+        List<String> keys = new ArrayList<>();
+        details.fieldNames().forEachRemaining(keys::add);
+        // Bounded by construction: only these four keys, and nothing caller-supplied.
+        assertThat(keys).containsExactlyInAnyOrder("limit", "active", "waiting", "maxWaitMs");
+        assertThat(details.get("limit").asInt()).isEqualTo(2);
+        assertThat(details.get("active").asInt()).isEqualTo(2);
+        assertThat(details.get("waiting").asInt()).isZero();
+        assertThat(details.get("maxWaitMs").asLong()).isZero();
+
+        // The rejected request never reached the chain nor the controller.
+        assertThat(probe.calls.get()).isZero();
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(2);
+        assertThat(bulkhead.snapshot().rejectedTotal()).isEqualTo(1);
+
+        unblock.countDown();
+        for (Thread holder : holders) {
+            holder.join(5_000L);
+            assertThat(holder.isAlive()).isFalse();
+        }
+        assertThat(holderFailures).isEmpty();
+        assertThat(maxInFlight.get()).isEqualTo(2);
+        assertThat(bulkhead.snapshot().active()).isZero();
+
+        // Releasing the permits admits the next request.
+        mockMvc.perform(get(UTILS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").value("ok"));
+        assertThat(probe.calls.get()).isEqualTo(1);
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(3);
+        assertThat(bulkhead.snapshot().active()).isZero();
+    }
+
+    @Test
+    @DisplayName("a downstream RuntimeException releases the permit and the next request is admitted")
+    void downstreamRuntimeExceptionReleasesPermitAndNextRequestIsAdmitted() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        assertThatThrownBy(() -> filter.doFilter(request(UTILS_PATH), new MockHttpServletResponse(),
+                ((req, res) -> {
+                    throw new IllegalStateException("downstream blew up");
+                })))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("downstream blew up");
+
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        assertThat(snapshot.active()).isZero();
+        assertThat(snapshot.available()).isEqualTo(1);
+        assertThat(snapshot.admittedTotal()).isEqualTo(1);
+        assertThat(snapshot.rejectedTotal()).isZero();
+
+        AtomicBoolean secondRan = new AtomicBoolean();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        filter.doFilter(request(UTILS_PATH), response,
+                ((req, res) -> secondRan.set(true)));
+        assertThat(secondRan).isTrue();
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("a normal return releases the permit and a rejected request mutates no admission state")
+    void normalReturnReleasesAndRejectionAccounting() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        AtomicBoolean ran = new AtomicBoolean();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        filter.doFilter(request(UTILS_PATH), response, ((req, res) -> ran.set(true)));
+        assertThat(ran).isTrue();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(1);
+
+        RequestBulkhead.Permit held = bulkhead.tryAdmit().orElseThrow();
+        RequestBulkhead.Snapshot before = bulkhead.snapshot();
+
+        AtomicBoolean rejectedChainRan = new AtomicBoolean();
+        MockHttpServletResponse rejected = new MockHttpServletResponse();
+        filter.doFilter(request(UTILS_PATH), rejected,
+                ((req, res) -> rejectedChainRan.set(true)));
+
+        assertThat(rejectedChainRan).isFalse();
+        assertThat(rejected.getStatus()).isEqualTo(429);
+        RequestBulkhead.Snapshot after = bulkhead.snapshot();
+        assertThat(after.active()).isEqualTo(before.active());
+        assertThat(after.admittedTotal()).isEqualTo(before.admittedTotal());
+        assertThat(after.rejectedTotal()).isEqualTo(before.rejectedTotal() + 1);
+
+        // A second rejection increments rejectedTotal once more and still admits nothing.
+        filter.doFilter(request(UTILS_PATH), new MockHttpServletResponse(),
+                ((req, res) -> rejectedChainRan.set(true)));
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(before.admittedTotal());
+        assertThat(bulkhead.snapshot().rejectedTotal()).isEqualTo(before.rejectedTotal() + 2);
+        held.release();
+        assertThat(bulkhead.snapshot().active()).isZero();
+    }
+
+    @Test
+    @DisplayName("an async request keeps its permit until AsyncContext.complete()")
+    void asyncCompletionReleasesPermitExactlyOnce() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        AsyncMockRequest asyncRequest = new AsyncMockRequest(UTILS_PATH);
+        RecordingAsyncContext asyncContext = asyncRequest.asyncContext();
+        MockHttpServletResponse asyncResponse = new MockHttpServletResponse();
+
+        filter.doFilter(asyncRequest, asyncResponse, ((req, res) -> {
+            ((jakarta.servlet.http.HttpServletRequest) req).startAsync();
+            // Returns immediately with the request still suspended.
+        }));
+
+        assertThat(asyncResponse.getStatus()).isEqualTo(200);
+        assertThat(asyncContext.listenerCount()).isEqualTo(1);
+        assertThat(bulkhead.snapshot().active()).isEqualTo(1);
+        assertThat(bulkhead.snapshot().available()).isZero();
+
+        // Saturated: the next request is rejected while the async cycle owns the permit.
+        MockHttpServletResponse rejected = new MockHttpServletResponse();
+        AtomicBoolean secondRan = new AtomicBoolean();
+        filter.doFilter(request(UTILS_PATH), rejected, ((req, res) -> secondRan.set(true)));
+        assertThat(secondRan).isFalse();
+        assertThat(rejected.getStatus()).isEqualTo(429);
+        assertThat(bulkhead.snapshot().rejectedTotal()).isEqualTo(1);
+
+        asyncContext.complete();
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.snapshot().available()).isEqualTo(1);
+
+        AtomicBoolean thirdRan = new AtomicBoolean();
+        filter.doFilter(request(UTILS_PATH), new MockHttpServletResponse(),
+                ((req, res) -> thirdRan.set(true)));
+        assertThat(thirdRan).isTrue();
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("async onError and onTimeout each release the permit exactly once")
+    void asyncErrorAndTimeoutReleaseExactlyOnce() throws Exception {
+        for (String terminal : List.of("error", "timeout", "complete")) {
+            BulkheadProperties properties = properties(true, 1, 0L);
+            RequestBulkhead bulkhead = new RequestBulkhead(properties);
+            RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+            AsyncMockRequest asyncRequest = new AsyncMockRequest(UTILS_PATH);
+            RecordingAsyncContext asyncContext = asyncRequest.asyncContext();
+            filter.doFilter(asyncRequest, new MockHttpServletResponse(), ((req, res) -> {
+                ((jakarta.servlet.http.HttpServletRequest) req).startAsync();
+            }));
+
+            assertThat(bulkhead.snapshot().active()).isEqualTo(1);
+
+            switch (terminal) {
+                case "error" -> {
+                    asyncContext.fireError();
+                    asyncContext.fireError();
+                }
+                case "timeout" -> {
+                    asyncContext.fireTimeout();
+                    asyncContext.fireTimeout();
+                }
+                default -> {
+                    asyncContext.complete();
+                    asyncContext.complete();
+                }
+            }
+
+            RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+            assertThat(snapshot.active()).as("%s releases once", terminal).isZero();
+            assertThat(snapshot.available()).as("%s keeps the pool bounded", terminal).isEqualTo(1);
+            assertThat(snapshot.admittedTotal()).isEqualTo(1);
+            assertThat(snapshot.rejectedTotal()).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("a listener registration race releases the permit instead of leaking it")
+    void asyncRegistrationRaceReleasesPermit() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        AsyncMockRequest asyncRequest = new AsyncMockRequest(UTILS_PATH) {
+            @Override
+            public AsyncContext getAsyncContext() {
+                throw new IllegalStateException("async cycle already completed");
+            }
+        };
+
+        filter.doFilter(asyncRequest, new MockHttpServletResponse(), ((req, res) -> {
+            ((jakarta.servlet.http.HttpServletRequest) req).startAsync();
+        }));
+
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        assertThat(snapshot.active()).isZero();
+        assertThat(snapshot.available()).isEqualTo(1);
+        assertThat(snapshot.admittedTotal()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a bounded wait is admitted as soon as a permit is released")
+    void waiterIsAdmittedWhenPermitIsReleasedAndInterruptLeavesNoPermit() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 5_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit().orElseThrow();
+
+        AtomicBoolean waiterRan = new AtomicBoolean();
+        AtomicReference<Throwable> waiterFailure = new AtomicReference<>();
+        MockHttpServletResponse waiterResponse = new MockHttpServletResponse();
+        Thread waiter = new Thread(() -> {
+            try {
+                filter.doFilter(request(UTILS_PATH), waiterResponse,
+                        ((req, res) -> waiterRan.set(true)));
+            } catch (Throwable ex) {
+                waiterFailure.set(ex);
+            }
+        }, "bulkhead-filter-waiter");
+        waiter.start();
+
+        awaitTrue("the waiter to queue", () -> bulkhead.snapshot().waiting() == 1);
+        Thread.sleep(100L);
+        assertThat(waiterRan).isFalse();
+
+        holder.release();
+        waiter.join(5_000L);
+        assertThat(waiter.isAlive()).isFalse();
+        assertThat(waiterFailure.get()).isNull();
+        assertThat(waiterRan).isTrue();
+        assertThat(waiterResponse.getStatus()).isEqualTo(200);
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.snapshot().rejectedTotal()).isZero();
+    }
+
+    @Test
+    @DisplayName("a short bound rejects the waiter after waiting no longer than configured")
+    void shortBoundRejectsWaiter() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 200L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit().orElseThrow();
+
+        AtomicBoolean ran = new AtomicBoolean();
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        long start = System.nanoTime();
+        filter.doFilter(request(UTILS_PATH), response, ((req, res) -> ran.set(true)));
+        long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+
+        assertThat(ran).isFalse();
+        assertThat(response.getStatus()).isEqualTo(429);
+        assertThat(elapsedMs).isGreaterThanOrEqualTo(150L);
+        assertThat(elapsedMs).isLessThan(3_000L);
+        assertThat(bulkhead.snapshot().rejectedTotal()).isEqualTo(1);
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(1);
+        holder.release();
+    }
+
+    @Test
+    @DisplayName("an interrupted waiter restores the flag, is rejected and leaves active unchanged")
+    void interruptedWaiterRestoresFlagAndLeavesActiveUnchanged() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 10_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit().orElseThrow();
+
+        AtomicBoolean ran = new AtomicBoolean();
+        AtomicBoolean interruptFlag = new AtomicBoolean();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AtomicReference<MockHttpServletResponse> responses = new AtomicReference<>();
+        Thread waiter = new Thread(() -> {
+            try {
+                MockHttpServletResponse response = new MockHttpServletResponse();
+                responses.set(response);
+                filter.doFilter(request(UTILS_PATH), response, ((req, res) -> ran.set(true)));
+                interruptFlag.set(Thread.currentThread().isInterrupted());
+            } catch (Throwable ex) {
+                failure.set(ex);
+            }
+        }, "bulkhead-filter-interrupted-waiter");
+        waiter.start();
+
+        awaitTrue("the waiter to queue", () -> bulkhead.snapshot().waiting() == 1);
+        waiter.interrupt();
+        waiter.join(5_000L);
+
+        assertThat(waiter.isAlive()).isFalse();
+        assertThat(failure.get()).isNull();
+        assertThat(ran).isFalse();
+        assertThat(interruptFlag).isTrue();
+        assertThat(responses.get().getStatus()).isEqualTo(429);
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        assertThat(snapshot.active()).isEqualTo(1);
+        assertThat(snapshot.available()).isZero();
+        assertThat(snapshot.waiting()).isZero();
+        assertThat(snapshot.admittedTotal()).isEqualTo(1);
+        assertThat(snapshot.rejectedTotal()).isEqualTo(1);
+
+        holder.release();
+        assertThat(bulkhead.snapshot().active()).isZero();
+    }
+
+    @Test
+    @DisplayName("a disabled bulkhead passes every request without touching the counters")
+    void disabledBulkheadPassesEveryRequest() throws Exception {
+        BulkheadProperties properties = properties(false, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+        for (int i = 0; i < 3; i++) {
+            AtomicBoolean ran = new AtomicBoolean();
+            filter.doFilter(request(UTILS_PATH), new MockHttpServletResponse(),
+                    ((req, res) -> ran.set(true)));
+            assertThat(ran).isTrue();
+        }
+
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        assertThat(snapshot.enabled()).isFalse();
+        assertThat(snapshot.active()).isZero();
+        assertThat(snapshot.admittedTotal()).isZero();
+        assertThat(snapshot.rejectedTotal()).isZero();
+    }
+
+    @Test
+    @DisplayName("actuator, docs and the bulkhead status path are not gated")
+    void shouldNotFilterExcludedPaths() throws Exception {
+        BulkheadProperties properties = properties(true, 1, 0L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+        RequestBulkhead.Permit held = bulkhead.tryAdmit().orElseThrow();
+
+        for (String path : List.of("/actuator/health", "/v3/api-docs/swagger-config",
+                "/swagger-ui/index.html", "/api/v1/utils/bulkhead/status")) {
+            AtomicBoolean ran = new AtomicBoolean();
+            MockHttpServletResponse response = new MockHttpServletResponse();
+            filter.doFilter(request(path), response, ((req, res) -> ran.set(true)));
+            assertThat(ran).as("path %s is not gated", path).isTrue();
+            assertThat(response.getStatus()).as("path %s is not rejected", path).isEqualTo(200);
+        }
+
+        assertThat(bulkhead.snapshot().active()).isEqualTo(1);
+        assertThat(bulkhead.snapshot().rejectedTotal()).isZero();
+        held.release();
+    }
+
+    @RestController
+    static class ProbeController {
+
+        private final AtomicInteger calls = new AtomicInteger();
+
+        @GetMapping(UTILS_PATH)
+        public ApiResponse<String> probe() {
+            calls.incrementAndGet();
+            return ApiResponse.success("ok");
+        }
+    }
+}
