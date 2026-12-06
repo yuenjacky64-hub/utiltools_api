@@ -1110,6 +1110,181 @@ class CryptoControllerTest {
         assertThat(replayed.path("result").path("result").asText()).isEqualTo("2NEpo7TZRRrLZSi2U");
     }
 
+    // --- POST /api/v1/utils/crypto/hex (UTILTOOLS-152) ----------------------------------------
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hex - ENCODE Hello World")
+    void hexShouldEncodeHelloWorld() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "Hello World"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("ENCODE"))
+                .andExpect(jsonPath("$.data.result").value("48656C6C6F20576F726C64"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hex - DECODE both hex casings and round-trip Unicode")
+    void hexShouldDecodeBothCasesAsHelloWorld() throws Exception {
+        for (String encoded : new String[] {"48656c6c6f20576f726c64", "48656C6C6F20576F726C64"}) {
+            mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"action\": \"decode\", \"content\": \"" + encoded + "\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.action").value("DECODE"))
+                    .andExpect(jsonPath("$.data.result").value("Hello World"));
+        }
+
+        // Unicode round-trip through the HTTP layer.
+        String unicode = "Gr\u00fc\u00dfe \u65e5\u672c\u8a9e \ud83d\ude80";
+        String encodedBody = mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "content", unicode))))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String encodedHex = objectMapper.readTree(encodedBody).path("data").path("result").asText();
+        assertThat(encodedHex).isEqualTo(encodedHex.toUpperCase(java.util.Locale.ROOT));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "DECODE", "content", encodedHex))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value(unicode));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hex - should return 400 for bad content, bad action and over-cap content")
+    void hexShouldReturnBadRequestForInvalidContent() throws Exception {
+        // Odd length, non-hex characters and byte sequences that are not valid UTF-8 -> 400 BAD_REQUEST.
+        for (String bad : new String[] {"ABC", "4865G6", "48 65", "0x48", "FF", "C3"}) {
+            mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(Map.of("action", "DECODE", "content", bad))))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+        }
+
+        // Blank content and unknown action are rejected by Bean Validation -> 400 VALIDATION_ERROR.
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "   "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "PATCH", "content": "foobar"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // Over-cap (8193) content is rejected before AuditedOperations, so nothing is journalled.
+        String oversized = "a".repeat(8193);
+        int before = journal.list(200, null).size();
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\": \"ENCODE\", \"content\": \"" + oversized + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        assertThat(journal.list(200, null).size()).isEqualTo(before);
+
+        // At-cap (8192) content is accepted.
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "content", "a".repeat(8192)))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").isNotEmpty());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hex - is its own route and leaves sibling crypto routes intact")
+    void hexShouldBeItsOwnRoute() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/base58")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "Hello World!"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("2NEpo7TZRRrLZSi2U"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base64")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "Hello World"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("SGVsbG8gV29ybGQ="));
+
+        Set<String> hexRoutes = handlerMapping.getHandlerMethods().keySet().stream()
+                .map(Object::toString)
+                .filter(pattern -> pattern.contains("/api/v1/utils/crypto/hex"))
+                .collect(Collectors.toSet());
+        assertThat(hexRoutes).containsExactly("{POST [/api/v1/utils/crypto/hex]}");
+
+        List<String> siblings = List.of(
+                "{POST [/api/v1/utils/crypto/hash]}",
+                "{POST [/api/v1/utils/crypto/base64]}",
+                "{POST [/api/v1/utils/crypto/base32]}",
+                "{POST [/api/v1/utils/crypto/base58]}",
+                "{POST [/api/v1/utils/crypto/url]}",
+                "{POST [/api/v1/utils/crypto/url/parse]}",
+                "{POST [/api/v1/utils/crypto/jwt/decode]}",
+                "{GET [/api/v1/utils/crypto/uuid]}",
+                "{GET [/api/v1/utils/crypto/uuid/inspect]}");
+        Set<String> shipped = handlerMapping.getHandlerMethods().keySet().stream()
+                .map(Object::toString)
+                .collect(Collectors.toSet());
+        for (String sibling : siblings) {
+            assertThat(shipped).as("route present: " + sibling).contains(sibling);
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hex - should journal and replay a CRYPTO_HEX entry")
+    void hexShouldJournalAndReplayVerified() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/hex")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "Hello World"}
+                                """))
+                .andExpect(status().isOk());
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HEX)
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.result().path("result").asText()).isEqualTo("48656C6C6F20576F726C64");
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("result").path("result").asText()).isEqualTo("48656C6C6F20576F726C64");
+        // Replay must not append a second journal entry.
+        assertThat(journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HEX)
+                .count()).isEqualTo(1);
+    }
+
     // --- POST /api/v1/utils/crypto/jwt/decode -------------------------------------------------
 
     private static final String JWT_KNOWN_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
