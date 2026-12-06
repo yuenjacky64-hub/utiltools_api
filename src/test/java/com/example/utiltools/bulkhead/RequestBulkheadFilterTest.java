@@ -79,7 +79,7 @@ class RequestBulkheadFilterTest {
 
     @Test
     @DisplayName("two blocked chain bodies hold the only permits and a third request gets 429 BULKHEAD_FULL")
-    void thirdRequestRejectedWhileTwoHoldersActive() throws Exception {
+    void thirdRequestIsRejectedWithBulkheadFullAndChainNeverCalled() throws Exception {
         BulkheadProperties properties = properties(true, 2, 0L);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
         RequestBulkheadFilter filter = filter(bulkhead, properties);
@@ -172,7 +172,7 @@ class RequestBulkheadFilterTest {
 
     @Test
     @DisplayName("a downstream RuntimeException releases the permit and the next request is admitted")
-    void downstreamExceptionReleasesPermit() throws Exception {
+    void downstreamRuntimeExceptionReleasesPermitAndNextRequestIsAdmitted() throws Exception {
         BulkheadProperties properties = properties(true, 1, 0L);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
         RequestBulkheadFilter filter = filter(bulkhead, properties);
@@ -240,7 +240,7 @@ class RequestBulkheadFilterTest {
 
     @Test
     @DisplayName("an async request keeps its permit until AsyncContext.complete()")
-    void asyncRequestHoldsPermitUntilComplete() throws Exception {
+    void asyncCompletionReleasesPermitExactlyOnce() throws Exception {
         BulkheadProperties properties = properties(true, 1, 0L);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
         RequestBulkheadFilter filter = filter(bulkhead, properties);
@@ -344,7 +344,7 @@ class RequestBulkheadFilterTest {
 
     @Test
     @DisplayName("a bounded wait is admitted as soon as a permit is released")
-    void boundedWaitAdmitsWaiterWhenPermitReleased() throws Exception {
+    void waiterIsAdmittedWhenPermitIsReleasedAndInterruptLeavesNoPermit() throws Exception {
         BulkheadProperties properties = properties(true, 1, 5_000L);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
         RequestBulkheadFilter filter = filter(bulkhead, properties);

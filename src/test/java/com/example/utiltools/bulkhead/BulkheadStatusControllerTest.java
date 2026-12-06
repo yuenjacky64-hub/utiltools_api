@@ -55,7 +55,7 @@ class BulkheadStatusControllerTest {
 
     @Test
     @DisplayName("status stays 200 and accurate while every permit is held")
-    void statusWorksWhileSaturated() throws Exception {
+    void statusReportsSaturationWhileAllPermitsAreHeldWithoutMutatingCounters() throws Exception {
         BulkheadProperties properties = new BulkheadProperties(true, 2, 0L);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
 

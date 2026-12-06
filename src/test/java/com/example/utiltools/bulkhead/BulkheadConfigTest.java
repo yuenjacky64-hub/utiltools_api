@@ -29,7 +29,7 @@ class BulkheadConfigTest {
 
     @Test
     @DisplayName("exactly one registration exists for /api/v1/utils/* after the rate-limit filter")
-    void filterRegisteredOnceAfterRateLimit() {
+    void filterRegisteredOnceForUtilsPathsAfterRateLimitAndBeforeSpringMvc() {
         FilterRegistrationBean<?> registration =
                 context.getBean("requestBulkheadFilter", FilterRegistrationBean.class);
 

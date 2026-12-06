@@ -74,7 +74,7 @@ class RequestBulkheadTest {
 
     @Test
     @DisplayName("Permit.release() is idempotent and never raises available above maxConcurrent")
-    void releaseIsIdempotent() {
+    void permitReleaseIsIdempotentAndCountersMoveOnce() {
         RequestBulkhead bulkhead = new RequestBulkhead(properties(2, 0L));
 
         RequestBulkhead.Permit first = bulkhead.tryAdmit().orElseThrow();
