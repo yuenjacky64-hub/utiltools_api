@@ -1520,6 +1520,10 @@ class CryptoControllerTest {
     void shouldRejectInvalidChecksumRequests() throws Exception {
         // Blank content, malformed algorithm and a missing algorithm all fail Bean Validation, so no
         // CRYPTO_CHECKSUM entry is journalled for the rejected calls.
+        long before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_CHECKSUM)
+                .count();
+
         for (String payload : List.of(
                 "{\"algorithm\": \"CRC32\", \"content\": \"   \"}",
                 "{\"algorithm\": \"CRC32\", \"content\": \"\"}",
@@ -1533,10 +1537,6 @@ class CryptoControllerTest {
                     .andExpect(jsonPath("$.success").value(false))
                     .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
         }
-
-        long before = journal.list(200, null).stream()
-                .filter(e -> e.operation() == OperationType.CRYPTO_CHECKSUM)
-                .count();
 
         // Over-cap (8193) content is rejected before AuditedOperations runs.
         mockMvc.perform(post("/api/v1/utils/crypto/checksum")
