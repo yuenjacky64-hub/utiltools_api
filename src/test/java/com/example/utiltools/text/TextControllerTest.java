@@ -1819,4 +1819,160 @@ class TextControllerTest {
         assertThat(after.result()).isEqualTo(before.result());
         assertThat(journal.size()).isEqualTo(sizeBefore);
     }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/wrap - wraps into fixed-width lines in the standard envelope (DOD-01)")
+    void shouldWrapTextIntoFixedWidthLines() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "the quick brown fox jumps over the lazy dog", "maxLineLength": 11}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Text wrapped successfully"))
+                .andExpect(jsonPath("$.data.result")
+                        .value("the quick\nbrown fox\njumps over\nthe lazy\ndog"))
+                .andExpect(jsonPath("$.data.lineCount").value(5))
+                .andExpect(jsonPath("$.data.longestLineLength").value(10))
+                .andExpect(jsonPath("$.data.changed").value(true))
+                .andExpect(jsonPath("$.data.length").value(43));
+
+        // breakLongWords=true keeps every line inside the budget, code points included.
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "ab abcdefg", "maxLineLength": 4, "breakLongWords": true}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("ab\nabcd\nefg"))
+                .andExpect(jsonPath("$.data.lineCount").value(3))
+                .andExpect(jsonPath("$.data.longestLineLength").value(4));
+
+        // breakLongWords=false leaves the overlong word whole on its own line.
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "ab abcdefg", "maxLineLength": 4, "breakLongWords": false}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("ab\nabcdefg"))
+                .andExpect(jsonPath("$.data.longestLineLength").value(7));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/wrap - blank text and out-of-range widths return 400 VALIDATION_ERROR (DOD-03)")
+    void shouldRejectInvalidWrapRequestWith400ValidationError() throws Exception {
+        int entriesBefore = journal.size();
+
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "   ", "maxLineLength": 10}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text is required")));
+
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "abc"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("maxLineLength is required")));
+
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "abc", "maxLineLength": 0}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("maxLineLength must be at least 1")));
+
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "abc", "maxLineLength": 1000001}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("maxLineLength must be at most 1000000")));
+
+        // text is also bounded in code points, not chars.
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                java.util.Map.of("text", "a".repeat(1_000_001), "maxLineLength", 10))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 code points")));
+
+        // A rejected request never reaches the service, so it journals nothing.
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/wrap - an oversized wrapped result returns 400 BAD_REQUEST (DOD-03)")
+    void shouldRejectOversizedWrappedResultWith400BadRequest() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(java.util.Map.of(
+                                "text", "a".repeat(500_001), "maxLineLength", 1, "breakLongWords", true))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("wrapped result exceeds 1000000 characters")));
+
+        // The failure is journalled as FAILED, like every other service-side rejection.
+        mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_WRAP"))
+                .andExpect(jsonPath("$.data[0].state").value("FAILED"))
+                .andExpect(jsonPath("$.data[0].errorCode").value("BAD_REQUEST"));
+    }
+
+    @Test
+    @DisplayName("a wrap call is journalled as TEXT_WRAP and replays as VERIFIED without a new entry (DOD-04)")
+    void shouldJournalAndReplayTextWrap() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "alpha  beta gamma", "maxLineLength": 10, "breakLongWords": true}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("alpha beta\ngamma"));
+
+        MvcResult entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_WRAP"))
+                .andExpect(jsonPath("$.data[0].state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data[0].result.result").value("alpha beta\ngamma"))
+                .andReturn();
+
+        JsonNode entry = objectMapper.readTree(entries.getResponse().getContentAsString()).get("data").get(0);
+        String id = entry.get("id").asText();
+        AuditEntry before = journal.find(id).orElseThrow();
+        int entriesBefore = journal.size();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("TEXT_WRAP"))
+                .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.result.result").value("alpha beta\ngamma"))
+                .andExpect(jsonPath("$.data.result.lineCount").value(2))
+                .andExpect(jsonPath("$.data.result.longestLineLength").value(10))
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.replay.detail").value("results match"));
+
+        AuditEntry after = journal.find(id).orElseThrow();
+        assertThat(after.operation()).isEqualTo(OperationType.TEXT_WRAP);
+        assertThat(OperationType.TEXT_WRAP.isDeterministic()).isTrue();
+        assertThat(after.completedAt()).isEqualTo(before.completedAt());
+        assertThat(after.result()).isEqualTo(before.result());
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
 }
