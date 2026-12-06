@@ -3,6 +3,8 @@ package com.example.utiltools.datetime.service;
 import com.example.utiltools.datetime.dto.CurrentTimeResponse;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysRequest;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysResponse;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenRequest;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenResponse;
 import com.example.utiltools.datetime.dto.DateTimeConvertRequest;
 import com.example.utiltools.datetime.dto.DateTimeConvertResponse;
 import com.example.utiltools.datetime.dto.DateTimeCronRequest;
@@ -309,6 +311,70 @@ public class DateTimeService {
                 weekendSkips,
                 holidaySkips
         );
+    }
+
+    /**
+     * Counts calendar, business, weekend and holiday days over a {@code startDate..endDate} range,
+     * reusing the weekend and holiday rules of {@link #businessDays(DateTimeBusinessDaysRequest)}:
+     * Saturdays and Sundays are weekends, and a caller-supplied holiday only counts when it falls on a
+     * weekday, so a weekend holiday is never double-counted.
+     *
+     * <p>{@code endDate} before {@code startDate} is rejected. When {@code inclusive} is absent it means
+     * {@code true}, so both endpoints are counted and a same-day range is one calendar day; with
+     * {@code inclusive=false} the end date is excluded and an exclusive same-day range is a legal
+     * zero-day span. The span is bounded at {@code 40000} counted days and holidays at 366 entries.
+     * The method is a pure function of its request: no clock, no zone and no mutable state, so a
+     * journalled call replays deterministically.</p>
+     */
+    public DateTimeBusinessDaysBetweenResponse businessDaysBetween(DateTimeBusinessDaysBetweenRequest request) {
+        LocalDate start = parseBusinessDaysBetweenDate("startDate", request.startDate());
+        LocalDate end = parseBusinessDaysBetweenDate("endDate", request.endDate());
+        if (end.isBefore(start)) {
+            throw new IllegalArgumentException("endDate must not be before startDate");
+        }
+
+        boolean inclusive = request.inclusive() == null || request.inclusive();
+        long calendarDays = ChronoUnit.DAYS.between(start, end) + (inclusive ? 1L : 0L);
+        if (calendarDays > MAX_SCAN_DAYS) {
+            throw new IllegalArgumentException("date span must not exceed " + MAX_SCAN_DAYS + " days");
+        }
+
+        Set<LocalDate> holidayDates = parseHolidays(request.holidays());
+        LocalDate last = inclusive ? end : end.minusDays(1);
+        long weekendDays = 0;
+        long holidayDays = 0;
+        for (LocalDate date = start; !date.isAfter(last); date = date.plusDays(1)) {
+            DayOfWeek dayOfWeek = date.getDayOfWeek();
+            if (dayOfWeek == DayOfWeek.SATURDAY || dayOfWeek == DayOfWeek.SUNDAY) {
+                weekendDays++;
+            } else if (holidayDates.contains(date)) {
+                holidayDays++;
+            }
+        }
+
+        return new DateTimeBusinessDaysBetweenResponse(
+                request.startDate(),
+                request.endDate(),
+                inclusive,
+                calendarDays,
+                calendarDays - weekendDays - holidayDays,
+                weekendDays,
+                holidayDays
+        );
+    }
+
+    /**
+     * Parses an untrusted business-days-between boundary as an ISO local date, mapping every rejection to
+     * {@link IllegalArgumentException} so it surfaces as a 400, never a 500.
+     */
+    private LocalDate parseBusinessDaysBetweenDate(String field, String value) {
+        String trimmed = value == null ? "" : value.trim();
+        try {
+            return LocalDate.parse(trimmed);
+        } catch (DateTimeException e) {
+            throw new IllegalArgumentException("Invalid " + field + ": " + abbreviate(trimmed)
+                    + ". Expected ISO-8601 local date (yyyy-MM-dd)", e);
+        }
     }
 
     /**

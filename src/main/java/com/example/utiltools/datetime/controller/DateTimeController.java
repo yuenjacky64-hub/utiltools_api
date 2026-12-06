@@ -3,6 +3,8 @@ package com.example.utiltools.datetime.controller;
 import com.example.utiltools.audit.service.AuditedOperations;
 import com.example.utiltools.common.ApiResponse;
 import com.example.utiltools.datetime.dto.CurrentTimeResponse;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenRequest;
+import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenResponse;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysRequest;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysResponse;
 import com.example.utiltools.datetime.dto.DateTimeConvertRequest;
@@ -86,6 +88,21 @@ public class DateTimeController {
             @Valid @RequestBody DateTimeBusinessDaysRequest request) {
         return ResponseEntity.ok(ApiResponse.success(
                 auditedOperations.businessDays(request), "Business days calculated successfully"));
+    }
+
+    @PostMapping("/business-days/between")
+    @Operation(summary = "Count calendar, business, weekend and holiday days between two ISO dates",
+            description = "Counts every date in the inclusive-or-exclusive startDate..endDate range and "
+                    + "reports calendarDays, businessDays, weekendDays and holidayDays. Weekend and holiday "
+                    + "rules are those of /datetime/business-days: Saturdays and Sundays are weekends, and a "
+                    + "caller-supplied holiday counts only when it falls on a weekday, so a weekend holiday is "
+                    + "never double-counted. inclusive defaults to true; holidays is bounded at 366 entries, "
+                    + "the span at 40000 days, and a reversed range, malformed date or blank holiday entry is "
+                    + "a 400 BAD_REQUEST. Journalled as DATETIME_BUSINESS_DAYS_BETWEEN and replayable.")
+    public ApiResponse<DateTimeBusinessDaysBetweenResponse> businessDaysBetween(
+            @Valid @RequestBody DateTimeBusinessDaysBetweenRequest request) {
+        DateTimeBusinessDaysBetweenResponse result = auditedOperations.businessDaysBetween(request);
+        return ApiResponse.success(result, "Business days between dates calculated successfully");
     }
 
     @PostMapping("/range")

@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-990%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1030%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -68,7 +68,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 990 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1030 unit and integration tests)
 
 ---
 
@@ -144,6 +144,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/datetime/shift` | Add or subtract a duration in a target IANA timezone (DST- and month-end-aware) |
 | `POST` | `/api/v1/utils/datetime/duration` | Parse an ISO-8601 duration into components and total seconds, or format signed seconds/nanos back to canonical ISO-8601 text |
 | `POST` | `/api/v1/utils/datetime/business-days` | Add or subtract a signed number of business days in a target IANA timezone, skipping weekends and an optional ISO `yyyy-MM-dd` holiday list (DST wall-clock preserving) |
+| `POST` | `/api/v1/utils/datetime/business-days/between` | Count `calendarDays`, `businessDays`, `weekendDays` and `holidayDays` over a `startDate`..`endDate` ISO range (`inclusive` defaults to `true`) using the `/datetime/business-days` rules — Saturdays and Sundays are weekends, and a holiday counts only when it falls on a weekday, so a weekend holiday is never double-counted; `businessDays = calendarDays - weekendDays - holidayDays`, holidays are deduped (max 366), the span is bounded at 40,000 days and a reversed range, malformed date or blank holiday entry is a `400 BAD_REQUEST`; journalled as `DATETIME_BUSINESS_DAYS_BETWEEN` |
 | `POST` | `/api/v1/utils/datetime/range` | Enumerate a bounded, ordered list of `yyyy-MM-dd` dates between two dates with a `DAYS`/`WEEKS`/`MONTHS`/`YEARS` unit, positive `step` (1–1000) and inclusive/exclusive end (max 1000 points) |
 | `POST` | `/api/v1/utils/datetime/overlap` | Report whether two half-open intervals `[startA, endA)` and `[startB, endB)` overlap and by how much: `overlap`, UTC `overlapStart`/`overlapEnd` (null when disjoint) and `overlapMillis` (0 when disjoint); bounds use the same auto-detect grammar as `diff` |
 | `POST` | `/api/v1/utils/datetime/cron/next` | Expand a cron expression (5-field, 6-field with seconds, or a Spring `@` macro such as `@daily`) into exactly `count` (1–100, default 5) occurrences strictly after `from` in the requested IANA `timeZone` (default UTC); each run carries its UTC ISO instant, ISO-offset local date-time and `epochMillis`, ordered and DST-aware |
@@ -182,6 +183,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/text/html-entities` | `ENCODE` a string for safe HTML embedding (`&`, `<`, `>`, `"`, `'`) or `DECODE` the five named entities plus decimal/hex numeric references, reporting `changed` and code-point `length` |
 | `POST` | `/api/v1/utils/text/word-frequency` | Count `totalWords`, `distinctWords` and a bounded `topWords` list (`limit` defaults to `10`, `caseSensitive` defaults to `false`, optional `ignoreWords`) in deterministic count-desc/word-asc order, journalled as `TEXT_WORD_FREQUENCY` |
 | `POST` | `/api/v1/utils/text/similarity` | Compare two texts (`left`, `right`) with a code-point-aware Levenshtein distance (two-row DP), reporting `distance`, `maxLength`, `similarity` (`1 - distance/maxLength` rounded to 6 decimals), `identical` and the effective `caseSensitive` flag (defaults to `false`, folded with `Locale.ROOT`, so `Hello`/`hello` is identical); either input over 2000 code points is rejected with `400 BAD_REQUEST` before any matrix allocation, and the call is journalled as `TEXT_SIMILARITY`; the optional `tokenizer` (`letter` — the default, the project's `Character.isLetterOrDigit` run tokenizer whose runs are joined by one space — `digit`, `alphanum`, `whitespace` or `regex` with a `pattern` of 1..512 characters for the `regex` scheme only — a longer `pattern` with `tokenizer=regex` is a `400 VALIDATION_ERROR` from bean validation and is not journalled, while a `pattern` sent with any other tokenizer is ignored whatever its length) selects which tokens are compared, and the stored `tokenizer`/`pattern` are re-applied on replay |
+| `POST` | `/api/v1/utils/text/diff` | Report the token-level diff of `left` and `right`: `added` and `removed` `TextDiffDetail` lists (token plus half-open code-point span) and a `changed` map keyed by `path` (`line[L].token[T]`), with `summary`, `identical` and the effective `caseSensitive` flag; tokens come from the same `tokenizer` schemes as `similarity` (`letter` by default, `digit`, `alphanum`, `whitespace` or `regex` with an optional `pattern` of at most 512 characters and an optional `timeoutMs` that can only tighten the regex budget), each side is bounded at 2000 code points, the token-pair matrix at 1000000 cells and the reported changes at 1000, and the call is journalled as `TEXT_DIFF` |
 | `POST` | `/api/v1/utils/jobs/hash` | Submit a bounded async batch-hash job; `202` with a job id, idempotent via `idempotencyKey` |
 | `GET` | `/api/v1/utils/jobs/{jobId}` | Poll job status: `QUEUED` / `RUNNING` / `CANCELLING` / `COMPLETED` / `FAILED` / `CANCELLED` |
 | `DELETE` | `/api/v1/utils/jobs/{jobId}` | Cancel a job: `QUEUED` → `CANCELLED` immediately, `RUNNING` → `CANCELLING` (`200`, idempotent, the worker stops at its next checkpoint); `409` `JOB_CANCELLATION_CONFLICT` for `COMPLETED`/`FAILED` |
@@ -1651,13 +1653,14 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All thirty-five journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
-`datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/range`, `datetime/overlap`,
-`datetime/cron-next`, `crypto/hash`,
+All thirty-eight journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+`datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
+`datetime/overlap`, `datetime/cron-next`, `crypto/hash`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
-`text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity` — are recorded in a **bounded
+`text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
+`text/diff` — are recorded in a **bounded
 in-memory journal** so a failed
 hash, JSON query, datetime conversion or text operation leaves a trace of what actually executed, and a retry
 can be verified against the original outcome without ever mutating the original entry.

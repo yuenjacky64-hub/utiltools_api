@@ -931,6 +931,249 @@ class DateTimeControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - should count an inclusive 2026-01-01..2026-01-07 range")
+    void shouldCountBusinessDaysBetweenInclusiveWeek() throws Exception {
+        String body = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2026-01-07"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Business days between dates calculated successfully"))
+                .andExpect(jsonPath("$.data.startDate").value("2026-01-01"))
+                .andExpect(jsonPath("$.data.endDate").value("2026-01-07"))
+                .andExpect(jsonPath("$.data.inclusive").value(true))
+                .andExpect(jsonPath("$.data.calendarDays").value(7))
+                .andExpect(jsonPath("$.data.businessDays").value(5))
+                .andExpect(jsonPath("$.data.weekendDays").value(2))
+                .andExpect(jsonPath("$.data.holidayDays").value(0));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - should count a weekday holiday but not a weekend holiday")
+    void shouldCountBusinessDaysBetweenHolidays() throws Exception {
+        String weekdayHoliday = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2026-01-07",
+                    "holidays": ["2026-01-05"]
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(weekdayHoliday))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.calendarDays").value(7))
+                .andExpect(jsonPath("$.data.businessDays").value(4))
+                .andExpect(jsonPath("$.data.weekendDays").value(2))
+                .andExpect(jsonPath("$.data.holidayDays").value(1));
+
+        String weekendHoliday = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2026-01-07",
+                    "inclusive": true,
+                    "holidays": ["2026-01-03"]
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(weekendHoliday))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.businessDays").value(5))
+                .andExpect(jsonPath("$.data.weekendDays").value(2))
+                .andExpect(jsonPath("$.data.holidayDays").value(0));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - should honour inclusive=false and same-day ranges")
+    void shouldCountBusinessDaysBetweenExclusiveAndSameDay() throws Exception {
+        String exclusive = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2026-01-07",
+                    "inclusive": false
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(exclusive))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.inclusive").value(false))
+                .andExpect(jsonPath("$.data.calendarDays").value(6))
+                .andExpect(jsonPath("$.data.businessDays").value(4))
+                .andExpect(jsonPath("$.data.weekendDays").value(2))
+                .andExpect(jsonPath("$.data.holidayDays").value(0));
+
+        String sameDay = """
+                {
+                    "startDate": "2026-01-05",
+                    "endDate": "2026-01-05"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(sameDay))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.calendarDays").value(1))
+                .andExpect(jsonPath("$.data.businessDays").value(1))
+                .andExpect(jsonPath("$.data.weekendDays").value(0))
+                .andExpect(jsonPath("$.data.holidayDays").value(0));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - should reject a reversed range and an impossible date")
+    void shouldRejectInvalidBusinessDaysBetweenRanges() throws Exception {
+        String reversed = """
+                {
+                    "startDate": "2026-01-07",
+                    "endDate": "2026-01-01"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(reversed))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value("endDate must not be before startDate"));
+
+        String impossibleDate = """
+                {
+                    "startDate": "2026-02-30",
+                    "endDate": "2026-03-01"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(impossibleDate))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(startsWith("Invalid startDate: 2026-02-30")));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - should reject a malformed date and a span above 40000 days")
+    void shouldRejectMalformedDateAndOversizedSpan() throws Exception {
+        String malformed = """
+                {
+                    "startDate": "01/01/2026",
+                    "endDate": "2026-01-07"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(malformed))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("startDate must be yyyy-MM-dd"));
+
+        String oversizedSpan = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2135-07-09"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversizedSpan))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value("date span must not exceed 40000 days"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - should reject more than 366 holidays")
+    void shouldRejectTooManyBusinessDaysBetweenHolidays() throws Exception {
+        StringBuilder holidays = new StringBuilder();
+        for (int i = 0; i < 367; i++) {
+            if (i > 0) {
+                holidays.append(',');
+            }
+            holidays.append("\"2026-01-05\"");
+        }
+        String body = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2026-01-07",
+                    "holidays": [%s]
+                }
+                """.formatted(holidays);
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("holidays must contain at most 366 entries"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days/between - is journalled as DATETIME_BUSINESS_DAYS_BETWEEN and replays identically")
+    void shouldJournalAndReplayBusinessDaysBetween() throws Exception {
+        String body = """
+                {
+                    "startDate": "2026-01-01",
+                    "endDate": "2026-01-07",
+                    "holidays": ["2026-01-05"]
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days/between")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.businessDays").value(4))
+                .andExpect(jsonPath("$.data.holidayDays").value(1));
+
+        MvcResult entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("DATETIME_BUSINESS_DAYS_BETWEEN"))
+                .andExpect(jsonPath("$.data[0].state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data[0].result.businessDays").value(4))
+                .andReturn();
+
+        JsonNode entry = objectMapper.readTree(entries.getResponse().getContentAsString()).get("data").get(0);
+        String id = entry.get("id").asText();
+        JsonNode storedResult = entry.get("result");
+        AuditEntry before = auditJournal.find(id).orElseThrow();
+        Instant completedAt = before.completedAt();
+        assertThat(OperationType.DATETIME_BUSINESS_DAYS_BETWEEN.isDeterministic()).isTrue();
+        assertThat(before.replayable()).isTrue();
+
+        MvcResult replay = mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("DATETIME_BUSINESS_DAYS_BETWEEN"))
+                .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.replay.detail").value("results match"))
+                .andReturn();
+
+        JsonNode replayedResult = objectMapper.readTree(replay.getResponse().getContentAsString())
+                .get("data").get("result");
+        assertThat(replayedResult).isEqualTo(storedResult);
+
+        AuditEntry after = auditJournal.find(id).orElseThrow();
+        assertThat(after.operation()).isEqualTo(OperationType.DATETIME_BUSINESS_DAYS_BETWEEN);
+        assertThat(after.completedAt()).isEqualTo(completedAt);
+        assertThat(after.result()).isEqualTo(before.result());
+    }
+
+    @Test
     @DisplayName("GET /api/v1/utils/datetime/week - should return the ISO week of 2024-12-30")
     void shouldReturnIsoWeek() throws Exception {
         mockMvc.perform(get("/api/v1/utils/datetime/week")
