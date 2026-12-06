@@ -4,12 +4,28 @@ package com.example.utiltools.audit.model;
  * Outcome of replaying a stored request against the live service.
  *
  * <p>{@code IN_PROGRESS} is a claim: exactly one replier owns the entry while it has a live lease.
- * The only legal replay transitions are {@code IN_PROGRESS -> VERIFIED}, {@code IN_PROGRESS ->
- * MISMATCH} and {@code IN_PROGRESS -> FAILED}; the terminal states are never left.
+ * The only legal replay transitions are:</p>
+ *
+ * <ul>
+ *   <li>{@code IN_PROGRESS -> VERIFIED}, {@code IN_PROGRESS -> MISMATCH} and {@code
+ *       IN_PROGRESS -> FAILED} — written by the owning replay through {@code completeReplay};</li>
+ *   <li>{@code IN_PROGRESS -> FAILED} — written by the lease reaper when a claim lease expires
+ *       ({@code applyDecision});</li>
+ *   <li>{@code IN_PROGRESS -> ABORTED} — written by the operator abort
+ *       ({@code AuditJournalService.abortReplay}).</li>
+ * </ul>
+ *
+ * <p>{@code ABORTED} is terminal for that claim only: it never changes the entry's {@link
+ * JournalState} (the entry stays {@code SUCCEEDED}), it is ignored by the reaper's classify/reap
+ * path, and the entry remains eligible for a later replay under a fresh claim. A later claim moves
+ * the record back to {@code IN_PROGRESS}; the terminal replay outcomes themselves are never left
+ * except by a new claim.</p>
  */
 public enum ReplayState {
     IN_PROGRESS,
     VERIFIED,
     MISMATCH,
-    FAILED
+    FAILED,
+    /** Operator-cancelled claim: terminal for that claim, entry state untouched, still replayable. */
+    ABORTED
 }

@@ -11,10 +11,15 @@ import java.time.Instant;
  *
  * <p>The token is deliberately kept out of the journal entry and out of the {@code ownerToken}
  * serialization surface: it is never stored in an {@link AuditEntry}, never written by
- * {@code list}/{@code find}, and never returned by a controller.
+ * {@code list}/{@code find}, and never returned by a controller.</p>
+ *
+ * <p>{@code claimId} is the non-secret generation fence of the same claim, mirrored from the
+ * {@code IN_PROGRESS} replay record so a caller (and a test) can present it to {@link
+ * AuditJournalService#abortReplay} without ever handling the owner token.</p>
  */
 public record ReplayClaim(
         AuditEntry entry,
         String ownerToken,
-        Instant leaseExpiresAt
+        Instant leaseExpiresAt,
+        String claimId
 ) {}
