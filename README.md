@@ -157,7 +157,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base58` | Encode or decode Bitcoin-alphabet Base58 strings (leading-zero preserving) |
 | `POST` | `/api/v1/utils/crypto/hex` | Encode UTF-8 text to uppercase RFC 4648 hex or decode strict hex back to UTF-8 (content capped at 8192 characters) |
-| `POST` | `/api/v1/utils/crypto/url` | Percent-encode or decode a URL component, path segment list or form value (`COMPONENT`, `PATH`, `FORM`) |
+| `POST` | `/api/v1/utils/crypto/url` | Percent-encode or decode a URL component, path segment list or form value (`COMPONENT`, `PATH`, `FORM`); content capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/url/parse` | Decompose a URL into `scheme`, `userInfo`, `host`, `port`, `path`, raw `query`, `fragment` and an ordered, duplicate-preserving list of decoded query `parameters` (absent components are `null`) |
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
@@ -935,8 +935,15 @@ same `ApiResponse` envelope, same validation, same replay guarantees, no client-
 | Field | Required | Values |
 | :--- | :--- | :--- |
 | `action` | yes | `ENCODE` \| `DECODE` (case-insensitive) |
-| `content` | yes | non-blank text |
+| `content` | yes | non-blank text, at most 8192 characters |
 | `mode` | no, default `COMPONENT` | `COMPONENT` \| `PATH` \| `FORM` (case-insensitive) |
+
+`content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`, checked before the
+request is journalled, so an oversized call records no audit entry) and re-checked by the service guard
+(`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. The same cap applies to
+`/api/v1/utils/crypto/base64`, `/base32`, `/base58`, `/hex` and `/url/parse`, so every crypto codec shares one
+documented posture. The bound matters most here because percent-encoding expands every UTF-8 byte to as much
+as three characters (`%XX`).
 
 Only UTF-8 is supported, and the transformation is pure: byte-for-byte percent-encoding with uppercase hex,
 nothing locale- or clock-dependent.
