@@ -56,6 +56,8 @@ public record MaintenancePassesResponse(
             Instant lastTimeoutAt,
             /** Whether a timed-out body for this pass is still alive and blocks new attempts. */
             boolean overrunning,
+            /** Identifier of that abandoned attempt ({@code passName-sequence}); null when none. */
+            String abandonedAttemptId,
             /** Ticks refused before admission because of {@link #overrunning()} or the attempt cap. */
             long overruns,
             /** Accepted {@code POST /passes/{pass}/reset} transitions for this pass. */
@@ -65,7 +67,11 @@ public record MaintenancePassesResponse(
             /** Ticks refused by the process-wide operator gate; a reset never moves it. */
             long suspended,
             /** When the last tick was refused by the gate, or {@code null} if never. */
-            Instant lastSuspendedAt
+            Instant lastSuspendedAt,
+            /** Accepted {@code POST /passes/{pass}/detach} releases for this pass. */
+            long detaches,
+            /** When the last detach was accepted, or {@code null} if never. */
+            Instant lastDetachAt
     ) {
     }
 

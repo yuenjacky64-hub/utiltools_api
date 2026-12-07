@@ -25,6 +25,7 @@ public enum OperationType {
     CRYPTO_IDN(true),
     CRYPTO_JWT_DECODE(true),
     CRYPTO_UUID(false),
+    CRYPTO_UUID_V5(true),
     // A TOTP step is wall-clock dependent (the default timestamp comes from the service clock), so a
     // journalled entry can never be replayed as if it were the same live evaluation.
     CRYPTO_TOTP(false),

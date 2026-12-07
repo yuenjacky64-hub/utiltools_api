@@ -15,6 +15,9 @@ package com.example.utiltools.contact;
  * {@code maxActiveSubmissionsPerClient} is the effective
  * {@code utiltools.contact.max-active-submissions-per-client} per-client admission quota (REQ-05),
  * readable next to the counts it bounds without any submission, counter or journal row changing.
+ * {@code purgedCount} is the tombstone count of the purge log (REQ-05), read from the same registry
+ * snapshot, so the operator can reconcile the {@code DEAD_LETTERED} and purged populations: a
+ * quarantine that was purged is counted here instead of in {@code deadLetteredCount}.
  *
  * <p>The body is counts only: no submission id, name, email, message, attempt or lease deadline is
  * carried here and no journal entry is opened for it, so the projection cannot widen the exposure
@@ -27,5 +30,6 @@ public record ContactQuarantineStatusResponse(
         int pendingCount,
         int pendingDispatchGate,
         int retainedSubmissionCount,
-        int maxActiveSubmissionsPerClient) {
+        int maxActiveSubmissionsPerClient,
+        int purgedCount) {
 }

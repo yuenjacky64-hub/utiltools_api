@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV5Request;
+import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlQueryParameter;
@@ -131,6 +133,11 @@ public class CryptoService {
     private static final String UUID_VERSION_V4 = "V4";
     private static final String UUID_VERSION_V7 = "V7";
     private static final String UUID_VERSION_V8 = "V8";
+    private static final String UUID_VERSION_V5 = "V5";
+
+    // Mirrors @Size(max = 8192) on UuidV5Request.name: both layers count UTF-16 code units, so the bean
+    // path and the direct service path can never disagree about the bound.
+    private static final int UUID_V5_NAME_MAX_LENGTH = 8192;
 
     private static final long SEQ_BITS = 16;
     private static final long SEQ_MASK = (1L << SEQ_BITS) - 1;
@@ -1166,33 +1173,95 @@ public class CryptoService {
      * <p>Read-only: this method never writes an audit journal entry.
      */
     public UuidInspectResponse inspectUuid(String value) {
-        String raw = value == null ? "" : value.trim();
-        if (raw.isBlank()) {
-            throw new IllegalArgumentException(
-                    "value must be a UUID in canonical (8-4-4-4-12) or compact (32-hex) form");
-        }
-        String compact = raw.replace("-", "").toLowerCase(Locale.ROOT);
-        if (compact.length() != 32
-                || !compact.chars().allMatch(c -> Character.digit(c, 16) >= 0)) {
-            throw new IllegalArgumentException(
-                    "value must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form");
-        }
-        if (raw.indexOf('-') >= 0
-                && !raw.matches("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")) {
-            throw new IllegalArgumentException(
-                    "value must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form");
-        }
-        long mostSignificantBits = Long.parseUnsignedLong(compact, 0, 16, 16);
-        long leastSignificantBits = Long.parseUnsignedLong(compact, 16, 32, 16);
+        UUID uuid = parseFlexibleUuid(value, "value");
+        long mostSignificantBits = uuid.getMostSignificantBits();
+        long leastSignificantBits = uuid.getLeastSignificantBits();
+        String canonical = uuid.toString();
+        String compact = canonical.replace("-", "");
         int version = (int) ((mostSignificantBits >>> 12) & 0xF);
         String variant = uuidVariantName((int) ((leastSignificantBits >>> 60) & 0xF));
         Long unixTimestampMillis = uuidTimestampMillis(mostSignificantBits, version);
-        return new UuidInspectResponse(
-                new UUID(mostSignificantBits, leastSignificantBits).toString(),
-                compact,
-                version,
-                variant,
-                unixTimestampMillis);
+        return new UuidInspectResponse(canonical, compact, version, variant, unixTimestampMillis);
+    }
+
+    /**
+     * Derives a deterministic RFC 9562 UUIDv5 from a namespace UUID and a raw UTF-8 name.
+     *
+     * <p>The namespace is parsed in either the canonical {@code 8-4-4-4-12} or the compact 32-hex form,
+     * case-insensitively, after trimming surrounding whitespace. SHA-1 is fed with the 16 namespace bytes
+     * (big-endian, most-significant half first) followed by the UTF-8 bytes of {@code name} exactly as
+     * received, then the version nibble is forced to {@code 5} and the RFC 4122/9562 variant bits are
+     * applied to the first 16 digest bytes. No clock, no randomness and no locale-dependent formatting is
+     * involved, so the same inputs always produce the same identifier.
+     *
+     * <p>A malformed namespace, a blank name or a name longer than 8192 UTF-16 code units is rejected with
+     * an {@link IllegalArgumentException} before any digest is produced.
+     *
+     * @param request the namespace and name to derive the identifier from
+     * @return the lowercase {@code canonical} form, the 32-hex {@code compact} form and {@code "V5"}
+     */
+    public UuidV5Response generateUuidV5(UuidV5Request request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request must not be null");
+        }
+        UUID namespace = parseFlexibleUuid(request.namespace(), "namespace");
+        String name = request.name();
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("name must not be blank");
+        }
+        if (name.length() > UUID_V5_NAME_MAX_LENGTH) {
+            throw new IllegalArgumentException(
+                    "name must be at most " + UUID_V5_NAME_MAX_LENGTH + " characters");
+        }
+        byte[] digest;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            md.update(ByteBuffer.allocate(16)
+                    .putLong(namespace.getMostSignificantBits())
+                    .putLong(namespace.getLeastSignificantBits())
+                    .array());
+            digest = md.digest(name.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalArgumentException("SHA-1 is not available", e);
+        }
+        digest[6] = (byte) ((digest[6] & 0x0F) | 0x50);   // version nibble -> 5
+        digest[8] = (byte) ((digest[8] & 0x3F) | 0x80);   // RFC 4122/9562 variant bits -> 10xx
+        ByteBuffer uuidBytes = ByteBuffer.wrap(digest, 0, 16);
+        UUID uuid = new UUID(uuidBytes.getLong(), uuidBytes.getLong());
+        String canonical = uuid.toString().toLowerCase(Locale.ROOT);
+        return new UuidV5Response(canonical, canonical.replace("-", ""), UUID_VERSION_V5);
+    }
+
+    /**
+     * Parses a UUID supplied in the canonical {@code 8-4-4-4-12} or compact 32-hex form,
+     * case-insensitively, after trimming surrounding whitespace. Blank input and any string whose hex
+     * digits are not exactly 32 — including misplaced hyphens — are rejected with an
+     * {@link IllegalArgumentException} naming the offending field.
+     *
+     * @param raw       the caller-supplied value, possibly {@code null}
+     * @param fieldName the field name used in the rejection message
+     * @return the parsed UUID
+     */
+    private static UUID parseFlexibleUuid(String raw, String fieldName) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.isBlank()) {
+            throw new IllegalArgumentException(
+                    fieldName + " must be a UUID in canonical (8-4-4-4-12) or compact (32-hex) form");
+        }
+        String compact = trimmed.replace("-", "").toLowerCase(Locale.ROOT);
+        if (compact.length() != 32
+                || !compact.chars().allMatch(c -> Character.digit(c, 16) >= 0)) {
+            throw new IllegalArgumentException(
+                    fieldName + " must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form");
+        }
+        if (trimmed.indexOf('-') >= 0
+                && !trimmed.matches("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")) {
+            throw new IllegalArgumentException(
+                    fieldName + " must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form");
+        }
+        return new UUID(
+                Long.parseUnsignedLong(compact, 0, 16, 16),
+                Long.parseUnsignedLong(compact, 16, 32, 16));
     }
 
     private static Long uuidTimestampMillis(long mostSignificantBits, int version) {

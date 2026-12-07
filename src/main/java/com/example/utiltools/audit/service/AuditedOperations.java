@@ -29,6 +29,8 @@ import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlRequest;
 import com.example.utiltools.crypto.dto.UrlResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV5Request;
+import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import com.example.utiltools.datetime.dto.CurrentTimeResponse;
 import com.example.utiltools.datetime.dto.DateTimeBusinessDaysBetweenRequest;
@@ -249,6 +251,19 @@ public class AuditedOperations {
                 () -> cryptoService.generateUuids(count, compact, version));
     }
 
+    /**
+     * Journals a UUIDv5 derivation as {@link OperationType#CRYPTO_UUID_V5} and returns the derived
+     * identifier. The journalled request carries only the caller-supplied namespace and name, so
+     * {@link #replayInvoke(OperationType, Object)} re-derives byte-identical canonical and compact values
+     * instead of trusting the stored response.
+     */
+    public UuidV5Response uuidV5(UuidV5Request request) {
+        Map<String, Object> journalled = new LinkedHashMap<>();
+        journalled.put("namespace", request.namespace());
+        journalled.put("name", request.name());
+        return record(OperationType.CRYPTO_UUID_V5, journalled, () -> cryptoService.generateUuidV5(request));
+    }
+
     public JwtDecodeResponse jwtDecode(JwtDecodeRequest request) {
         return record(OperationType.CRYPTO_JWT_DECODE, request, () -> cryptoService.jwtDecode(request));
     }
@@ -398,6 +413,10 @@ public class AuditedOperations {
             case CRYPTO_IDN -> cryptoService.idn((IdnRequest) request);
             case CRYPTO_UUID -> cryptoService.generateUuids(intOf(request, "count"), booleanOf(request, "compact"),
                     stringOf(request, "version"));
+            // UUIDv5 is a pure function of the journalled namespace and name: replay re-derives both the
+            // canonical and compact forms, so VERIFIED proves the stored pair is reproducible byte-for-byte.
+            case CRYPTO_UUID_V5 -> cryptoService.generateUuidV5(new UuidV5Request(
+                    stringOf(request, "namespace"), stringOf(request, "name")));
             case CRYPTO_JWT_DECODE -> cryptoService.jwtDecode((JwtDecodeRequest) request);
             // A TOTP step is wall-clock dependent: claimReplay already refuses the non-deterministic
             // operation, and this arm is the defence-in-depth refusal behind it.

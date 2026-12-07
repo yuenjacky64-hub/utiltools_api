@@ -24,7 +24,11 @@ public final class PassResetConflictException extends RuntimeException {
         PROBE_LEASE_LIVE,
         NOT_OPEN,
         FAILURE_COUNT_MISMATCH,
-        ATTEMPT_ALIVE
+        ATTEMPT_ALIVE,
+        /** A detach found no live abandoned attempt to release (UTILTOOLS-178). */
+        NO_ABANDONED_ATTEMPT,
+        /** A detach named an attempt id that is not the live abandoned attempt (UTILTOOLS-178). */
+        ATTEMPT_ID_MISMATCH
     }
 
     private final String pass;
@@ -105,6 +109,24 @@ public final class PassResetConflictException extends RuntimeException {
         String key = bounded(pass);
         return new PassResetConflictException("pass reset refused: " + key + " still has a live attempt",
                 key, actual, actualFailures, 0, Reason.ATTEMPT_ALIVE);
+    }
+
+    /** A detach found no abandoned attempt (or it already exited); nothing was released. */
+    public static PassResetConflictException noAbandonedAttempt(String pass, CircuitState actual,
+                                                                int actualFailures) {
+        String key = bounded(pass);
+        return new PassResetConflictException(
+                "pass detach refused: " + key + " has no abandoned attempt", key, actual,
+                actualFailures, 0, Reason.NO_ABANDONED_ATTEMPT);
+    }
+
+    /** A detach named a token that is not the live abandoned attempt; nothing was released. */
+    public static PassResetConflictException attemptIdMismatch(String pass, CircuitState actual,
+                                                               int actualFailures) {
+        String key = bounded(pass);
+        return new PassResetConflictException(
+                "pass detach refused: " + key + " expected attempt id does not match the live attempt",
+                key, actual, actualFailures, 0, Reason.ATTEMPT_ID_MISMATCH);
     }
 
     /** Bounded echo: at most {@value #MAX_PASS_LENGTH} printable characters. */

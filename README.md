@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1248%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1261%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -27,6 +27,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
   - [6. Contact Submissions (async)](#6-contact-submissions-async)
 - [Rate Limiting](#-rate-limiting)
 - [Maintenance Scheduler](#-maintenance-scheduler)
+- [Circuit Breaker & Resilience (operator)](#-circuit-breaker--resilience-operator)
 - [Operation Journal & Replay Verification](#-operation-journal--replay-verification)
 - [Unified Response & Error Handling](#-unified-response--error-handling)
 - [Interactive API Documentation (Swagger UI)](#-interactive-api-documentation-swagger-ui)
@@ -68,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1248 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1261 unit and integration tests)
 
 ---
 
@@ -166,6 +167,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/totp` | Generate or verify an RFC 6238 time-based one-time password (`GENERATE` / `VERIFY`); Base32 `secret` is the raw HMAC key, `algorithm` is `SHA1` (default), `SHA256` or `SHA512`, `digits` 6..8 (default 6), `periodSeconds` 1..300 (default 30) and `windowSteps` 0..10 (default 1); `400 BAD_REQUEST` for malformed Base32 or code, `400 VALIDATION_ERROR` for out-of-range fields; `secret` is never echoed and is journalled as `***` on a non-replayable `CRYPTO_TOTP` entry |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
+| `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
 | `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col |
 | `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes |
@@ -215,19 +217,23 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated |
 | `GET` | `/api/v1/utils/contact/submissions/{id}` | Fetch one submission snapshot: `QUEUED` / `DISPATCHING` / `DELIVERED` / `FAILED` / `DEAD_LETTERED` / `CANCELLED`; `404` `CONTACT_SUBMISSION_NOT_FOUND` |
 | `GET` | `/api/v1/utils/contact/submissions` | List submission snapshots newest first; optional `limit` (default `20`, clamped to `1..100`) |
-| `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate and the retained count; never redrives, retries, cancels or opens a `CONTACT_SUBMIT` journal entry |
+| `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate, the retained count and the `purgedCount` tombstone count of the same registry snapshot; never redrives, retries, purges, cancels or opens a `CONTACT_SUBMIT` journal entry |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`) or an exhausted attempt budget |
-| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The only exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/purge` | The operator-only removal path for a quarantined row, distinct from `/redrive` (retry) and `DELETE` (pre-dispatch cancel): body `{ "attempt": n }` (`@NotNull`, `@Min(1)`) fences the purge to one generation; `200` with the payload-free `ContactPurgeRecord` tombstone (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`); `400` `VALIDATION_ERROR` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown id and for an already-purged one (no second tombstone); `409` `CONTACT_TRANSITION_CONFLICT` for any live status (`QUEUED`/`DISPATCHING`), a retryable `FAILED`, a terminal `DELIVERED`/`CANCELLED` row or a stale generation. A legal purge releases the submission's idempotency key and quota charge while appending exactly one tombstone that keeps no name, email, message or fingerprint |
+| `GET` | `/api/v1/utils/contact/submissions/purges` | Read-only, payload-free listing of the bounded purge tombstone log newest first (capacity `utiltools.contact.purge-tombstone-capacity`, default `100`); optional `limit` (default `20`, clamped to `1..100`); returns the effective `capacity` plus the retained tombstones (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`) and never mutates the registry or appends a tombstone |
 
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, or the lease has already expired (a dead lease is never revived); journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
-| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
+| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
+| `POST` | `/api/v1/utils/maintenance/passes/{pass}/detach` | The fenced release of a timed-out attempt that ignores interruption: detaches the *named* abandoned attempt (`expectedAttemptId`, `1..64` printable characters, exactly as reported by `GET /passes`) from the pass slot exactly once with a `reason` of `1..200` printable characters (`200` with the updated pass row); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` with `details.reason` `NO_ABANDONED_ATTEMPT` / `ATTEMPT_ID_MISMATCH` and no state change; it is not a circuit transition and writes no audit row |
 | `POST` | `/api/v1/utils/maintenance/suspend` | Operator fence around **all eight** passes: requires a `reason` of `1..200` printable characters (ISO control characters and blank values are `400` `VALIDATION_ERROR`) and returns the generated `suspensionId`, `suspendedAt` and `reason`; from then on every arriving tick is recorded as `SUSPENDED` without invoking a body or touching circuit state, failure counts, probe leases or success/failure counters; a second suspend while a gate is active is `409` `PASS_SUSPENSION_CONFLICT` and changes nothing |
 | `POST` | `/api/v1/utils/maintenance/resume` | The token-fenced release of the gate: requires the exact active `suspensionId`; a missing, blank, oversized or stale token, or a resume with no gate active, is `409` `PASS_SUSPENSION_CONFLICT` and leaves the gate and every pass row byte-identical; resume resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN` stays `OPEN` |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
+| `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header or for a body that cannot be decoded as JSON, `400` `VALIDATION_ERROR` for a decoded body that fails validation, `409` `PASS_RESET_CONFLICT` for a stale failure count, a non-`OPEN` target, an unknown fingerprint or a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
 
@@ -886,6 +892,16 @@ curl "http://localhost:8080/api/v1/utils/crypto/uuid?version=V7&count=2"
 # time-ordered v8
 curl "http://localhost:8080/api/v1/utils/crypto/uuid?version=V8&count=2"
 ```
+
+**Deterministic UUIDv5 (RFC 9562 name-based, SHA-1):**
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/utils/crypto/uuid/v5" \
+  -H "Content-Type: application/json" \
+  -d '{"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"www.example.com"}'
+```
+
+Returns `canonical` `2ed6657d-e927-568b-95e1-2665a8aea6a2`, `compact` `2ed6657de927568b95e12665a8aea6a2` and `version` `V5`; identical inputs always yield the same UUID, and the request is journalled as `CRYPTO_UUID_V5` for byte-identical replay.
 
 **Response (v4 default, `compact=true`):**
 ```json
@@ -1948,10 +1964,10 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All forty-six journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All forty-seven journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `crypto/hash`, `crypto/hmac/verify`,
-`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
+`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
@@ -3522,7 +3538,8 @@ retryable terminal: the automatic scanner and `POST .../retry` can still move it
 original bounded error and `completedAt`, clearing `nextRetryAt`, and closing the attempt's
 `CONTACT_SUBMIT` journal entry **exactly once** with the `CONTACT_DEAD_LETTERED` detail. A
 dead-lettered row is *permanently* failed: `retry()` and `DELETE` are both `409`
-`CONTACT_TRANSITION_CONFLICT`, and only an explicit operator redrive leaves the state.
+`CONTACT_TRANSITION_CONFLICT`, and only an explicit operator action leaves the state - either a
+redrive (retry) or a purge (removal).
 
 Lease expiry reclaims the **worker**, not just the registry row. `ContactDispatcher.dispatch` is
 allowed to block, and the attempt's execution lease (`utiltools.contact.execution-lease-seconds`)
@@ -3557,13 +3574,35 @@ and the next submission is dispatched. The reaper never waits on the call — re
   `CONTACT_SUBMISSION_NOT_FOUND` for unknown ids.
 - `POST .../submissions/{id}/retry` requeues a `FAILED` attempt as `attempt+1`; `409`
   `CONTACT_TRANSITION_CONFLICT` for any illegal transition.
-- `POST .../submissions/{id}/redrive` is the only transition out of `DEAD_LETTERED` (`DEAD_LETTERED` →
+- `POST .../submissions/{id}/redrive` is the *retrying* transition out of `DEAD_LETTERED` (`DEAD_LETTERED` →
   `QUEUED`): it atomically extends `maxAttempts` to the prior `attempt + 1`, re-queues the row as
   `attempt+1` / `DISPATCHING` with a fresh execution lease, and opens a **new** `CONTACT_SUBMIT` journal
   entry, so the attempt that died is audited once and its redrive is audited once. Illegal from
   `FAILED` / `QUEUED` / `DELIVERED` / `CANCELLED` (`409` `CONTACT_TRANSITION_CONFLICT`). Each submission
   carries a redrive count bounded by `utiltools.contact.max-redrives` (default `3`, non-negative);
   once the budget is spent, every further redrive is `409` `CONTACT_TRANSITION_CONFLICT`.
+- `POST .../submissions/{id}/purge` is the operator-only removal path for a quarantined row: it
+  deletes the `DEAD_LETTERED` submission from the registry, releases its `idempotencyIndex` entry (only
+  while that entry still maps to this submission id, so a key re-registered by a newer submission
+  survives), withdraws its lane entry and quota charge, and appends exactly **one** payload-free
+  `ContactPurgeRecord` tombstone. The body is a generation fence - `{"attempt": n}` (`attempt`
+  `@NotNull`, `@Min(1)`) - and both gates are evaluated under the registry lock before the first
+  write: an unknown id is `404` `CONTACT_SUBMISSION_NOT_FOUND`, and a missing or non-positive attempt is
+  `400` `VALIDATION_ERROR` in the MVC layer. Every exit blocked while refused: a `QUEUED` /
+  `DISPATCHING` row (live work), a retryable `FAILED` row, a terminal `DELIVERED` / `CANCELLED` row and
+  a stale generation left behind by a redrive all answer `409` `CONTACT_TRANSITION_CONFLICT` and leave
+  the row, its idempotency mapping and the tombstone log byte-identical. Purge is not a substitute for
+  `/redrive` (which retries the delivery) or `DELETE` (which withdraws a row before dispatch), and a
+  second purge of the same id answers `404` with no second tombstone.
+- The tombstone keeps only what an operator needs to reconcile the removal - `submissionId`, `attempt`,
+  `priorStatus`, `redrives` and `purgedAt` - and holds **no** name, email, message body or payload
+  fingerprint. Tombstones live in a bounded newest-first log
+  (`utiltools.contact.purge-tombstone-capacity`, default `100`) that evicts the oldest record first, so
+  the audit trail can never grow without bound. `GET /api/v1/utils/contact/submissions/purges`
+  (`limit` default `20`, clamped to `1..100`) reads that log back - together with the effective
+  `capacity` - and is a pure read: repeated polling neither mutates the registry nor appends a
+  tombstone. `GET .../submissions/quarantine-status` reports the same snapshot's `purgedCount`, so a
+  `DEAD_LETTERED` row that was purged leaves the quarantine count and shows up in the tombstone log.
 - `POST .../submissions/{id}/heartbeat` renews the execution lease of a live attempt, so a
   legitimately long delivery is not reaped as dead. The body is the caller's generation fence -
   `{"attempt": n}` (`attempt` `@NotNull`, `@Min(1)`) - and the renewal is accepted only for an existing
@@ -3602,6 +3641,7 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.retry-scan-interval-ms` | `1000` | Delay between automatic-retry scan passes; the scanner only ever scans `FAILED` rows, never `DEAD_LETTERED` |
 | `utiltools.contact.max-redrives` | `3` | Per-submission operator redrive budget from `DEAD_LETTERED`. `0` disables redrive entirely; negative values fail startup |
 | `utiltools.contact.max-active-submissions-per-client` | `20` | Per-client ceiling on non-terminal (`QUEUED`/`DISPATCHING`) contact submissions; a caller over it gets `429` `CONTACT_QUOTA_EXCEEDED`; must be positive (startup fails otherwise) |
+| `utiltools.contact.purge-tombstone-capacity` | `100` | Capacity of the newest-first purge tombstone log written by `POST .../submissions/{id}/purge`; the oldest record is evicted first. Must be positive (startup fails otherwise) |
 
 ---
 
@@ -3743,7 +3783,10 @@ a `PassTimeoutException`, so the lane is released and the existing failure thres
 probe lease quarantine the pass instead of letting a hung tick look healthy forever. A body that
 ignores the interrupt stays alive as that pass's single *abandoned* attempt: further ticks for the
 same pass are refused without spawning threads and counted as `overruns`, and at most 8 attempt
-threads can be alive at once. The flag clears as soon as the abandoned body exits, after which
+threads can be alive at once. The flag clears as soon as the abandoned body exits, or — if the body never
+exits — when an operator releases it with
+`POST /api/v1/utils/maintenance/passes/{pass}/detach`, which frees the pass slot and its attempt
+unit exactly once so a fresh body and an audited reset can follow without a restart; either way
 normal closed or half-open recovery proceeds. Attempt threads are daemons, so they never defeat
 `await-termination-seconds` or block JVM exit.
 
@@ -3801,9 +3844,12 @@ termination; maintenance threads are daemons, so a zero grace period never block
         "timeouts": 1,
         "lastTimeoutAt": "2026-01-01T00:00:00Z",
         "overrunning": false,
+        "abandonedAttemptId": null,
         "overruns": 0,
         "resets": 1,
-        "lastResetAt": "2026-01-01T00:02:00Z"
+        "lastResetAt": "2026-01-01T00:02:00Z",
+        "detaches": 0,
+        "lastDetachAt": null
       }
     ],
     "auditSize": 1,
@@ -3840,9 +3886,12 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | `passes[].timeouts` | Ticks of this pass that outlived `timeoutMs` and were recorded as failures |
 | `passes[].lastTimeoutAt` | When this pass was last timed out (`null` until it happens) |
 | `passes[].overrunning` | `true` while a timed-out body for this pass is still alive and blocking new attempts |
+| `passes[].abandonedAttemptId` | Stable identifier (`passName-sequence`) of that abandoned attempt, reported only while it blocks the pass; `null` otherwise |
 | `passes[].overruns` | Ticks refused before admission because of `overrunning` or the 8-attempt cap |
 | `passes[].resets` | Accepted operator resets of this pass (`POST .../reset`); refused resets never move it |
 | `passes[].lastResetAt` | When this pass was last reset by an operator (`null` until one is accepted) |
+| `passes[].detaches` | Accepted operator detaches of this pass (`POST .../detach`); refused detaches never move it |
+| `passes[].lastDetachAt` | When an abandoned attempt of this pass was last detached (`null` until one is accepted) |
 | `auditSize` / `auditCapacity` | Rows currently held in the guard's bounded audit trail, and its cap (`128`) |
 | `suspension` | Process-wide operator gate: `suspended`, plus `suspensionId` / `suspendedAt` / `reason` while a gate is active (`null` otherwise) |
 | `recentTransitions` | Bounded (`<= 20`) newest-first list of state transitions |
@@ -3851,7 +3900,8 @@ The route is a pure projection of read-only guard accessors: polling it never ad
 claims a probe lease or moves a counter, and it cannot quarantine, reset or suspend a pass.
 
 Both `GET` routes are strictly read-only: they schedule, cancel, and mutate no maintenance pass.
-The only mutating maintenance routes are the operator reset and the suspension gate pair below.
+The only mutating maintenance routes are the operator reset, the operator detach and the
+suspension gate pair below.
 
 ### Pass reset endpoint (operator)
 
@@ -3894,6 +3944,50 @@ recorded. `details.reason` carries the stable token:
 the normalised pass name, `CircuitState` enum names and integer counters — never from an attempt
 body's exception text or any other caller-supplied text. Concurrent or retried resets are
 single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no extra audit row.
+
+### Pass detach endpoint (operator)
+
+A body that ignores interruption outlives `pass-timeout-ms` as that pass's single *abandoned*
+attempt: it is reported as `overrunning: true` with an `abandonedAttemptId`, and while it is alive
+every later tick is refused as `OVERRUN` and a reset is refused with `409 ATTEMPT_ALIVE`. The JVM
+cannot stop such a thread, so the operator releases the slot instead of the thread:
+
+```http
+POST /api/v1/utils/maintenance/passes/RATE_LIMIT_EVICT_IDLE_BUCKETS/detach
+Content-Type: application/json
+
+{ "expectedAttemptId": "RATE_LIMIT_EVICT_IDLE_BUCKETS-7", "reason": "body ignores interruption" }
+```
+
+| Component | Rule |
+| :--- | :--- |
+| `{pass}` | A `MaintenancePass` name (case-insensitive); anything else is `400 BAD_REQUEST` with a bounded (<= 40 char) echo of the value |
+| `expectedAttemptId` | Required; the exact `abandonedAttemptId` the operator observed (`1..64` printable characters). A missing, blank, oversized or control-bearing value is `400 VALIDATION_ERROR` |
+| `reason` | Required; `1..200` printable characters. A blank, oversized or control-bearing value is `400 VALIDATION_ERROR` |
+
+**Success (`200`).** The named attempt is detached from the pass slot: `abandonedAttemptId` becomes
+`null`, `overrunning` becomes `false`, `detaches` increments and `lastDetachAt` is stamped. The
+attempt's `liveAttemptThreads` unit is released exactly once, so the pass can admit a fresh body
+immediately — even while the detached thread is still running — and the following
+`POST .../reset` on an `OPEN` pass is accepted. When the detached thread finally exits it releases
+nothing, clears no flag and moves no counter of the newer attempt. Detach is **not** a circuit
+transition: state, `consecutiveFailures`, `nextProbeAt`, the probe lease, the failure window and the
+guard's audit trail are all untouched, and no `AuditJournalService` entry is written — the operator's
+audited step stays the reset. The response body is the updated `passes[]` row.
+
+**Refusal (`409 PASS_RESET_CONFLICT`).** The request is refused *before* any mutation — the pass row,
+the audit trail and every counter are byte-identical afterwards. `details.reason` carries the stable
+token:
+
+| `details.reason` | Meaning |
+| :--- | :--- |
+| `NO_ABANDONED_ATTEMPT` | This pass has no live abandoned attempt (nothing to detach, or the body already exited) |
+| `ATTEMPT_ID_MISMATCH` | The pass is overrunning, but the live abandoned attempt carries a different token (a newer tick was abandoned since the operator read the row) |
+
+`details` also echoes the bounded `pass`, `actualState` and `actualConsecutiveFailures`; the message
+is clamped to 200 characters and never contains the caller's token or reason text. Concurrent or
+retried detaches are single-winner: the loser sees `NO_ABANDONED_ATTEMPT` (or
+`ATTEMPT_ID_MISMATCH`) with no extra mutation.
 
 ### Suspension gate endpoint pair (operator)
 
@@ -3947,6 +4041,101 @@ Scope is deliberate: one JVM, one gate — no persistence, no cluster-wide lease
 auto-resume, and no history log beyond the existing bounded audit trail. The gate fences scheduled
 ticks only: `GET /passes`, the operator reset and the two suspension routes themselves stay
 available while suspended.
+
+---
+
+## 🔌 Circuit Breaker & Resilience (operator)
+
+### Fingerprint reset endpoint (operator)
+
+The per-fingerprint JSONPath circuit breaker quarantines a caller after its consecutive-failure
+threshold and then refuses every request under that fingerprint until its 30-second cooldown
+expires. That cooldown is a built-in default (`CircuitBreakerConfig.defaults()`), not a configurable
+property — nothing in `application.properties` changes it. Once the root cause is repaired, an
+operator closes exactly one quarantined fingerprint without waiting out the cooldown or restarting
+the process:
+
+```http
+POST /api/v1/utils/resilience/reset
+Content-Type: application/json
+X-Client-Fingerprint: fp-a
+
+{ "expectedState": "OPEN", "expectedConsecutiveFailures": 5 }
+```
+
+| Component | Rule |
+| :--- | :--- |
+| `X-Client-Fingerprint` | Required; `[A-Za-z0-9_.:-]{1,64}`. A missing, blank or malformed value is `400 BAD_REQUEST` with `error: "BAD_REQUEST"` and the message `X-Client-Fingerprint must match [A-Za-z0-9_.:-]{1,64}` — a privileged reset never falls back to the `default` machine |
+| `expectedState` | Required; must be `OPEN`. Any other value (or a missing one) is `400 VALIDATION_ERROR` |
+| `expectedConsecutiveFailures` | Required; a positive integer (`>= 1`); anything else is `400 VALIDATION_ERROR`. It must equal the live count reported by `GET /api/v1/utils/resilience` |
+
+Both `400` paths are a `BAD_REQUEST` HTTP status, but the error code differs: a body that cannot be
+decoded as JSON never reaches bean validation and is `400 BAD_REQUEST`
+(`Malformed JSON request body: …`), while a decoded body whose fields fail `@Valid` is
+`400 VALIDATION_ERROR` (`Validation failed` with `details` listing the field messages).
+
+**Success (`200`).** Exactly one caller wins: the fingerprint moves `OPEN` -> `CLOSED`,
+`consecutiveFailures` and `consecutiveSuccesses` drop to `0`, `resetAt` and
+`probeLeaseExpiresAt` become `null`, `probeInFlight` becomes `false`, the probe generation is
+bumped so an earlier in-flight outcome is orphaned, and exactly one `OPERATOR_RESET` row is
+appended to the breaker's bounded audit trail. The response carries the post-reset snapshot plus
+that row:
+
+```json
+{
+  "success": true,
+  "message": "Fingerprint reset",
+  "data": {
+    "fingerprint": "fp-a",
+    "state": "CLOSED",
+    "consecutiveFailures": 0,
+    "consecutiveSuccesses": 0,
+    "resetAt": null,
+    "probeInFlight": false,
+    "probeLeaseExpiresAt": null,
+    "transition": {
+      "seq": 12,
+      "timestamp": "2026-10-31T00:50:38.707903775Z",
+      "breaker": "json-query",
+      "fingerprint": "fp-a",
+      "from": "OPEN",
+      "to": "CLOSED",
+      "trigger": "OPERATOR_RESET",
+      "reason": "operator reset from OPEN after 5 consecutive failures"
+    }
+  },
+  "requestId": "9f3c1a7e-5b2d-4c8a-9e10-2f6d4b8a1c33",
+  "timestamp": "2026-10-31T00:50:38.707903775Z"
+}
+```
+
+The counters and deadlines are the post-reset constants, not a re-read of the machine, so a
+concurrent trip between the reset and a follow-up `GET` can never make this `200` disagree with
+the transition row it returns.
+
+**Refusal (`409 PASS_RESET_CONFLICT`).** The reset is refused *before* any mutation — state,
+counters, deadlines and the audit trail are unchanged, and no `OPERATOR_RESET` row is written.
+
+| `details.reason` | Meaning |
+| :--- | :--- |
+| `UNKNOWN_PASS` | The breaker tracks no machine for that fingerprint; an operator cannot reset a fingerprint that never failed |
+| `NOT_OPEN` | The fingerprint is `CLOSED` or `HALF_OPEN` — it is not quarantined any more |
+| `FAILURE_COUNT_MISMATCH` | The fingerprint moved since the operator read its count (it failed again, or recovered) |
+| `PROBE_LEASE_LIVE` | A `HALF_OPEN` probe holds its lease; the reset cannot pre-empt it |
+
+`details` also echoes the bounded `pass` (the normalised fingerprint, at most 40 characters),
+`actualState`, `actualConsecutiveFailures` and `expectedConsecutiveFailures`. The message is
+clamped to 200 characters and is assembled only from the normalised `pass` (the caller-named
+fingerprint, bounded to 40 printable characters with control characters replaced),
+`CircuitState` enum names and integer counters: it never echoes the caller's request body or free
+text, and the fingerprint it does echo is the bounded, sanitised header value. Concurrent or
+retried resets are single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no
+extra audit row.
+
+**This is an operator action, not a utility operation.** Unlike `/api/v1/utils/json/query` and
+the other tool endpoints, a successful reset creates **no `OperationType` journal entry** — the
+`OPERATOR_RESET` transition row returned in `data.transition` is the audit surface. The operation
+journal (`GET /api/v1/utils/audit/entries`) is therefore unchanged by a reset.
 
 ---
 
