@@ -45,6 +45,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/crypto/jwt/decode` → `JwtDecodeResponse`, journal `CRYPTO_JWT_DECODE`.
    - `GET /api/v1/utils/crypto/uuid` → `UuidResponse`, journal `CRYPTO_UUID`.
    - `GET /api/v1/utils/crypto/uuid/inspect` → `UuidInspectResponse`, no journalled operation.
+   - `POST /api/v1/utils/crypto/pbkdf2` → `Pbkdf2Response`, journal `CRYPTO_PBKDF2`.
 
 3. **JSON & Data Processor (`/api/v1/utils/json`)**:
    - Vital for API debugging, log processing, and webhook payload inspection.
@@ -172,15 +173,23 @@ com.example.utiltools/
 │   │   ├── HashResponse.java
 │   │   ├── HexRequest.java
 │   │   ├── HexResponse.java
+│   │   ├── HmacVerifyRequest.java
+│   │   ├── HmacVerifyResponse.java
+│   │   ├── IdnRequest.java
+│   │   ├── IdnResponse.java
 │   │   ├── JwtDecodeRequest.java
 │   │   ├── JwtDecodeResponse.java
+│   │   ├── Pbkdf2Request.java
+│   │   ├── Pbkdf2Response.java
 │   │   ├── UrlParseRequest.java
 │   │   ├── UrlParseResponse.java
 │   │   ├── UrlQueryParameter.java
 │   │   ├── UrlRequest.java
 │   │   ├── UrlResponse.java
 │   │   ├── UuidInspectResponse.java
-│   │   └── UuidResponse.java
+│   │   ├── UuidResponse.java
+│   │   ├── UuidV5Request.java
+│   │   └── UuidV5Response.java
 │   └── service/CryptoService.java
 ├── datetime/
 │   ├── controller/DateTimeController.java
@@ -216,6 +225,8 @@ com.example.utiltools/
 │   │   ├── JsonDiffDetail.java
 │   │   ├── JsonDiffRequest.java
 │   │   ├── JsonDiffResponse.java
+│   │   ├── JsonEscapeRequest.java
+│   │   ├── JsonEscapeResponse.java
 │   │   ├── JsonFlattenRequest.java
 │   │   ├── JsonFlattenResponse.java
 │   │   ├── JsonFormatRequest.java
@@ -237,6 +248,8 @@ com.example.utiltools/
 │   │   ├── JsonToCsvResponse.java
 │   │   ├── JsonToNdjsonRequest.java
 │   │   ├── JsonToNdjsonResponse.java
+│   │   ├── JsonUnescapeRequest.java
+│   │   ├── JsonUnescapeResponse.java
 │   │   ├── JsonUnflattenRequest.java
 │   │   ├── JsonUnflattenResponse.java
 │   │   ├── JsonValidateRequest.java
@@ -297,6 +310,7 @@ com.example.utiltools/
 │   ├── controller/AuditController.java
 │   ├── dto/
 │   │   ├── AuditReplayAbortRequest.java
+│   │   ├── AuditReplayQuarantineResetRequest.java
 │   │   ├── JournalReapResponse.java
 │   │   ├── JournalVerifyResponse.java
 │   │   ├── JournalVerifyResult.java
@@ -309,6 +323,7 @@ com.example.utiltools/
 │   │   ├── ReapRecord.java
 │   │   ├── ReplayAbortRecord.java
 │   │   ├── ReplayRecord.java
+│   │   ├── ReplayResetRecord.java
 │   │   └── ReplayState.java
 │   └── service/
 │       ├── AuditJournalService.java
@@ -324,6 +339,8 @@ com.example.utiltools/
 │   ├── CircuitBreakerOpenException.java
 │   ├── CircuitState.java
 │   ├── CircuitTrigger.java
+│   ├── FingerprintResetRequest.java
+│   ├── FingerprintResetResponse.java
 │   ├── Fingerprints.java
 │   ├── PassResetConflictException.java
 │   ├── ProbeRequest.java
@@ -355,6 +372,9 @@ com.example.utiltools/
 │   ├── ContactDispatcher.java
 │   ├── ContactHeartbeatRequest.java
 │   ├── ContactIdempotencyConflictException.java
+│   ├── ContactPurgeLogResponse.java
+│   ├── ContactPurgeRecord.java
+│   ├── ContactPurgeRequest.java
 │   ├── ContactQuarantineStatusResponse.java
 │   ├── ContactQueueFullException.java
 │   ├── ContactQuotaExceededException.java
@@ -370,11 +390,15 @@ com.example.utiltools/
     ├── MaintenancePassesResponse.java
     ├── MaintenanceSchedulingConfig.java
     ├── MaintenanceSchedulingProperties.java
+    ├── MaintenanceSuspensionResponse.java
     ├── MaintenanceTaskScheduler.java
     ├── PassDetachRequest.java
     ├── PassResetRequest.java
+    ├── PassSuspensionConflictException.java
     ├── PassTimeoutException.java
-    └── SchedulerStatusController.java
+    ├── ResumeRequest.java
+    ├── SchedulerStatusController.java
+    └── SuspendRequest.java
 ```
 
 ---
@@ -739,6 +763,19 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 80 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
 | 81 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
 | 82 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
+| 83 | `POST /api/v1/utils/crypto/pbkdf2` | `CryptoController.pbkdf2` | `@PostMapping("/pbkdf2")` | `Pbkdf2Request` | `Pbkdf2Response` | `CRYPTO_PBKDF2` |
+| 84 | `POST /api/v1/utils/crypto/hmac/verify` | `CryptoController.hmacVerify` | `@PostMapping("/hmac/verify")` | `HmacVerifyRequest` | `HmacVerifyResponse` | `CRYPTO_HMAC_VERIFY` |
+| 85 | `POST /api/v1/utils/crypto/idn` | `CryptoController.idn` | `@PostMapping("/idn")` | `IdnRequest` | `IdnResponse` | `CRYPTO_IDN` |
+| 86 | `POST /api/v1/utils/crypto/uuid/v5` | `CryptoController.uuidV5` | `@PostMapping("/uuid/v5")` | `UuidV5Request` | `UuidV5Response` | `CRYPTO_UUID_V5` |
+| 87 | `POST /api/v1/utils/json/escape` | `JsonController.escape` | `@PostMapping("/escape")` | `JsonEscapeRequest` | `JsonEscapeResponse` | `JSON_ESCAPE` |
+| 88 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
+| 89 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |
+| 90 | `POST /api/v1/utils/maintenance/resume` | `SchedulerStatusController.resume` | `@PostMapping("/resume")` | `ResumeRequest` | `MaintenanceSuspensionResponse` | `—` |
+| 91 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
+| 92 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
+| 93 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
+| 94 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
+| 95 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
 
 ### 4.4 Journalled operation catalogue
 Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
