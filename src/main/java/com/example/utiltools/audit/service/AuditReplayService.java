@@ -258,6 +258,22 @@ public class AuditReplayService {
     }
 
     /**
+     * Operator-fenced exit from replay-lease quarantine (REQ-02): a single delegate to {@link
+     * AuditJournalService#resetReplayQuarantine}, which owns the lock, the fence and the guard
+     * chain.
+     *
+     * <p>Deliberately no pre-{@code find} shortcut or guard of its own: pre-checking would open a
+     * window between the check and the locked mutation, and the journal already raises {@link
+     * AuditEntryNotFoundException} (404) and {@link ReplayConflictException} (409) before it
+     * writes anything.</p>
+     *
+     * @return the restored entry, back at {@code SUCCEEDED} with its pre-quarantine facts
+     */
+    public AuditEntry resetQuarantine(String id, int expectedExhaustionCount, String reason) {
+        return journal.resetReplayQuarantine(id, expectedExhaustionCount, reason);
+    }
+
+    /**
      * One heartbeat tick: renew the claim this attempt still owns. A refusal (claim completed, lost
      * or expired) is not an error — the operation's own outcome decides the result — and any
      * failure is bounded and logged rather than propagated into the replay.

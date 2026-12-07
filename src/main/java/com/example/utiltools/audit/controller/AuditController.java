@@ -4,11 +4,13 @@ import com.example.utiltools.audit.dto.JournalReapResponse;
 import com.example.utiltools.audit.dto.JournalVerifyResponse;
 import com.example.utiltools.audit.dto.QuarantineStatusResponse;
 import com.example.utiltools.audit.dto.AuditReplayAbortRequest;
+import com.example.utiltools.audit.dto.AuditReplayQuarantineResetRequest;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
 import com.example.utiltools.audit.model.ReplayAbortRecord;
+import com.example.utiltools.audit.model.ReplayResetRecord;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.audit.service.AuditReplayService;
 import com.example.utiltools.common.ApiResponse;
@@ -38,6 +40,9 @@ import java.util.List;
         + "fences on the non-secret per-claim claimId, records ABORTED (a claim outcome, never an entry "
         + "state), leaves the entry SUCCEEDED and replayable, and appends one bounded row to the "
         + "payload-free abort log readable at GET /replay-aborts. "
+        + "POST /entries/{id}/replay/reset is the operator-fenced exit from replay-lease quarantine: it "
+        + "restores the pre-quarantine SUCCEEDED snapshot of a REPLAY_LEASE_QUARANTINED entry behind an "
+        + "expectedExhaustionCount fence and appends one payload-free row to GET /replay-resets. "
         + "POST /reaps runs one bounded manual reap pass (with dry-run preview and single-entry manual "
         + "reclaim) under the same lock as the scheduled reaper")
 public class AuditController {
@@ -178,6 +183,52 @@ public class AuditController {
     public ApiResponse<List<ReplayAbortRecord>> replayAborts(
             @RequestParam(value = "limit", required = false, defaultValue = "50") int limit) {
         return ApiResponse.success(journal.abortLog(limit), "Replay abort rows retrieved successfully");
+    }
+
+    @PostMapping("/entries/{id}/replay/reset")
+    @Operation(summary = "Reset a replay-lease quarantined entry",
+               description = """
+                       Operator-fenced exit from replay-lease quarantine. An entry whose replay claim
+                       lease expired utiltools.audit.replay-lease-quarantine-threshold times is failed
+                       for good as FAILED with errorCode REPLAY_LEASE_QUARANTINED and is skipped by
+                       every later reap pass and replay; this route is the only way back. The body
+                       carries the fence `expectedExhaustionCount` — the replay-lease exhaustion
+                       count the operator actually observed on GET /quarantine-status or the entry
+                       (required, at least 1) — plus an optional `reason` (at most 200 characters).
+                       Reset, claim, completion, heartbeat renewal, abort, reap and eviction serialize
+                       under the journal lock, so exactly one reset wins and no reset interleaves with
+                       a claim or a reap. Success restores the entry's captured pre-quarantine
+                       SUCCEEDED facts (state, completedAt, result, errorCode and replayable), zeroes
+                       replayLeaseExhaustionCount, clears replayLeaseQuarantined and the owner token,
+                       and leaves the terminal FAILED replay record, the REAPED tombstone and the
+                       append-only REPLAY_LEASE_QUARANTINED tombstone count untouched, so a fresh
+                       POST /entries/{id}/replay is admitted immediately. Answers 400
+                       VALIDATION_ERROR for a missing or non-positive expectedExhaustionCount or an
+                       oversized reason, 404 NOT_FOUND for an unknown or evicted entry and 409
+                       REPLAY_CONFLICT when the entry is not quarantined, not FAILED with errorCode
+                       REPLAY_LEASE_QUARANTINED, or the fence is stale — with the entry, both logs and
+                       the counters byte-identical on every refusal. Success appends exactly one
+                       bounded, payload-free row to GET /replay-resets; no request, result, owner
+                       token, lease deadline or retry deadline is returned.""")
+    public ApiResponse<AuditEntry> resetReplayQuarantine(
+            @PathVariable String id,
+            @Valid @RequestBody AuditReplayQuarantineResetRequest request) {
+        return ApiResponse.success(replayService.resetQuarantine(id,
+                request.expectedExhaustionCount(), request.reason()), "Replay quarantine reset");
+    }
+
+    @GetMapping("/replay-resets")
+    @Operation(summary = "List operator replay-quarantine resets",
+               description = "Returns the newest operator reset rows first, bounded: `limit` (default 50) is "
+                   + "clamped to utiltools.audit.max-entries, and the underlying reset log keeps at most "
+                   + "utiltools.audit.max-entries rows with oldest-first eviction. Each row is payload-free — "
+                   + "status RESET, entryId, operation, previousExhaustionCount, threshold, a bounded operator "
+                   + "reason and resetAt only: no stored request, result, owner token, lease deadline or retry "
+                   + "deadline. Read-only — no entry is reset, claimed or reaped by reading the log, and a row "
+                   + "never removes or rewrites the REAPED tombstone it follows.")
+    public ApiResponse<List<ReplayResetRecord>> replayResets(
+            @RequestParam(value = "limit", required = false, defaultValue = "50") int limit) {
+        return ApiResponse.success(journal.resetLog(limit), "Replay reset rows retrieved successfully");
     }
 
     @GetMapping("/quarantine-status")

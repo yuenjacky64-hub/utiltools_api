@@ -9,6 +9,7 @@ import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
 import com.example.utiltools.audit.model.ReplayAbortRecord;
 import com.example.utiltools.audit.model.ReplayRecord;
+import com.example.utiltools.audit.model.ReplayResetRecord;
 import com.example.utiltools.audit.model.ReplayState;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.example.utiltools.common.AuditEntryNotFoundException;
@@ -120,6 +121,8 @@ public class AuditJournalService {
     private final ArrayDeque<ReapRecord> reaped = new ArrayDeque<>();
     /** Bounded, newest-last audit trail of operator aborts; trimmed to {@code maxEntries}. */
     private final ArrayDeque<ReplayAbortRecord> abortLog = new ArrayDeque<>();
+    /** Bounded, newest-last audit trail of operator quarantine resets; trimmed to {@code maxEntries}. */
+    private final ArrayDeque<ReplayResetRecord> resetLog = new ArrayDeque<>();
 
     /**
      * Production constructor and full construction seam (REQ-01/REQ-02): every value is a plain
@@ -542,6 +545,12 @@ public class AuditJournalService {
                     record.manualReapRequested = false;
                 }
                 if (decision.reason() == ReapReason.REPLAY_LEASE_QUARANTINED) {
+                    // REQ-04: the pre-quarantine SUCCEEDED facts are captured privately before the
+                    // entry is overwritten below, so an operator reset can restore truth rather
+                    // than a relabelled guess. The snapshot never reaches AuditEntry.
+                    record.quarantineSnapshot = new QuarantineSnapshot(base.state(),
+                            base.completedAt(), base.result(), base.errorCode(),
+                            base.replayable());
                     // REQ-04: one final rollback of the lapsed claim, then the entry is failed
                     // for good — the flag makes every later pass skip it.
                     ReplayRecord quarantinedClaim = new ReplayRecord(ReplayState.FAILED, now,
@@ -613,6 +622,26 @@ public class AuditJournalService {
         synchronized (lock) {
             List<ReplayAbortRecord> snapshot = new ArrayList<>();
             Iterator<ReplayAbortRecord> it = abortLog.descendingIterator();
+            while (it.hasNext() && snapshot.size() < effectiveLimit) {
+                snapshot.add(it.next());
+            }
+            return snapshot;
+        }
+    }
+
+    /**
+     * Newest-first snapshot of operator replay-quarantine reset rows, clamped to
+     * {@code [1, maxEntries]}.
+     *
+     * <p>Read-only: it never resets, claims, reaps or trims, so polling it cannot change journal
+     * state. Rows are payload-free by construction ({@link ReplayResetRecord}), and a row outlives
+     * its entry's eviction until its own cap evicts it.</p>
+     */
+    public List<ReplayResetRecord> resetLog(int limit) {
+        int effectiveLimit = Math.min(Math.max(1, limit), maxEntries);
+        synchronized (lock) {
+            List<ReplayResetRecord> snapshot = new ArrayList<>();
+            Iterator<ReplayResetRecord> it = resetLog.descendingIterator();
             while (it.hasNext() && snapshot.size() < effectiveLimit) {
                 snapshot.add(it.next());
             }
@@ -934,6 +963,89 @@ public class AuditJournalService {
         }
     }
 
+    /**
+     * Operator-fenced recovery from replay-lease quarantine (REQ-03/REQ-05): restores the
+     * pre-quarantine {@code SUCCEEDED} snapshot captured by {@link #applyDecision} and clears the
+     * quarantine state, so the entry is genuinely replayable again instead of merely relabelled.
+     *
+     * <p>One {@code synchronized (lock)} block covers every read and every write, so reset
+     * serializes with {@code claimReplay}, {@code completeReplay}, {@code renewReplayLease},
+     * {@code abortReplay}, reap/reapManually and eviction, and exactly one reset can win. The
+     * guard order is fixed and each guard throws before any assignment, so a refusal leaves the
+     * journal byte-identical:</p>
+     *
+     * <ol>
+     *   <li>unknown (or evicted) entry -&gt; {@link AuditEntryNotFoundException} (404);</li>
+     *   <li>not replay-lease quarantined -&gt; {@link ReplayConflictException} (409);</li>
+     *   <li>not {@code FAILED} -&gt; 409;</li>
+     *   <li>{@code errorCode} is not {@code REPLAY_LEASE_QUARANTINED} -&gt; 409;</li>
+     *   <li>stale {@code expectedExhaustionCount} fence -&gt; 409;</li>
+     *   <li>a live {@code IN_PROGRESS} claim is present (defensive) -&gt; 409;</li>
+     *   <li>no captured snapshot (entry quarantined before this feature shipped) -&gt; 409.</li>
+     * </ol>
+     *
+     * <p>The success path restores the captured {@code state}, {@code completedAt}, {@code result},
+     * {@code errorCode} and {@code replayable}; zeroes {@code replayLeaseExhaustionCount} and clears
+     * {@code replayLeaseQuarantined} and the owner token; drops the snapshot so a later quarantine
+     * cycle captures fresh facts; leaves the terminal {@code FAILED} replay record, the
+     * {@code REAPED} tombstone and the append-only tombstone-derived counts untouched; and appends
+     * exactly one payload-free {@link ReplayResetRecord} row, keeping the log bounded.</p>
+     *
+     * @return the restored entry, replay record unchanged so a fresh claim is admitted
+     * @throws AuditEntryNotFoundException when no such entry exists (unknown or evicted)
+     * @throws ReplayConflictException when the entry is not resettable or the fence is stale
+     */
+    public AuditEntry resetReplayQuarantine(String id, int expectedExhaustionCount, String reason) {
+        synchronized (lock) {
+            JournalRecord record = id == null ? null : entries.get(id);
+            if (record == null) {
+                throw new AuditEntryNotFoundException(id);
+            }
+            if (!record.replayLeaseQuarantined) {
+                throw new ReplayConflictException(id,
+                        "entry is not replay-lease quarantined and cannot be reset");
+            }
+            AuditEntry pre = record.base;
+            if (pre.state() != JournalState.FAILED) {
+                throw new ReplayConflictException(id, "entry is " + pre.state()
+                        + " and cannot be reset from replay-lease quarantine");
+            }
+            if (!ReapReason.REPLAY_LEASE_QUARANTINED.name().equals(pre.errorCode())) {
+                throw new ReplayConflictException(id, "entry is FAILED for " + pre.errorCode()
+                        + ", not " + ReapReason.REPLAY_LEASE_QUARANTINED.name());
+            }
+            if (expectedExhaustionCount != record.replayLeaseExhaustionCount) {
+                throw new ReplayConflictException(id, "stale expectedExhaustionCount "
+                        + expectedExhaustionCount + "; observed "
+                        + record.replayLeaseExhaustionCount + " (re-read the quarantine state)");
+            }
+            if (record.replay != null && record.replay.state() == ReplayState.IN_PROGRESS) {
+                throw new ReplayConflictException(id,
+                        "entry has a live replay claim and cannot be reset");
+            }
+            QuarantineSnapshot snapshot = record.quarantineSnapshot;
+            if (snapshot == null) {
+                throw new ReplayConflictException(id,
+                        "no pre-quarantine snapshot was captured for this entry");
+            }
+            int previousCount = record.replayLeaseExhaustionCount;
+            Instant now = Instant.now(clock);
+            record.base = new AuditEntry(pre.id(), pre.requestId(), pre.operation(),
+                    snapshot.state(), pre.createdAt(), snapshot.completedAt(), pre.request(),
+                    snapshot.result(), snapshot.errorCode(), snapshot.replayable(), record.replay);
+            record.replayLeaseExhaustionCount = 0;
+            record.replayLeaseQuarantined = false;
+            record.replayOwnerToken = null;
+            record.quarantineSnapshot = null;
+            resetLog.addLast(ReplayResetRecord.reset(pre.id(), pre.operation(), previousCount,
+                    replayLeaseQuarantineThreshold, reason, now));
+            while (resetLog.size() > maxEntries) {
+                resetLog.removeFirst();
+            }
+            return record.base;
+        }
+    }
+
     /** The claim lease window, so the replay service can derive its heartbeat cadence. */
     public long replayLeaseSeconds() {
         return replayLeaseSeconds;
@@ -961,6 +1073,13 @@ public class AuditJournalService {
      * {@link ReapReason#REPLAY_LEASE_QUARANTINED}. Tombstone counts are never added to the
      * expiration sum, because a {@code ROLLBACK_CLAIM} reap both increments the counter and appends
      * a {@code REPLAY_LEASE_EXPIRED} tombstone.</p>
+     *
+     * <p>After a successful {@link #resetReplayQuarantine} the two counters necessarily diverge
+     * (REQ-08): {@code totalExpirationCount} may fall, because a reset entry's live counter is
+     * zeroed and therefore contributes {@code 0}, while {@code quarantinedCount} never falls,
+     * because the reap log is append-only and the historical
+     * {@code REPLAY_LEASE_QUARANTINED} tombstone is kept. {@code quarantinedCount} is thus a
+     * lifetime tombstone count, not a live quarantine census.</p>
      */
     public QuarantineStatusResponse quarantineStatus() {
         synchronized (lock) {
@@ -1092,6 +1211,15 @@ public class AuditJournalService {
         return fieldName != null && SENSITIVE_FIELDS.contains(fieldName.toLowerCase(Locale.ROOT));
     }
 
+    /**
+     * The pre-mutation {@code SUCCEEDED} facts needed to restore a quarantined entry truthfully
+     * (REQ-04): state, completion time, result, error code and replayability. Class-private by
+     * construction — it is never returned and {@link AuditEntry} has no component for it.
+     */
+    private record QuarantineSnapshot(JournalState state, Instant completedAt, JsonNode result,
+                                      String errorCode, boolean replayable) {
+    }
+
     private static final class JournalRecord {
         private AuditEntry base;
         private final Object originalRequest;
@@ -1105,6 +1233,12 @@ public class AuditJournalService {
         private int replayLeaseExhaustionCount;
         /** Set once the entry is quarantined; REQ-06, makes the entry permanently ineligible. */
         private boolean replayLeaseQuarantined;
+        /**
+         * Pre-quarantine {@code SUCCEEDED} facts captured when the entry was quarantined; REQ-04,
+         * private to this record so {@link AuditEntry} can never republish a redacted result.
+         * Cleared by a successful reset so a later quarantine cycle captures fresh facts.
+         */
+        private QuarantineSnapshot quarantineSnapshot;
 
         private JournalRecord(AuditEntry base, Object originalRequest, ReplayRecord replay,
                               boolean requestOversize) {
