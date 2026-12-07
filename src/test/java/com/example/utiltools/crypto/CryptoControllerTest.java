@@ -1679,6 +1679,22 @@ class CryptoControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
 
+        // Labels reaching 1001..1024 UTF-16 code units pass @Size(max = 1024) but cannot be converted;
+        // they must still answer 400 BAD_REQUEST rather than 500 INTERNAL_SERVER_ERROR.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "domain", "ü".repeat(1001)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "domain", "ü".repeat(1024)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
         // Unknown action and blank domain are request-shape faults.
         mockMvc.perform(post("/api/v1/utils/crypto/idn")
                         .contentType(MediaType.APPLICATION_JSON)

@@ -1513,4 +1513,31 @@ class CryptoServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("253");
     }
+
+    @Test
+    @DisplayName("idn - should reject a label in the 1001..1024 code-unit window as a caller fault")
+    void shouldRejectIdnLabelBeyondThePunycodeEncoderLimit() {
+        // @Size(max = 1024) on IdnRequest admits these names, but IDN.toASCII caps each label at 1000
+        // code units and, from 1001 onwards, raises a plain RuntimeException. Both shapes must surface
+        // as IllegalArgumentException (HTTP 400) rather than falling through to the 500 handler.
+        String atEncoderLimit = "ü".repeat(1001);
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", atEncoderLimit)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+
+        String atDtoCap = "ü".repeat(1024);
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", atDtoCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+
+        // The bounded 1000-code-unit label is still rejected by the JDK itself, not by the pre-check.
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", "ü".repeat(1000))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+
+        // The DECODE path runs the same guard, and a replay payload has no bean validation behind it.
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("DECODE", "a." + "ü".repeat(1023))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+    }
 }

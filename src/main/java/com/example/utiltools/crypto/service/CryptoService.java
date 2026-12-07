@@ -100,6 +100,11 @@ public class CryptoService {
     // the bytes the decoded list adds, so the count is capped here too and over-cap requests are rejected.
     private static final int URL_PARSE_MAX_PARAMETERS = 128;
 
+    // The JDK's Punycode encoder raises a plain RuntimeException ("input too long: N UTF-16 code units")
+    // once a single label reaches 1001 code units. No label that long can be a valid hostname, so the
+    // service rejects it up front instead of letting it fall through to the 500 handler.
+    private static final int IDN_MAX_LABEL_CODE_UNITS = 1000;
+
     private static final String UUID_VERSION_V4 = "V4";
     private static final String UUID_VERSION_V7 = "V7";
     private static final String UUID_VERSION_V8 = "V8";
@@ -717,6 +722,10 @@ public class CryptoService {
      * unchanged, so {@code DECODE} of an already-Unicode name reports {@code changed = false} instead of
      * failing. Because the journal replay path deserializes a stored payload and calls this method directly,
      * every guard is enforced here as well as on {@link IdnRequest}.
+     *
+     * <p>Every JDK conversion failure is reported as {@link IllegalArgumentException} (HTTP 400), including
+     * the unchecked, non-{@code IllegalArgumentException} error the Punycode encoder raises for an oversized
+     * label, so an unconvertible name never surfaces as a 500 through the generic handler.
      */
     public IdnResponse idn(IdnRequest request) {
         if (request == null) {
@@ -733,12 +742,23 @@ public class CryptoService {
             throw new IllegalArgumentException("Invalid action: " + request.action() + ". Expected ENCODE or DECODE.");
         }
         String input = request.domain().trim();
+        for (String label : input.split("\\.", -1)) {
+            if (label.length() > IDN_MAX_LABEL_CODE_UNITS) {
+                throw new IllegalArgumentException("Invalid domain: label exceeds "
+                        + IDN_MAX_LABEL_CODE_UNITS + " UTF-16 code units");
+            }
+        }
         String ascii;
         String unicode;
         try {
             ascii = IDN.toASCII(input, IDN.USE_STD3_ASCII_RULES);
             unicode = IDN.toUnicode(input);
         } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid domain: " + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            // IDN's internals can also raise an unchecked error that is not an IllegalArgumentException
+            // (e.g. "input too long: N UTF-16 code units" from the Punycode encoder). A caller-supplied
+            // domain that cannot be converted is a request fault, not a server fault.
             throw new IllegalArgumentException("Invalid domain: " + e.getMessage(), e);
         }
         if (ascii.length() > 253) {

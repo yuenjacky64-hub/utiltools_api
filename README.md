@@ -1259,9 +1259,10 @@ case the caller sent (and `DECODE` normalises the case of the decoded labels).
 
 **Validation & limits:** a whitespace-only or missing `domain`, a `domain` over 1024 characters and an `action`
 other than `ENCODE`/`DECODE` are rejected with HTTP `400` and error `VALIDATION_ERROR` **before** the service
-runs. A domain the JDK cannot convert — an empty label (`a..b`), a label over 63 octets, an empty name, a name
-whose ASCII form exceeds 253 characters, or a non-LDH ASCII name such as `a_b.example` — returns HTTP `400`
-with error `BAD_REQUEST`.
+runs. A domain the JDK cannot convert — an empty label (`a..b`), a label over 63 octets, a label longer than 1000
+UTF-16 code units (the Punycode encoder's limit, reached before `@Size` rejects anything), an empty name, a
+name whose ASCII form exceeds 253 characters, or a non-LDH ASCII name such as `a_b.example` — returns HTTP
+`400` with error `BAD_REQUEST`.
 
 **Journal & replay:** each call is recorded as a `CRYPTO_IDN` entry marked deterministic that moves `PENDING`
 -> `SUCCEEDED`/`FAILED`. `POST /api/v1/utils/audit/entries/{id}/replay` re-runs the conversion and answers
