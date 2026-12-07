@@ -1289,6 +1289,117 @@ public class BatchHashJobService {
     }
 
     /**
+     * Operator-fenced rehash of the failed items of a {@code FAILED} batch (REQ-02..REQ-04): clears
+     * only {@code failedItems} and {@code itemErrors}, keeps the durable checkpoint prefix (so
+     * {@code completedItems}/{@code succeededItems} and every earlier digest survive), advances
+     * {@code attempt} and re-enqueues the job as QUEUED into the same client lane.
+     *
+     * <p>This is the recovery path for the deliberate retry semantics: both the worker
+     * ({@code isProcessed}, INV-PI-3) and {@link #retry(String)} skip every recorded failed index, so a
+     * plain retry of a {@code BATCH_ITEM_HASH_FAILED} job hashes nothing new and fails again with the
+     * same code. Only a generation-fenced rehash makes those indices eligible again.</p>
+     *
+     * <p>{@code expectedAttempt} is the caller's view of the generation to recover. A stale fence, a
+     * non-FAILED job, a FAILED job without failed items and a job at {@code maxAttempts} all raise
+     * {@link JobRetryConflictException} (409) before any field is touched; unknown/evicted ids raise
+     * {@link JobNotFoundException} (404). A refused admission (quota, capacity, shutdown) restores the
+     * exact pre-call FAILED snapshot and answers 429 without consuming an attempt.</p>
+     *
+     * @param jobId          the job to rehash
+     * @param expectedAttempt the attempt generation the caller observed (1-based)
+     * @return the requeued job (QUEUED, {@code attempt + 1})
+     * @throws JobNotFoundException        when the id is unknown or already evicted
+     * @throws JobRetryConflictException   when the job is not a rehashable {@code BATCH_ITEM_HASH_FAILED} generation
+     * @throws JobQuotaExceededException   when the client is at its active-job ceiling
+     * @throws JobQueueFullException       when the bounded executor rejects the requeued attempt
+     */
+    public BatchHashJobResponse retryFailedItems(String jobId, int expectedAttempt) {
+        // The rehash is its own audited request: the new attempt is correlated to *this* caller's id,
+        // never to the id that created (or retried) the job.
+        String requestId = RequestContext.get();
+        MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404 JOB_NOT_FOUND)
+        // Cheap fail-fast before the reservation, mirroring retry: a rehash that cannot succeed must
+        // not briefly expose a spurious 429 window to concurrent submissions by the same client.
+        synchronized (job) {
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId);
+            }
+            if (!rehashEligible(job, expectedAttempt)) {
+                throw new JobRetryConflictException(job.jobId, job.status, job.attempt, job.maxAttempts);
+            }
+        }
+        // The reservation belongs to the job's client, not to the caller, so a rehash cannot escape to
+        // another bucket. It is taken under registryLock *before* the monitor below, so an exhausted
+        // quota refuses the rehash before a single field of the FAILED snapshot is touched.
+        reserveQuota(job);
+        boolean keepReservation = false;
+        try {
+            synchronized (job) {
+                // Registry membership and eligibility are re-checked under the monitor: an eviction or
+                // a concurrent retry that acquired the monitor first must not be overwritten here.
+                if (jobs.get(job.jobId) != job) {
+                    throw new JobNotFoundException(job.jobId);
+                }
+                if (!rehashEligible(job, expectedAttempt)) {
+                    // Thrown before a single field is touched: the 409 leaves the snapshot identical.
+                    throw new JobRetryConflictException(job.jobId, job.status, job.attempt, job.maxAttempts);
+                }
+                FailedState before = FailedState.of(job);
+                // REQ-03: the only evidence removed is the failed-item set and its paired error map.
+                // The checkpoint prefix is deliberately preserved, so the digests of the succeeded
+                // indices survive and only the previously failed indices are hashed again.
+                job.failedItems.clear();
+                job.itemErrors.clear();
+                int admittedAttempt = ++job.attempt;
+                job.status = JobStatus.QUEUED;
+                job.startedAt = null;
+                job.completedAt = null;
+                job.error = null;
+                job.results = null;
+                job.lastHeartbeatAt = null; // the new attempt stamps its own lease at admission
+                job.executionLeaseExpiresAt = null;
+                // A fresh window measured from the rehash instant, not from createdAt or the failed
+                // attempt's admission: a stale bound would re-expire the requeued attempt instantly.
+                job.deadlineAt = job.deadlineSeconds > 0
+                        ? Instant.now(clock).plusSeconds(job.deadlineSeconds)
+                        : null;
+                job.attemptRequestIds.put(admittedAttempt, requestId);
+                // REQ-03: the requeued attempt re-enters *this* client's lane at its tail, so it cannot
+                // jump ahead of work other clients already have waiting.
+                if (!enqueue(job, admittedAttempt)) {
+                    // REQ-04: the refusal restores attempt/completedAt/error/checkpoint/failedItems/
+                    // itemErrors/deadlineAt byte for byte and never consumes the attempt.
+                    before.restore(job);
+                    job.attemptRequestIds.remove(admittedAttempt); // the attempt never started
+                    throw jobQueueFull();
+                }
+                keepReservation = true; // only an accepted rehash keeps the slot
+                return snapshot(job); // QUEUED, attempt = expectedAttempt + 1
+            }
+        } finally {
+            if (!keepReservation) {
+                // A refused (404/409/429) rehash must restore the client's count: the claim is dropped
+                // and the decrement runs here, outside every job monitor.
+                job.quotaReserved.set(false);
+                releaseQuota(job.clientKey);
+            }
+        }
+    }
+
+    /**
+     * The rehash admission predicate (REQ-02): FAILED on the caller's generation, carrying the
+     * item-failure code, with at least one recorded failed index and an attempt left in the budget.
+     * Pure: callers evaluate it under the job monitor, so an ineligible job is never mutated.
+     */
+    private static boolean rehashEligible(MutableJob job, int expectedAttempt) {
+        return job.status == JobStatus.FAILED
+                && BATCH_ITEM_HASH_FAILED.equals(job.error)
+                && !job.failedItems.isEmpty()
+                && job.attempt == expectedAttempt
+                && job.attempt < job.maxAttempts;
+    }
+
+    /**
      * Reserves one slot for {@code job}'s client. Called only under {@code registryLock}; throws
      * {@link JobQuotaExceededException} (touching nothing) when the client is at its ceiling.
      */

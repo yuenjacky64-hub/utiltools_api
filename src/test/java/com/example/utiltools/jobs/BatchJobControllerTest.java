@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -545,6 +546,122 @@ class BatchJobControllerTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("JOB_NOT_FOUND"));
+    }
+
+    /** DOD-05 / REQ-01: the rehash route answers 202 with the requeued attempt+1 snapshot. */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/retry-failed - should return 202 with the requeued snapshot")
+    void shouldReturn202WhenRehashingFailedItems() throws Exception {
+        Instant createdAt = Instant.parse("2026-11-06T10:00:00Z");
+        Instant failedAt = Instant.parse("2026-11-06T10:00:02Z");
+        BatchHashJobResponse requeued = new BatchHashJobResponse("job-failed-items", "controller-rehash-key",
+                JobStatus.QUEUED, 2, null, null, createdAt, null, null, 2, 3,
+                List.of(new JobAttempt(1, JobStatus.FAILED, createdAt, failedAt, "BATCH_ITEM_HASH_FAILED")));
+        doReturn(requeued).when(jobService).retryFailedItems("job-failed-items", 1);
+
+        mockMvc.perform(post("/api/v1/utils/jobs/job-failed-items/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Job failed items requeued"))
+                .andExpect(jsonPath("$.data.jobId").value("job-failed-items"))
+                .andExpect(jsonPath("$.data.idempotencyKey").value("controller-rehash-key"))
+                .andExpect(jsonPath("$.data.status").value("QUEUED"))
+                .andExpect(jsonPath("$.data.attempt").value(2))
+                .andExpect(jsonPath("$.data.attempts[0].status").value("FAILED"))
+                .andExpect(jsonPath("$.data.attempts[0].error").value("BATCH_ITEM_HASH_FAILED"));
+        verify(jobService).retryFailedItems("job-failed-items", 1);
+    }
+
+    /** DOD-06 / REQ-02: a stale fence or an ineligible generation is 409 JOB_RETRY_CONFLICT. */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/retry-failed - should map a conflict to 409 JOB_RETRY_CONFLICT")
+    void shouldReturn409WhenRehashConflicts() throws Exception {
+        doThrow(new JobRetryConflictException("job-stale-fence", JobStatus.FAILED, 2, 3))
+                .when(jobService).retryFailedItems("job-stale-fence", 1);
+
+        mockMvc.perform(post("/api/v1/utils/jobs/job-stale-fence/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_RETRY_CONFLICT"))
+                .andExpect(jsonPath("$.details.jobId").value("job-stale-fence"))
+                .andExpect(jsonPath("$.details.status").value("FAILED"))
+                .andExpect(jsonPath("$.details.attempt").value(2))
+                .andExpect(jsonPath("$.details.maxAttempts").value(3));
+    }
+
+    /** DOD-06 / REQ-02: an unknown or evicted id is 404 JOB_NOT_FOUND and never reaches the fence. */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/retry-failed - should return 404 JOB_NOT_FOUND for an unknown id")
+    void shouldReturn404WhenRehashingUnknownJob() throws Exception {
+        doThrow(new JobNotFoundException("does-not-exist"))
+                .when(jobService).retryFailedItems("does-not-exist", 2);
+
+        mockMvc.perform(post("/api/v1/utils/jobs/does-not-exist/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 2}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_NOT_FOUND"));
+    }
+
+    /** DOD-06 / REQ-01: expectedAttempt is required and must be at least 1; both are 400. */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/retry-failed - a missing or non-positive fence is 400")
+    void shouldReturn400WhenExpectedAttemptIsMissingOrNonPositive() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/jobs/job-failed-items/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/jobs/job-failed-items/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 0}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        verify(jobService, never()).retryFailedItems(anyString(), anyInt());
+    }
+
+    /** DOD-04 / REQ-04: a refused admission is 429 QUEUE_FULL or 429 JOB_QUOTA_EXCEEDED. */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/retry-failed - should map a refused admission to 429")
+    void shouldReturn429WhenRehashAdmissionIsRefused() throws Exception {
+        doThrow(new JobQueueFullException("Hash job queue is full (worker-count=2, queue-capacity=100); retry after capacity frees"))
+                .when(jobService).retryFailedItems("job-queue-full", 1);
+        doThrow(new JobQuotaExceededException(3, 3)).when(jobService).retryFailedItems("job-quota-full", 1);
+
+        mockMvc.perform(post("/api/v1/utils/jobs/job-queue-full/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
+
+        mockMvc.perform(post("/api/v1/utils/jobs/job-quota-full/retry-failed")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_QUOTA_EXCEEDED"));
     }
 
     @Test
