@@ -77,6 +77,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/text/matches` → `TextMatchResponse`, journal `TEXT_REGEX_MATCHES`.
    - `POST /api/v1/utils/text/wrap` → `TextWrapResponse`, journal `TEXT_WRAP`.
    - `POST /api/v1/utils/text/lines` → `TextLinesResponse`, journal `TEXT_LINES`.
+   - `POST /api/v1/utils/text/pad` → `TextPadResponse`, journal `TEXT_PAD`.
 
 5. **Batch Hashing Jobs (`/api/v1/utils/jobs`)**:
    - Long-running digests submitted as jobs, polled with a lease/heartbeat protocol and cancellable.
@@ -260,6 +261,8 @@ com.example.utiltools/
 │   │   ├── TextMatchResponse.java
 │   │   ├── TextNormalizeRequest.java
 │   │   ├── TextNormalizeResponse.java
+│   │   ├── TextPadRequest.java
+│   │   ├── TextPadResponse.java
 │   │   ├── TextReplaceRequest.java
 │   │   ├── TextReplaceResponse.java
 │   │   ├── TextSimilarityRequest.java
@@ -586,6 +589,15 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
      ```json
      { "matchCount": 3, "matches": ["1", "22", "333"] }
      ```
+3. `POST /api/v1/utils/text/pad`
+   - Request:
+     ```json
+     { "text": "7", "targetLength": 4, "alignment": "RIGHT" }
+     ```
+   - Response:
+     ```json
+     { "result": "   7", "alignment": "RIGHT", "paddingAdded": 3, "changed": true, "length": 4 }
+     ```
 
 #### Batch Hashing Jobs Utility
 1. `POST /api/v1/utils/jobs/hash`
@@ -739,6 +751,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 80 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
 | 81 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
 | 82 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
+| 83 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
 
 ### 4.4 Journalled operation catalogue
 Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
@@ -792,6 +805,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `TEXT_REGEX_MATCHES` | true | `POST /api/v1/utils/text/matches` |
 | `TEXT_WRAP` | true | `POST /api/v1/utils/text/wrap` |
 | `TEXT_LINES` | true | `POST /api/v1/utils/text/lines` |
+| `TEXT_PAD` | true | `POST /api/v1/utils/text/pad` |
 | `BATCH_HASH` | false | `POST /api/v1/utils/jobs/hash` |
 | `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/retry` |
 | `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/heartbeat` |

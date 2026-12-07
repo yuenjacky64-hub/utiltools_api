@@ -14,6 +14,8 @@ import com.example.utiltools.text.dto.TextReplaceRequest;
 import com.example.utiltools.text.dto.TextReplaceResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
+import com.example.utiltools.text.dto.TextPadRequest;
+import com.example.utiltools.text.dto.TextPadResponse;
 import com.example.utiltools.text.dto.TextSimilarityRequest;
 import com.example.utiltools.text.dto.TextSimilarityResponse;
 import com.example.utiltools.text.dto.TextStatsRequest;
@@ -210,5 +212,22 @@ public class TextController {
                     + "journalled as TEXT_LINES and can be replayed.")
     public ApiResponse<TextLinesResponse> lines(@Valid @RequestBody TextLinesRequest request) {
         return ApiResponse.success(auditedOperations.lines(request), "Text lines processed successfully");
+    }
+
+    @PostMapping("/pad")
+    @Operation(summary = "Pad text to a target width",
+            description = "Aligns text to targetLength code points by padding it with padCharacter: alignment "
+                    + "LEFT appends the padding, RIGHT prepends it and CENTER splits it with the extra pad "
+                    + "character on the right. alignment is required and case-insensitive (LEFT, RIGHT or CENTER) "
+                    + "and padCharacter defaults to a single space (U+0020) when omitted; it must be exactly one "
+                    + "Unicode code point. text is at most 1000000 code points and targetLength is between 1 and "
+                    + "1000000; anything outside those bounds, or an empty or multi-code-point padCharacter, "
+                    + "answers 400 VALIDATION_ERROR. Text already at least targetLength code points is returned "
+                    + "unchanged with paddingAdded 0 and changed false; otherwise the padded result is measured in "
+                    + "UTF-16 units and a result over 1000000 characters answers 400 BAD_REQUEST before the string "
+                    + "is allocated. Padding counts code points, not UTF-16 units, so an astral padCharacter yields "
+                    + "well-formed output. Every call is journalled as TEXT_PAD and can be replayed.")
+    public ApiResponse<TextPadResponse> pad(@Valid @RequestBody TextPadRequest request) {
+        return ApiResponse.success(auditedOperations.pad(request), "Text padded successfully");
     }
 }

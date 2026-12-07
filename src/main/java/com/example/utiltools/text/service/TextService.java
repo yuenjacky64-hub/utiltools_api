@@ -16,6 +16,8 @@ import com.example.utiltools.text.dto.TextLinesResponse;
 import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
+import com.example.utiltools.text.dto.TextPadRequest;
+import com.example.utiltools.text.dto.TextPadResponse;
 import com.example.utiltools.text.dto.TextStatsRequest;
 import com.example.utiltools.text.dto.TextStatsResponse;
 import com.example.utiltools.text.dto.TextTransformRequest;
@@ -108,6 +110,9 @@ public class TextService {
     /** REQ-01: the documented {@code text} budget for {@link #lines(TextLinesRequest)}, in code points. */
     public static final int MAX_TEXT_LINES_CODE_POINTS = 1_000_000;
 
+    /** REQ-01: the documented {@code text} budget for {@link #pad(TextPadRequest)}, in code points. */
+    public static final int MAX_TEXT_PAD_CODE_POINTS = 1_000_000;
+
     /** REQ-03: the closed set of line operations accepted by {@link #lines(TextLinesRequest)}. */
     private static final String LINES_TRIM = "TRIM";
 
@@ -121,6 +126,18 @@ public class TextService {
 
     private static final String ALLOWED_LINE_OPERATIONS =
             "TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC";
+
+    /** REQ-02: the closed set of alignments accepted by {@link #pad(TextPadRequest)}. */
+    private static final String ALLOWED_ALIGNMENTS = "LEFT, RIGHT, CENTER";
+
+    private static final String PAD_LEFT = "LEFT";
+
+    private static final String PAD_RIGHT = "RIGHT";
+
+    private static final String PAD_CENTER = "CENTER";
+
+    /** The documented {@code padCharacter} default when the request omits one. */
+    private static final String DEFAULT_PAD_CHARACTER = " ";
 
     private static final String ALLOWED_ACTIONS = "ENCODE, DECODE";
 
@@ -1468,6 +1485,90 @@ public class TextService {
         String result = String.join("\n", lines);
         return new TextLinesResponse(operation, result, inputLineCount, lines.size(), removedEmptyLines,
                 removedDuplicates, !result.equals(text), result.codePointCount(0, result.length()));
+    }
+
+    /**
+     * REQ-03: aligns a text to a target width, counted in <em>code points</em> and never in UTF-16
+     * units.
+     *
+     * <p>{@code LEFT} appends the padding, {@code RIGHT} prepends it, and {@code CENTER} splits the
+     * total with the extra pad character on the right (an odd {@code paddingAdded} therefore yields
+     * one more pad character on the right than on the left). Because the pad character is exactly one
+     * well-formed code point, {@link String#repeat(int)} can never split a surrogate pair, so the
+     * result stays well-formed even for an astral pad character.</p>
+     *
+     * <p>A text already at least {@code targetLength} code points is returned verbatim with
+     * {@code paddingAdded = 0} and {@code changed = false}: the fast path allocates nothing and skips
+     * the result bound, so a 1000000-code-point astral input (2000000 UTF-16 units) is legal once it
+     * already meets the width. Otherwise the padded result is bounded at {@link #MAX_RESULT_CHARS}
+     * characters (UTF-16 units) and refused with {@code 400 BAD_REQUEST} <em>before</em> it is
+     * allocated.</p>
+     *
+     * <p>The guards are ordered exactly like {@link #lines(TextLinesRequest)}: the out-of-contract
+     * text is refused before any result string is built, so a caller that bypasses bean validation
+     * cannot allocate past the bound. The U+0020 default is resolved here rather than in the DTO,
+     * which is what lets a journalled request with a null {@code padCharacter} replay byte-identically.
+     * Pure and deterministic: no clock, no regex, no shared mutable state.</p>
+     */
+    public TextPadResponse pad(TextPadRequest request) {
+        String text = request.text();
+        // Ordered guards first: an out-of-contract text is refused before its result is allocated.
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("text must not be blank");
+        }
+        if (text.codePointCount(0, text.length()) > MAX_TEXT_PAD_CODE_POINTS) {
+            throw new IllegalArgumentException("text must be at most 1000000 code points");
+        }
+        Integer requestedLength = request.targetLength();
+        if (requestedLength == null || requestedLength < 1 || requestedLength > 1_000_000) {
+            throw new IllegalArgumentException("targetLength must be between 1 and 1000000");
+        }
+        String requestedAlignment = request.alignment();
+        String alignment = requestedAlignment == null ? "" : requestedAlignment.trim().toUpperCase(Locale.ROOT);
+        switch (alignment) {
+            case PAD_LEFT, PAD_RIGHT, PAD_CENTER -> {
+                // Accepted: the closed set of alignments.
+            }
+            default -> throw new IllegalArgumentException("Unsupported alignment: '" + requestedAlignment
+                    + "'. Allowed values: " + ALLOWED_ALIGNMENTS);
+        }
+        String pad = request.padCharacter() == null ? DEFAULT_PAD_CHARACTER : request.padCharacter();
+        if (!isSingleWellFormedCodePoint(pad)) {
+            throw new IllegalArgumentException("padCharacter must be exactly one code point");
+        }
+
+        int targetLength = requestedLength;
+        int textCodePoints = text.codePointCount(0, text.length());
+        int paddingAdded = Math.max(0, targetLength - textCodePoints);
+        if (paddingAdded == 0) {
+            // Unchanged fast path: no allocation, no result-bound check.
+            return new TextPadResponse(text, alignment, 0, false, textCodePoints);
+        }
+        long resultUnits = (long) text.length() + (long) paddingAdded * pad.length();
+        if (resultUnits > MAX_RESULT_CHARS) {
+            throw new IllegalArgumentException("padded result exceeds 1000000 characters");
+        }
+        String result = switch (alignment) {
+            case PAD_RIGHT -> pad.repeat(paddingAdded) + text;
+            case PAD_CENTER -> {
+                int left = paddingAdded / 2;
+                int right = paddingAdded - left;
+                yield pad.repeat(left) + text + pad.repeat(right);
+            }
+            default -> text + pad.repeat(paddingAdded);
+        };
+        return new TextPadResponse(result, alignment, paddingAdded, true, result.codePointCount(0, result.length()));
+    }
+
+    /** {@code true} for a single, well-formed Unicode code point (no lone surrogate, no empty value). */
+    private static boolean isSingleWellFormedCodePoint(String value) {
+        if (value.codePointCount(0, value.length()) != 1) {
+            return false;
+        }
+        if (value.length() == 1) {
+            return !Character.isSurrogate(value.charAt(0));
+        }
+        return Character.isSurrogatePair(value.charAt(0), value.charAt(1));
     }
 
     /** The comparison key of a line: its {@code Locale.ROOT} lower-case form unless case-sensitive. */
