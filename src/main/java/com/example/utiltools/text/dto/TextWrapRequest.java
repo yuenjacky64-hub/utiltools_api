@@ -24,8 +24,10 @@ import jakarta.validation.constraints.NotNull;
  *
  * @param text           the text to reflow; must be non-blank and at most 1000000 code points
  * @param maxLineLength  the maximum code-point count of each emitted line; required, 1..1000000
- * @param breakLongWords optional; {@code true} hard-chunks a token longer than {@code maxLineLength}
- *                       at a code-point boundary, absent or {@code false} keeps it intact on its own line
+ * @param breakLongWords required; {@code true} hard-chunks a token longer than {@code maxLineLength}
+ *                       at a code-point boundary, {@code false} keeps it intact on its own line; a null
+ *                       or absent value answers {@code 400 VALIDATION_ERROR} with
+ *                       {@code "breakLongWords is required"}
  */
 public record TextWrapRequest(
         @NotBlank(message = "text is required")
@@ -36,6 +38,7 @@ public record TextWrapRequest(
         @Max(value = 1000000, message = "maxLineLength must be at most 1000000")
         Integer maxLineLength,
 
+        @NotNull(message = "breakLongWords is required")
         Boolean breakLongWords
 ) {
 

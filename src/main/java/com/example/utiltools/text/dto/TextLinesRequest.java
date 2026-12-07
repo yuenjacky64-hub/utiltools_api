@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 
 /**
@@ -27,9 +28,10 @@ import jakarta.validation.constraints.Pattern;
  * @param text          the text block to operate on; must be non-blank and at most 1000000 code points
  * @param operation     one of {@code TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC}; a
  *                      case-sensitive token on the wire, echoed upper-cased
- * @param caseSensitive optional; {@code true} compares lines exactly, absent or {@code false} compares
- *                      their {@code Locale.ROOT}-lowercased form for {@code DEDUPE}, {@code SORT_ASC}
- *                      and {@code SORT_DESC}
+ * @param caseSensitive required; {@code true} compares lines exactly, {@code false} compares their
+ *                      {@code Locale.ROOT}-lowercased form for {@code DEDUPE}, {@code SORT_ASC} and
+ *                      {@code SORT_DESC}; a null or absent value answers
+ *                      {@code 400 VALIDATION_ERROR} with {@code "caseSensitive is required"}
  */
 public record TextLinesRequest(
         @NotBlank(message = "text is required")
@@ -40,6 +42,7 @@ public record TextLinesRequest(
                 message = "Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC")
         String operation,
 
+        @NotNull(message = "caseSensitive is required")
         Boolean caseSensitive
 ) {
 

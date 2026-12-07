@@ -1826,7 +1826,8 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/wrap")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"text": "the quick brown fox jumps over the lazy dog", "maxLineLength": 11}
+                                {"text": "the quick brown fox jumps over the lazy dog", "maxLineLength": 11,
+                                 "breakLongWords": false}
                                 """))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true))
@@ -1868,7 +1869,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/wrap")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"text": "   ", "maxLineLength": 10}
+                                {"text": "   ", "maxLineLength": 10, "breakLongWords": false}
                                 """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.success").value(false))
@@ -1878,7 +1879,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/wrap")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"text": "abc"}
+                                {"text": "abc", "breakLongWords": false}
                                 """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
@@ -1887,7 +1888,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/wrap")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"text": "abc", "maxLineLength": 0}
+                                {"text": "abc", "maxLineLength": 0, "breakLongWords": false}
                                 """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
@@ -1896,7 +1897,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/wrap")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"text": "abc", "maxLineLength": 1000001}
+                                {"text": "abc", "maxLineLength": 1000001, "breakLongWords": false}
                                 """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
@@ -1906,12 +1907,44 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/wrap")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(
-                                java.util.Map.of("text", "a".repeat(1_000_001), "maxLineLength", 10))))
+                                java.util.Map.of("text", "a".repeat(1_000_001), "maxLineLength", 10,
+                                        "breakLongWords", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 code points")));
 
         // A rejected request never reaches the service, so it journals nothing.
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/wrap - null or absent breakLongWords returns 400 VALIDATION_ERROR")
+    void shouldRejectNullBreakLongWordsWith400ValidationError() throws Exception {
+        int entriesBefore = journal.size();
+
+        // absent: the field is optional no longer, so it must be supplied explicitly
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "ab abcdefg", "maxLineLength": 4}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("breakLongWords is required")));
+
+        // explicit null: indistinguishable from absent at the bean-validation layer, same envelope
+        mockMvc.perform(post("/api/v1/utils/text/wrap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "ab abcdefg", "maxLineLength": 4, "breakLongWords": null}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("breakLongWords is required")));
+
+        // validation runs before the controller body, so a rejected wrap journals nothing
         assertThat(journal.size()).isEqualTo(entriesBefore);
     }
 
@@ -1983,7 +2016,8 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "  b  \r\n  a  \r\n b \n", "operation", "TRIM"))))
+                                "text", "  b  \r\n  a  \r\n b \n", "operation", "TRIM",
+                                "caseSensitive", false))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.message").value("Text lines processed successfully"))
@@ -2000,7 +2034,8 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "  b  \r\n  a  \r\n b \n", "operation", "REMOVE_EMPTY"))))
+                                "text", "  b  \r\n  a  \r\n b \n", "operation", "REMOVE_EMPTY",
+                                "caseSensitive", false))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.result").value("  b  \n  a  \n b "))
                 .andExpect(jsonPath("$.data.inputLineCount").value(4))
@@ -2012,7 +2047,8 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "Apple\napple\nBANANA", "operation", "DEDUPE"))))
+                                "text", "Apple\napple\nBANANA", "operation", "DEDUPE",
+                                "caseSensitive", false))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.result").value("Apple\nBANANA"))
                 .andExpect(jsonPath("$.data.removedDuplicates").value(1))
@@ -2023,7 +2059,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "b\nA\na\nB", "operation", "SORT_ASC"))))
+                                "text", "b\nA\na\nB", "operation", "SORT_ASC", "caseSensitive", false))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.operation").value("SORT_ASC"))
                 .andExpect(jsonPath("$.data.result").value("A\na\nb\nB"))
@@ -2049,7 +2085,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "   ", "operation", "TRIM"))))
+                                "text", "   ", "operation", "TRIM", "caseSensitive", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
@@ -2058,7 +2094,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "abc", "operation", "SHUFFLE"))))
+                                "text", "abc", "operation", "SHUFFLE", "caseSensitive", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details",
@@ -2068,7 +2104,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "abc", "operation", "sort_asc"))))
+                                "text", "abc", "operation", "sort_asc", "caseSensitive", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details",
@@ -2076,7 +2112,7 @@ class TextControllerTest {
 
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(java.util.Map.of("text", "abc"))))
+                        .content(objectMapper.writeValueAsString(java.util.Map.of("text", "abc", "caseSensitive", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details", hasItem("operation is required")));
@@ -2085,7 +2121,8 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "a".repeat(1_000_001), "operation", "TRIM"))))
+                                "text", "a".repeat(1_000_001), "operation", "TRIM",
+                                "caseSensitive", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 code points")));
@@ -2095,12 +2132,44 @@ class TextControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/text/lines - null or absent caseSensitive returns 400 VALIDATION_ERROR")
+    void shouldRejectNullCaseSensitiveWith400ValidationError() throws Exception {
+        int entriesBefore = journal.size();
+
+        // absent: the field is optional no longer, so it must be supplied explicitly
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "Apple\\napple", "operation": "DEDUPE"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("caseSensitive is required")));
+
+        // explicit null: indistinguishable from absent at the bean-validation layer, same envelope
+        mockMvc.perform(post("/api/v1/utils/text/lines")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "Apple\\napple", "operation": "DEDUPE", "caseSensitive": null}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("caseSensitive is required")));
+
+        // validation runs before the controller body, so a rejected lines call journals nothing
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/text/lines - an oversized result returns 400 BAD_REQUEST (DOD-05)")
     void shouldRejectOversizedLinesResultWith400BadRequest() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "\uD83D\uDE00".repeat(500_001), "operation", "TRIM"))))
+                                "text", "\uD83D\uDE00".repeat(500_001), "operation", "TRIM",
+                                "caseSensitive", false))))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
@@ -2120,7 +2189,7 @@ class TextControllerTest {
         mockMvc.perform(post("/api/v1/utils/text/lines")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(java.util.Map.of(
-                                "text", "b\na\nB\n", "operation", "SORT_ASC"))))
+                                "text", "b\na\nB\n", "operation", "SORT_ASC", "caseSensitive", false))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.result").value("\na\nb\nB"));
 
