@@ -429,6 +429,10 @@ public class AuditedOperations {
                     "batch hashing runs asynchronously and is non-replayable");
             case CONTACT_SUBMIT -> throw new ReplayConflictException(null,
                     "a contact submission is queued, fenced and non-replayable");
+            // A lease renewal is wall-clock state on a live attempt: replaying it would extend a
+            // lease the reaper has already decided about, so it is audit-only.
+            case CONTACT_HEARTBEAT -> throw new ReplayConflictException(null,
+                    "a contact dispatch lease heartbeat is non-replayable");
         };
     }
 

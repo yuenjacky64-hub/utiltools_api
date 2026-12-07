@@ -59,7 +59,10 @@ public enum OperationType {
     // A contact submission's dispatch attempt is non-deterministic end to end: delivery has a
     // wall-clock lease, a retry budget, and an out-of-scope dispatcher seam, so the entry never
     // replays as if it were a live evaluation (like BATCH_HASH and DATETIME_CURRENT).
-    CONTACT_SUBMIT(false);
+    CONTACT_SUBMIT(false),
+    // A heartbeat only extends a wall-clock execution lease that the reaper already owns; a
+    // replayed renewal would extend a lease that no longer exists, so it is non-replayable.
+    CONTACT_HEARTBEAT(false);
 
     private final boolean deterministic;
 
