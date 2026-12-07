@@ -1635,7 +1635,7 @@ class TextServiceTest {
             Validator validator = factory.getValidator();
 
             Set<ConstraintViolation<TextLinesRequest>> blankText =
-                    validator.validate(new TextLinesRequest("   ", "TRIM", null));
+                    validator.validate(new TextLinesRequest("   ", "TRIM", false));
             assertThat(blankText).extracting(ConstraintViolation::getMessage)
                     .containsExactly("text is required");
 
@@ -1646,12 +1646,12 @@ class TextServiceTest {
 
             // the operation token is case-sensitive on the wire (plan §4.1), unlike TextTransformRequest
             Set<ConstraintViolation<TextLinesRequest>> lowercaseOperation =
-                    validator.validate(new TextLinesRequest("abc", "sort_asc", null));
+                    validator.validate(new TextLinesRequest("abc", "sort_asc", false));
             assertThat(lowercaseOperation).extracting(ConstraintViolation::getMessage)
                     .containsExactly("Supported operations: TRIM, REMOVE_EMPTY, DEDUPE, SORT_ASC, SORT_DESC");
 
             Set<ConstraintViolation<TextLinesRequest>> oversized =
-                    validator.validate(new TextLinesRequest("a".repeat(1_000_001), "TRIM", null));
+                    validator.validate(new TextLinesRequest("a".repeat(1_000_001), "TRIM", false));
             assertThat(oversized).extracting(ConstraintViolation::getMessage)
                     .containsExactly("text must be at most 1000000 code points");
         }
