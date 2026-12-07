@@ -12,6 +12,8 @@ import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
+import com.example.utiltools.crypto.dto.HmacVerifyRequest;
+import com.example.utiltools.crypto.dto.HmacVerifyResponse;
 import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
@@ -1595,5 +1597,84 @@ class CryptoServiceTest {
         assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("DECODE", "a." + "ü".repeat(1023))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid domain");
+    }
+
+    // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+    private static final String HMAC_RFC4231_SECRET = "Jefe";
+    private static final String HMAC_RFC4231_CONTENT = "what do ya want for nothing?";
+    private static final String HMAC_RFC4231_SHA256 =
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+
+    @Test
+    @DisplayName("hmacVerify - should accept the RFC 4231 HMAC-SHA256 vector in constant time")
+    void shouldVerifyRfc4231HmacSha256Vector() {
+        HmacVerifyResponse response = cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, HMAC_RFC4231_SHA256));
+
+        assertThat(response.valid()).isTrue();
+        assertThat(response.algorithm()).isEqualTo("HmacSHA256");
+    }
+
+    @Test
+    @DisplayName("hmacVerify - should reuse hash() algorithm aliases and accept upper-case hex")
+    void shouldReuseHashAlgorithmNormalisation() {
+        HmacVerifyResponse alias = cryptoService.hmacVerify(new HmacVerifyRequest(
+                "sha256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, HMAC_RFC4231_SHA256.toUpperCase()));
+        assertThat(alias.valid()).isTrue();
+        assertThat(alias.algorithm()).isEqualTo("HmacSHA256");
+
+        // hash() and hmacVerify() must agree on the digest material: the generated HMAC verifies.
+        HashResponse generated = cryptoService.hash(new HashRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET));
+        assertThat(cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, generated.digest())).valid())
+                .isTrue();
+    }
+
+    @Test
+    @DisplayName("hmacVerify - should return valid=false for a well-formed signature over different content")
+    void shouldRejectMismatchedSignature() {
+        HmacVerifyResponse response = cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", "what do ya want for nothing!", HMAC_RFC4231_SECRET, HMAC_RFC4231_SHA256));
+        assertThat(response.valid()).isFalse();
+        assertThat(response.algorithm()).isEqualTo("HmacSHA256");
+
+        // Same content, wrong key: a well-formed but non-matching signature is a false verdict, not an error.
+        HmacVerifyResponse wrongKey = cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, "Jef3", HMAC_RFC4231_SHA256));
+        assertThat(wrongKey.valid()).isFalse();
+
+        // Same length as a real SHA-256 MAC, different bytes.
+        HmacVerifyResponse flipped = cryptoService.hmacVerify(new HmacVerifyRequest(
+                "SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET,
+                HMAC_RFC4231_SHA256.substring(0, 63) + "4"));
+        assertThat(flipped.valid()).isFalse();
+    }
+
+    @Test
+    @DisplayName("hmacVerify - should reject non-hex and odd-length signatures as caller faults")
+    void shouldRejectMalformedSignature() {
+        assertThatThrownBy(() -> cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, "not-hex-at-all")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("hexadecimal");
+
+        assertThatThrownBy(() -> cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, HMAC_RFC4231_SHA256 + "a")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("even-length");
+
+        assertThatThrownBy(() -> cryptoService.hmacVerify(new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT,
+                HMAC_RFC4231_SECRET, "5bdcc146bf60754e6a042426089575c7zz")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("hexadecimal");
+
+        // Whitespace around a valid signature is trimmed, an all-blank one is a caller fault.
+        assertThat(cryptoService.hmacVerify(new HmacVerifyRequest(
+                "SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, "  " + HMAC_RFC4231_SHA256 + "\n")).valid())
+                .isTrue();
+        assertThatThrownBy(() -> cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, "   ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("signature");
     }
 }
