@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1261%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1316%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -49,7 +49,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, current global time |
 | **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
-| **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
+| **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, code-point padding/alignment, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
 ---
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1261 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1316 unit and integration tests)
 
 ---
 
@@ -196,6 +196,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/text/matches` | Report the matches of `pattern` in `text` without replacing anything: `matches` is a list of `{value, startCodePoint, endCodePoint}` with half-open **code-point** spans into the unmodified input, plus `totalMatches` (every non-empty match), `truncated` and the effective `caseSensitive` flag (`caseInsensitive` defaults to `false` and folds with Unicode case folding, not the ASCII-only `/replace` fold); at most `limit` matches are returned (`limit` defaults to `100`, `1..1000`), zero-width matches are skipped and never counted, the optional `timeoutMs` can only tighten the configured regex budget, and the call is journalled as `TEXT_REGEX_MATCHES` |
 | `POST` | `/api/v1/utils/text/wrap` | Reflow `text` into fixed-width lines at a **code-point** width: `Character.isWhitespace` code points separate words, separator runs collapse to one U+0020 between words and lines are joined with U+000A; with `breakLongWords` (required, no default) an overlong token is kept intact on a line of its own, while `true` hard-chunks it into pieces of at most `maxLineLength` code points without ever splitting a surrogate pair; `maxLineLength` is `1..1000000`, `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it) and a wrap whose result would exceed 1,000,000 characters answers `400 BAD_REQUEST` before allocating; reports `lineCount`, `longestLineLength`, `changed` and code-point `length`, and is journalled as `TEXT_WRAP` |
 | `POST` | `/api/v1/utils/text/lines` | Operate on **lines** instead of the whole string: `operation` is one of `TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`; `\r\n` and `\r` normalise to U+000A and the block is split with a `-1` limit, so a trailing newline stays a trailing empty line; `TRIM` strips each line, `REMOVE_EMPTY` drops lines whose stripped form is empty, `DEDUPE` keeps the first occurrence and `SORT_ASC`/`SORT_DESC` sort stably, both comparing a `Locale.ROOT` case-folded key unless `caseSensitive` (required, no default) is set and both emitting the original line text; `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it) and an LF-joined result over 1,000,000 characters answers `400 BAD_REQUEST`; reports `inputLineCount`, `outputLineCount`, `removedEmptyLines`, `removedDuplicates`, `changed` and code-point `length`, and is journalled as `TEXT_LINES` |
+| `POST` | `/api/v1/utils/text/pad` | Align `text` to a fixed **code-point** width: `LEFT` appends padding, `RIGHT` prepends it and `CENTER` splits the pad count with the extra character on the right; `alignment` is required and matched case-insensitively (`LEFT`, `RIGHT`, `CENTER`, echoed upper-cased), `targetLength` is `1..1000000` and `padCharacter` is optional, defaults to U+0020 and must be exactly one well-formed code point; `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it), a text already at or past `targetLength` is returned unchanged with `paddingAdded = 0` and `changed = false`, and a padded result over 1,000,000 characters answers `400 BAD_REQUEST` before allocating; reports `result`, `alignment`, `paddingAdded`, `changed` and code-point `length`, and is journalled as `TEXT_PAD` |
 | `POST` | `/api/v1/utils/jobs/hash` | Submit a bounded async batch-hash job; `202` with a job id, idempotent via `idempotencyKey` |
 | `GET` | `/api/v1/utils/jobs/{jobId}` | Poll job status: `QUEUED` / `RUNNING` / `CANCELLING` / `COMPLETED` / `FAILED` / `CANCELLED` |
 | `DELETE` | `/api/v1/utils/jobs/{jobId}` | Cancel a job: `QUEUED` → `CANCELLED` immediately, `RUNNING` → `CANCELLING` (`200`, idempotent, the worker stops at its next checkpoint); `409` `JOB_CANCELLATION_CONFLICT` for `COMPLETED`/`FAILED` |
@@ -1973,7 +1974,7 @@ All forty-seven journalled utility operations — `datetime/convert`, `datetime/
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
-`text/diff`, `text/matches`, `text/wrap`, `text/lines` — are recorded in a **bounded
+`text/diff`, `text/matches`, `text/wrap`, `text/lines`, `text/pad` — are recorded in a **bounded
 in-memory journal** so a failed
 hash, JSON query, datetime conversion or text operation leaves a trace of what actually executed, and a retry
 can be verified against the original outcome without ever mutating the original entry.
@@ -2962,6 +2963,61 @@ characters answers `400 BAD_REQUEST` with `text-lines result exceeds 1000000 cha
 built. `POST /api/v1/utils/text/lines` is journalled as `TEXT_LINES` and
 `POST /api/v1/utils/audit/entries/{id}/replay` re-executes `lines` from the stored request, reporting
 `VERIFIED` without appending a new entry or mutating the original one.
+
+#### Pad
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/text/pad \
+  -H 'Content-Type: application/json' \
+  -d '{ "text": "7", "targetLength": 4, "alignment": "right" }'
+```
+
+```json
+{
+  "success": true,
+  "message": "Text padded successfully",
+  "data": {
+    "result": "   7",
+    "alignment": "RIGHT",
+    "paddingAdded": 3,
+    "changed": true,
+    "length": 4
+  },
+  "timestamp": "2026-01-01T00:00:00Z",
+  "requestId": "b7d1e2f3-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+}
+```
+
+| Field | Type | Required | Default | Meaning |
+| :--- | :--- | :--- | :--- | :--- |
+| `text` | string | yes | — | Input text, non-blank, at most 1000000 code points |
+| `targetLength` | integer | yes | — | Target width in code points, `1..1000000` |
+| `alignment` | string | yes | — | One of `LEFT`, `RIGHT`, `CENTER`, matched **case-insensitively** and echoed upper-cased |
+| `padCharacter` | string | no | U+0020 | Exactly one well-formed Unicode code point (an astral character is allowed, a lone surrogate is not) |
+
+| Response field | Definition |
+| :--- | :--- |
+| `result` | the padded (or unchanged) text |
+| `alignment` | the canonical (upper-cased) alignment that ran |
+| `paddingAdded` | pad characters inserted, counted in code points; `0` when the text was already wide enough |
+| `changed` | `true` when `result` differs from the submitted `text` |
+| `length` | code-point length of `result` |
+
+**Alignment.** `LEFT` appends the pad character (`"7"` becomes `"7   "`), `RIGHT` prepends it (`"   7"`) and
+`CENTER` splits the pad count so the extra pad character — when the count is odd — always lands on the
+**right**: `"ab"` at `targetLength = 5` is `"-ab--"`, never `"--ab-"`. The whole operation counts code points,
+so an astral `padCharacter` such as U+1F642 adds one to `paddingAdded` and one to `length` while contributing
+two UTF-16 units, and surrogate pairs are never split. A `text` already at or past `targetLength` is returned
+verbatim with `paddingAdded = 0` and `changed = false`.
+
+**Bounds and journal.** `text` is bounded at 1,000,000 code points by bean validation, so a violation answers
+`400 VALIDATION_ERROR` and is never journalled; so do a missing `targetLength` or `alignment`, an out-of-range
+`targetLength`, and an empty or multi-code-point `padCharacter`. A padded result over 1,000,000 characters
+answers `400 BAD_REQUEST` with `padded result exceeds 1000000 characters` before the result is built, while the
+unchanged short-circuit is not subject to that result bound. `POST /api/v1/utils/text/pad` is journalled as
+`TEXT_PAD`, and `POST /api/v1/utils/audit/entries/{id}/replay` re-executes `pad` from the stored request —
+including the stored `padCharacter`, or the U+0020 default when the field was absent — reporting `VERIFIED`
+without appending a new entry or mutating the original one.
 
 #### Journal & replay
 
