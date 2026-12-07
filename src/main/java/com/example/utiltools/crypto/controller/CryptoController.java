@@ -142,7 +142,7 @@ public class CryptoController {
     }
 
     @GetMapping("/uuid/inspect")
-    @Operation(summary = "Inspect an existing UUID", description = "Validates an existing UUID in canonical (8-4-4-4-12) or compact (32-hex) form, case-insensitively, and reports the normalised canonical and compact forms, version (0-15), variant (RFC_4122/NCS/MICROSOFT/FUTURE) and, for version 7, the 48-bit unixTimestampMillis; read-only, not journalled")
+    @Operation(summary = "Inspect an existing UUID", description = "Validates an existing UUID in canonical (8-4-4-4-12) or compact (32-hex) form, case-insensitively, and reports the normalised canonical and compact forms, version (0-15), variant (RFC_4122/NCS/MICROSOFT/FUTURE) and, for versions 1, 6 and 7, the unixTimestampMillis (v1 and v6 recovered from the 60-bit Gregorian 100 ns timestamp, v7 from the 48-bit millisecond prefix), while version 8 stays vendor-specific and reports no timestamp; read-only, not journalled")
     public ApiResponse<UuidInspectResponse> uuidInspect(
             @RequestParam(value = "value", required = false) String value) {
         UuidInspectResponse result = cryptoService.inspectUuid(value);
