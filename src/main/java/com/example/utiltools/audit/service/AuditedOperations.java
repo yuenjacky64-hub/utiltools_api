@@ -15,6 +15,8 @@ import com.example.utiltools.crypto.dto.ChecksumResponse;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
+import com.example.utiltools.crypto.dto.IdnRequest;
+import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
@@ -214,6 +216,10 @@ public class AuditedOperations {
         return record(OperationType.CRYPTO_URL_PARSE, request, () -> cryptoService.parseUrl(request));
     }
 
+    public IdnResponse idn(IdnRequest request) {
+        return record(OperationType.CRYPTO_IDN, request, () -> cryptoService.idn(request));
+    }
+
     public UuidResponse uuid(int count, boolean compact, String version) {
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("count", count);
@@ -360,6 +366,7 @@ public class AuditedOperations {
             case CRYPTO_CHECKSUM -> cryptoService.checksum((ChecksumRequest) request);
             case CRYPTO_URL -> cryptoService.url((UrlRequest) request);
             case CRYPTO_URL_PARSE -> cryptoService.parseUrl((UrlParseRequest) request);
+            case CRYPTO_IDN -> cryptoService.idn((IdnRequest) request);
             case CRYPTO_UUID -> cryptoService.generateUuids(intOf(request, "count"), booleanOf(request, "compact"),
                     stringOf(request, "version"));
             case CRYPTO_JWT_DECODE -> cryptoService.jwtDecode((JwtDecodeRequest) request);

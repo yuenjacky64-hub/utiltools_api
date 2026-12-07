@@ -14,6 +14,8 @@ import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
+import com.example.utiltools.crypto.dto.IdnRequest;
+import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -118,6 +120,18 @@ public class CryptoController {
     public ApiResponse<UrlParseResponse> parseUrl(@Valid @RequestBody UrlParseRequest request) {
         UrlParseResponse result = auditedOperations.parseUrl(request);
         return ApiResponse.success(result, "URL parse completed successfully");
+    }
+
+    @PostMapping("/idn")
+    @Operation(summary = "Convert IDN domains between Unicode and Punycode (xn--)",
+            description = "Converts an internationalized domain name with java.net.IDN: ENCODE returns the "
+                    + "ASCII/Punycode form (IDN.toASCII with STD3 ASCII rules), DECODE returns the Unicode form "
+                    + "(IDN.toUnicode). The response always carries both ascii and unicode so a round trip can be "
+                    + "checked in one call; changed reports whether input differs from result. Journalled as "
+                    + "CRYPTO_IDN.")
+    public ApiResponse<IdnResponse> idn(@Valid @RequestBody IdnRequest request) {
+        IdnResponse result = auditedOperations.idn(request);
+        return ApiResponse.success(result, "IDN conversion completed successfully");
     }
 
     @PostMapping("/jwt/decode")

@@ -12,6 +12,8 @@ import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
+import com.example.utiltools.crypto.dto.IdnRequest;
+import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -1413,5 +1415,129 @@ class CryptoServiceTest {
         assertThatThrownBy(() -> cryptoService.checksum(new ChecksumRequest("CRC32", null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("content is required");
+    }
+
+    @Test
+    @DisplayName("idn - should convert the known Unicode/Punycode vectors in both directions")
+    void shouldConvertIdnKnownVectors() {
+        IdnResponse munich = cryptoService.idn(new IdnRequest("ENCODE", "münchen.de"));
+        assertThat(munich.action()).isEqualTo("ENCODE");
+        assertThat(munich.input()).isEqualTo("münchen.de");
+        assertThat(munich.result()).isEqualTo("xn--mnchen-3ya.de");
+        assertThat(munich.ascii()).isEqualTo("xn--mnchen-3ya.de");
+        assertThat(munich.unicode()).isEqualTo("münchen.de");
+        assertThat(munich.changed()).isTrue();
+
+        IdnResponse buecher = cryptoService.idn(new IdnRequest("ENCODE", "bücher.example"));
+        assertThat(buecher.result()).isEqualTo("xn--bcher-kva.example");
+        assertThat(buecher.ascii()).isEqualTo("xn--bcher-kva.example");
+        assertThat(buecher.unicode()).isEqualTo("bücher.example");
+
+        // DECODE walks the same vector back; ascii stays the Punycode form.
+        IdnResponse decodeMunich = cryptoService.idn(new IdnRequest("DECODE", "xn--mnchen-3ya.de"));
+        assertThat(decodeMunich.action()).isEqualTo("DECODE");
+        assertThat(decodeMunich.input()).isEqualTo("xn--mnchen-3ya.de");
+        assertThat(decodeMunich.result()).isEqualTo("münchen.de");
+        assertThat(decodeMunich.ascii()).isEqualTo("xn--mnchen-3ya.de");
+        assertThat(decodeMunich.unicode()).isEqualTo("münchen.de");
+        assertThat(decodeMunich.changed()).isTrue();
+
+        IdnResponse decodeBuecher = cryptoService.idn(new IdnRequest("DECODE", "xn--bcher-kva.example"));
+        assertThat(decodeBuecher.result()).isEqualTo("bücher.example");
+        assertThat(decodeBuecher.ascii()).isEqualTo("xn--bcher-kva.example");
+
+        // Already-ASCII input is unchanged by ENCODE.
+        IdnResponse ascii = cryptoService.idn(new IdnRequest("ENCODE", "example.com"));
+        assertThat(ascii.result()).isEqualTo("example.com");
+        assertThat(ascii.ascii()).isEqualTo("example.com");
+        assertThat(ascii.unicode()).isEqualTo("example.com");
+        assertThat(ascii.changed()).isFalse();
+
+        // DECODE of an already-Unicode name reports changed == false, not an error.
+        IdnResponse unicodeDecode = cryptoService.idn(new IdnRequest("DECODE", "münchen.de"));
+        assertThat(unicodeDecode.result()).isEqualTo("münchen.de");
+        assertThat(unicodeDecode.changed()).isFalse();
+    }
+
+    @Test
+    @DisplayName("idn - should fold case, trim the domain and reject invalid names")
+    void shouldNormaliseIdnActionAndRejectInvalidNames() {
+        // Action is normalised with Locale.ROOT and the domain is trimmed before conversion.
+        IdnResponse folded = cryptoService.idn(new IdnRequest("encode", "  MÜNCHEN.DE  "));
+        assertThat(folded.action()).isEqualTo("ENCODE");
+        assertThat(folded.input()).isEqualTo("MÜNCHEN.DE");
+        assertThat(folded.result()).isEqualTo("xn--mnchen-3ya.DE");
+        assertThat(folded.unicode()).isEqualTo("MÜNCHEN.DE");
+        assertThat(folded.changed()).isTrue();
+
+        // DECODE of the uppercase ACE form is accepted (the ACE prefix is case-insensitive).
+        IdnResponse lowerCase = cryptoService.idn(new IdnRequest("decode", "XN--MNCHEN-3YA.DE"));
+        assertThat(lowerCase.action()).isEqualTo("DECODE");
+        assertThat(lowerCase.result()).isEqualTo("MüNCHEN.DE");
+        assertThat(lowerCase.ascii()).isEqualTo("XN--MNCHEN-3YA.DE");
+
+        assertThatThrownBy(() -> cryptoService.idn(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request is required");
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest(null, "münchen.de")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("action must not be blank");
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("  ", "münchen.de")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("action must not be blank");
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("PUNYCODE", "münchen.de")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid action: PUNYCODE");
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("domain must not be blank");
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", "   ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("domain must not be blank");
+
+        // Empty label, non-LDH ASCII and a 64-octet label are all invalid names.
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", "a..b")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", "a_b.example")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+        String longLabel = "a".repeat(64) + ".example";
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", longLabel)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+        // The 253-character bound is measured on the converted ASCII form.
+        String longAscii = String.join(".", java.util.Collections.nCopies(4, "a".repeat(63)));
+        assertThat(longAscii).hasSize(255);
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", longAscii)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("253");
+    }
+
+    @Test
+    @DisplayName("idn - should reject a label in the 1001..1024 code-unit window as a caller fault")
+    void shouldRejectIdnLabelBeyondThePunycodeEncoderLimit() {
+        // @Size(max = 1024) on IdnRequest admits these names, but IDN.toASCII caps each label at 1000
+        // code units and, from 1001 onwards, raises a plain RuntimeException. Both shapes must surface
+        // as IllegalArgumentException (HTTP 400) rather than falling through to the 500 handler.
+        String atEncoderLimit = "ü".repeat(1001);
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", atEncoderLimit)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+
+        String atDtoCap = "ü".repeat(1024);
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", atDtoCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+
+        // The bounded 1000-code-unit label is still rejected by the JDK itself, not by the pre-check.
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("ENCODE", "ü".repeat(1000))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
+
+        // The DECODE path runs the same guard, and a replay payload has no bean validation behind it.
+        assertThatThrownBy(() -> cryptoService.idn(new IdnRequest("DECODE", "a." + "ü".repeat(1023))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid domain");
     }
 }
