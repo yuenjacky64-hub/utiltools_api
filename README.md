@@ -230,7 +230,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/maintenance/resume` | The token-fenced release of the gate: requires the exact active `suspensionId`; a missing, blank, oversized or stale token, or a resume with no gate active, is `409` `PASS_SUSPENSION_CONFLICT` and leaves the gate and every pass row byte-identical; resume resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN` stays `OPEN` |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
-| `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header, `400` `VALIDATION_ERROR` for a malformed body, `409` `PASS_RESET_CONFLICT` for a stale failure count, a non-`OPEN` target, an unknown fingerprint or a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
+| `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header or for a body that cannot be decoded as JSON, `400` `VALIDATION_ERROR` for a decoded body that fails validation, `409` `PASS_RESET_CONFLICT` for a stale failure count, a non-`OPEN` target, an unknown fingerprint or a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
 
@@ -3951,9 +3951,11 @@ available while suspended.
 ### Fingerprint reset endpoint (operator)
 
 The per-fingerprint JSONPath circuit breaker quarantines a caller after its consecutive-failure
-threshold and then refuses every request under that fingerprint until `resilience-cooldown-ms`
-expires. Once the root cause is repaired, an operator closes exactly one quarantined fingerprint
-without waiting out the cooldown or restarting the process:
+threshold and then refuses every request under that fingerprint until its 30-second cooldown
+expires. That cooldown is a built-in default (`CircuitBreakerConfig.defaults()`), not a configurable
+property — nothing in `application.properties` changes it. Once the root cause is repaired, an
+operator closes exactly one quarantined fingerprint without waiting out the cooldown or restarting
+the process:
 
 ```http
 POST /api/v1/utils/resilience/reset
@@ -3968,6 +3970,11 @@ X-Client-Fingerprint: fp-a
 | `X-Client-Fingerprint` | Required; `[A-Za-z0-9_.:-]{1,64}`. A missing, blank or malformed value is `400 BAD_REQUEST` with `error: "BAD_REQUEST"` and the message `X-Client-Fingerprint must match [A-Za-z0-9_.:-]{1,64}` — a privileged reset never falls back to the `default` machine |
 | `expectedState` | Required; must be `OPEN`. Any other value (or a missing one) is `400 VALIDATION_ERROR` |
 | `expectedConsecutiveFailures` | Required; a positive integer (`>= 1`); anything else is `400 VALIDATION_ERROR`. It must equal the live count reported by `GET /api/v1/utils/resilience` |
+
+Both `400` paths are a `BAD_REQUEST` HTTP status, but the error code differs: a body that cannot be
+decoded as JSON never reaches bean validation and is `400 BAD_REQUEST`
+(`Malformed JSON request body: …`), while a decoded body whose fields fail `@Valid` is
+`400 VALIDATION_ERROR` (`Validation failed` with `details` listing the field messages).
 
 **Success (`200`).** Exactly one caller wins: the fingerprint moves `OPEN` -> `CLOSED`,
 `consecutiveFailures` and `consecutiveSuccesses` drop to `0`, `resetAt` and
@@ -4020,14 +4027,17 @@ counters, deadlines and the audit trail are unchanged, and no `OPERATOR_RESET` r
 
 `details` also echoes the bounded `pass` (the normalised fingerprint, at most 40 characters),
 `actualState`, `actualConsecutiveFailures` and `expectedConsecutiveFailures`. The message is
-clamped to 200 characters and is assembled only from the fingerprint, `CircuitState` enum names
-and integer counters — never from caller-supplied text. Concurrent or retried resets are
-single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no extra audit row.
+clamped to 200 characters and is assembled only from the normalised `pass` (the caller-named
+fingerprint, bounded to 40 printable characters with control characters replaced),
+`CircuitState` enum names and integer counters: it never echoes the caller's request body or free
+text, and the fingerprint it does echo is the bounded, sanitised header value. Concurrent or
+retried resets are single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no
+extra audit row.
 
 **This is an operator action, not a utility operation.** Unlike `/api/v1/utils/json/query` and
 the other tool endpoints, a successful reset creates **no `OperationType` journal entry** — the
 `OPERATOR_RESET` transition row returned in `data.transition` is the audit surface. The operation
-journal (`GET /api/v1/utils/operations`) is therefore unchanged by a reset.
+journal (`GET /api/v1/utils/audit/entries`) is therefore unchanged by a reset.
 
 ---
 
