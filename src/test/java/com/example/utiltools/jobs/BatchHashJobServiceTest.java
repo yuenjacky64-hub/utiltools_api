@@ -23,6 +23,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -4345,8 +4346,11 @@ class BatchHashJobServiceTest {
 
     /**
      * DOD-03 / REQ-02: every other ineligible generation - a job already at {@code maxAttempts}, a
-     * live RUNNING job that never produced failed-item evidence, and a COMPLETED job - is the same
-     * conflict and mutates nothing.
+     * live RUNNING job that never produced failed-item evidence, a COMPLETED job, a reaped
+     * lease-expired job whose {@code failedItems} set is empty, and a FAILED job carrying a
+     * non-{@code BATCH_ITEM_HASH_FAILED} error code with failed items recorded - is the same conflict
+     * and mutates nothing. The last two cases exist so both narrowing clauses of
+     * {@code rehashEligible} are regression-protected one at a time, not only in combination.
      */
     @Test
     @DisplayName("retry-failed - every ineligible generation is a conflict that mutates nothing")
@@ -4400,6 +4404,55 @@ class BatchHashJobServiceTest {
             assertThat(finished.getJob(completed.jobId())).isEqualTo(completedBefore);
         } finally {
             finished.shutdown();
+        }
+
+        // 4) Reaped lease expiry: FAILED, but with EXECUTION_LEASE_EXPIRED and an empty failed-items
+        //    set - the error code and the evidence clause both refuse it, so a reaped job can never be
+        //    requeued as if the operator had asked for an item rehash.
+        MutableJobClock reapedClock = new MutableJobClock(LEASE_START);
+        LeaseCryptoService reapedCrypto = new LeaseCryptoService("reaped");
+        BatchHashJobService reaped = new BatchHashJobService(
+                reapedCrypto, 1, 10, 300, 3, LEASE_SECONDS, 5000, reapedClock);
+        service = reaped; // reapStalledJob submits through the field
+        try {
+            BatchHashJobResponse reapedBefore = reapStalledJob(reapedClock, reapedCrypto, "reaped");
+            assertThat(reapedBefore.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
+            assertThat(reapedBefore.failedItems()).isEmpty();
+            assertThatThrownBy(() -> reaped.retryFailedItems(reapedBefore.jobId(), 1))
+                    .isInstanceOf(JobRetryConflictException.class);
+            assertThat(reaped.getJob(reapedBefore.jobId())).isEqualTo(reapedBefore);
+            assertThat(reapedCrypto.count("reaped")).isEqualTo(1); // nothing was rehashed
+        } finally {
+            reapedCrypto.unblock("reaped");
+            reaped.shutdown();
+        }
+
+        // 5) A FAILED generation carrying failed-item evidence but a different error code: only the
+        //    error-code clause refuses it, so widening that clause to "any FAILED job" cannot pass.
+        BatchHashJobService otherError = new BatchHashJobService(new CryptoService(), 1, 10, 300, 3);
+        service = otherError;
+        try {
+            putJobRow("job-other-error", JobStatus.FAILED, 0,
+                    BatchHashJobService.EXECUTION_LEASE_EXPIRED, null, null);
+            Object row = jobRows().get("job-other-error");
+            BitSet failedIndices = readField(row, "failedItems");
+            failedIndices.set(0); // non-empty failed-item evidence...
+            Map<Integer, String> rowItemErrors = readField(row, "itemErrors");
+            rowItemErrors.put(0, "lease expired mid-item");
+            BatchHashJobResponse otherBefore = otherError.getJob("job-other-error");
+            Map<String, String> rowsBefore = jobRowSnapshot();
+            assertThat(otherBefore.status()).isEqualTo(JobStatus.FAILED);
+            assertThat(otherBefore.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
+            assertThat(otherBefore.failedItems()).containsExactly(0);
+
+            // expectedAttempt matches the row's attempt (1), so the error code is the only refusal.
+            assertThatThrownBy(() -> otherError.retryFailedItems("job-other-error", 1))
+                    .isInstanceOf(JobRetryConflictException.class);
+            assertThat(otherError.getJob("job-other-error")).isEqualTo(otherBefore);
+            assertThat(jobRowSnapshot()).isEqualTo(rowsBefore);
+            assertThat(otherError.reservedCapacityForTests()).isZero();
+        } finally {
+            otherError.shutdown();
         }
     }
 
@@ -4523,6 +4576,47 @@ class BatchHashJobServiceTest {
             laneCrypto.unblock("gate");
             lane.shutdown();
         }
+    }
+
+    /**
+     * DOD-07 / REQ-04 (NIT-01): the third refusal lane - a drained service whose dispatcher can no
+     * longer accept work, so {@code enqueue} answers {@code false} - restores the same FAILED snapshot,
+     * removes the new generation's request-id mapping, releases the reservation exactly once and
+     * consumes no attempt. The quota and capacity lanes are covered by the previous test; this closes
+     * the shutdown/drain arm of the same rollback.
+     */
+    @Test
+    @DisplayName("retry-failed - a drained lane refuses the rehash and restores the FAILED snapshot")
+    void shouldRestoreExactFailedSnapshotWhenRehashLaneIsDrained() throws Exception {
+        RehashCryptoService crypto = new RehashCryptoService(Map.of("bravo", 1), Set.of());
+        BatchHashJobService drained = new BatchHashJobService(crypto, 1, 10, 300, 3);
+        service = drained;
+        BatchHashJobResponse failed = awaitStatus(drained.submit(
+                new BatchHashRequest("SHA-256", PARTIAL_ITEMS, null, null)).jobId(), JobStatus.FAILED);
+        BatchHashJobResponse before = drained.getJob(failed.jobId());
+        Map<Integer, String> itemErrorsBefore = itemErrors(failed.jobId());
+        int capacityBefore = drained.reservedCapacityForTests();
+        assertThat(before.error()).isEqualTo("BATCH_ITEM_HASH_FAILED");
+        assertThat(before.failedItems()).containsExactly(1);
+        assertThat(itemErrorsBefore).containsKey(1);
+
+        drained.shutdown(); // dispatcher and lanes are gone: enqueue() can only answer false now
+
+        assertThatThrownBy(() -> drained.retryFailedItems(failed.jobId(), 1))
+                .isInstanceOf(JobQueueFullException.class);
+
+        BatchHashJobResponse after = drained.getJob(failed.jobId());
+        assertThat(after).isEqualTo(before); // every projected field, byte for byte
+        assertThat(after.status()).isEqualTo(JobStatus.FAILED);
+        assertThat(after.attempt()).isEqualTo(1);
+        assertThat(after.error()).isEqualTo("BATCH_ITEM_HASH_FAILED");
+        assertThat(after.completedAt()).isEqualTo(before.completedAt());
+        assertThat(after.deadlineAt()).isEqualTo(before.deadlineAt());
+        assertThat(after.completedItems()).isEqualTo(before.completedItems());
+        assertThat(after.failedItems()).containsExactly(1);
+        assertThat(itemErrors(failed.jobId())).isEqualTo(itemErrorsBefore);
+        assertThat(drained.reservedCapacityForTests()).isEqualTo(capacityBefore);
+        assertThat(crypto.count("bravo")).isEqualTo(1); // nothing was rehashed
     }
 
     /**

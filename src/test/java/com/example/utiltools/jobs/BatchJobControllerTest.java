@@ -617,7 +617,7 @@ class BatchJobControllerTest {
     /** DOD-06 / REQ-01: expectedAttempt is required and must be at least 1; both are 400. */
     @Test
     @DisplayName("POST /api/v1/utils/jobs/{jobId}/retry-failed - a missing or non-positive fence is 400")
-    void shouldReturn400WhenRehashFenceIsMissingOrNonPositive() throws Exception {
+    void shouldReturn400WhenExpectedAttemptIsMissingOrNonPositive() throws Exception {
         mockMvc.perform(post("/api/v1/utils/jobs/job-failed-items/retry-failed")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
