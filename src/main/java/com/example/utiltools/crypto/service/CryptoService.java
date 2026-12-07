@@ -111,6 +111,12 @@ public class CryptoService {
     private static final long UUID_V8_VARIANT_BITS = 0x8000000000000000L;
     private static final long NEVER_MINTED = -1L;
 
+    // 100 ns intervals between the Gregorian epoch (1582-10-15) and the unix epoch (1970-01-01).
+    private static final long GREGORIAN_UNIX_EPOCH_100NS = 122_192_928_000_000_000L;
+    private static final long UUID_TICKS_PER_MILLI = 10_000L;
+    private static final long UUID_TIME_HI_MASK = 0xFFFL;
+    private static final long UUID_TIME_MID_MASK = 0xFFFFL;
+
     private static final int JWT_MAX_TOKEN_LENGTH = 16384;
     private static final int JWT_SEGMENT_COUNT = 3;
     private static final String JWT_SEGMENT_SEPARATOR_REGEX = "\\.";
@@ -818,8 +824,11 @@ public class CryptoService {
      *
      * <p>Reported fields: the normalised lowercase {@code canonical} form, the lowercase
      * {@code compact} form, the version nibble (0-15), the variant per RFC 4122/9562
-     * ({@code RFC_4122}, {@code NCS}, {@code MICROSOFT} or {@code FUTURE}) and, only for version 7,
-     * the 48-bit unix-millisecond prefix as {@code unixTimestampMillis} (otherwise {@code null}).
+     * ({@code RFC_4122}, {@code NCS}, {@code MICROSOFT} or {@code FUTURE}) and {@code unixTimestampMillis}:
+     * for version 7 the 48-bit unix-millisecond prefix; for versions 1 and 6 the recovered 60-bit
+     * Gregorian timestamp converted with {@link Math#floorDiv(long, long)}, which is negative for
+     * identifiers minted before 1970-01-01; every other version, including version 8 whose layout
+     * RFC 9562 leaves vendor-defined, reports {@code null}.
      *
      * <p>Read-only: this method never writes an audit journal entry.
      */
@@ -844,13 +853,33 @@ public class CryptoService {
         long leastSignificantBits = Long.parseUnsignedLong(compact, 16, 32, 16);
         int version = (int) ((mostSignificantBits >>> 12) & 0xF);
         String variant = uuidVariantName((int) ((leastSignificantBits >>> 60) & 0xF));
-        Long unixTimestampMillis = version == 7 ? (mostSignificantBits >>> 16) : null;
+        Long unixTimestampMillis = uuidTimestampMillis(mostSignificantBits, version);
         return new UuidInspectResponse(
                 new UUID(mostSignificantBits, leastSignificantBits).toString(),
                 compact,
                 version,
                 variant,
                 unixTimestampMillis);
+    }
+
+    private static Long uuidTimestampMillis(long mostSignificantBits, int version) {
+        if (version == 7) {
+            return mostSignificantBits >>> 16;                 // unchanged v7 behaviour
+        }
+        long gregorian100ns;
+        if (version == 1) {
+            long timeLow = mostSignificantBits >>> 32;                             // bits 63-32
+            long timeMid = (mostSignificantBits >>> 16) & UUID_TIME_MID_MASK;      // bits 31-16
+            long timeHi = mostSignificantBits & UUID_TIME_HI_MASK;                 // low 12 of 15-0
+            gregorian100ns = (timeHi << 48) | (timeMid << 32) | timeLow;
+        } else if (version == 6) {
+            long timeHigh = mostSignificantBits >>> 16;                            // top 48 timestamp bits
+            long timeLow = mostSignificantBits & UUID_TIME_HI_MASK;                // low 12 timestamp bits
+            gregorian100ns = (timeHigh << 12) | timeLow;
+        } else {
+            return null;                                       // v2, v3, v4, v5, v8 and the rest stay opaque
+        }
+        return Math.floorDiv(gregorian100ns - GREGORIAN_UNIX_EPOCH_100NS, UUID_TICKS_PER_MILLI);
     }
 
     private static String uuidVariantName(int variantNibble) {

@@ -521,6 +521,62 @@ class CryptoServiceTest {
     }
 
     @Test
+    @DisplayName("Should report the recovered Gregorian millisecond for the UUIDv1 vector")
+    void shouldInspectV1VectorReturnsGregorianMillis() {
+        UuidInspectResponse inspect = cryptoService.inspectUuid("f81d4fae-7dec-11d0-a765-00a0c91e6bf6");
+        assertThat(inspect.version()).isEqualTo(1);
+        assertThat(inspect.variant()).isEqualTo("RFC_4122");
+        assertThat(inspect.canonical()).isEqualTo("f81d4fae-7dec-11d0-a765-00a0c91e6bf6");
+        assertThat(inspect.compact()).isEqualTo("f81d4fae7dec11d0a76500a0c91e6bf6");
+        assertThat(inspect.unixTimestampMillis()).isEqualTo(854991792216L);
+    }
+
+    @Test
+    @DisplayName("Should report the recovered Gregorian millisecond for the UUIDv6 vector")
+    void shouldInspectV6VectorReturnsGregorianMillis() {
+        UuidInspectResponse inspect = cryptoService.inspectUuid("1EC9414C-232A-6B00-B3C8-9F6BDECED846");
+        assertThat(inspect.version()).isEqualTo(6);
+        assertThat(inspect.variant()).isEqualTo("RFC_4122");
+        assertThat(inspect.canonical()).isEqualTo("1ec9414c-232a-6b00-b3c8-9f6bdeced846");
+        assertThat(inspect.compact()).isEqualTo("1ec9414c232a6b00b3c89f6bdeced846");
+        assertThat(inspect.unixTimestampMillis()).isEqualTo(1645557742000L);
+    }
+
+    @Test
+    @DisplayName("shouldInspectTimestampOnlyForTimeBasedVersions")
+    void shouldInspectTimestampOnlyForTimeBasedVersions() {
+        assertThat(cryptoService.inspectUuid("550e8400-e29b-41d4-a716-446655440000").unixTimestampMillis()).isNull();
+        assertThat(cryptoService.inspectUuid("017f22e2-79b0-8ccc-8ddd-0123456789ab").unixTimestampMillis()).isNull();
+
+        assertThat(cryptoService.inspectUuid("f81d4fae-7dec-11d0-a765-00a0c91e6bf6").unixTimestampMillis())
+                .isEqualTo(854991792216L);
+        assertThat(cryptoService.inspectUuid("1EC9414C-232A-6B00-B3C8-9F6BDECED846").unixTimestampMillis())
+                .isEqualTo(1645557742000L);
+
+        String compactV7 = cryptoService.generateUuids(1, true, "V7").uuids().getFirst();
+        assertThat(cryptoService.inspectUuid(compactV7).unixTimestampMillis()).isNotNull();
+
+        // Whitelist, not a v4/v8 blacklist: every other version stays opaque.
+        for (int version : List.of(0, 2, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15)) {
+            UuidInspectResponse inspect = cryptoService.inspectUuid(
+                    String.format("00000000-0000-%x000-8000-000000000000", version));
+            assertThat(inspect.version()).isEqualTo(version);
+            assertThat(inspect.unixTimestampMillis()).as("version %d", version).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("shouldInspectV1GregorianTicksBeforeUnixEpochAreNegative")
+    void shouldInspectV1GregorianTicksBeforeUnixEpochAreNegative() {
+        // A single Gregorian tick (1582-10-15); truncation would answer -12219292799999.
+        assertThat(cryptoService.inspectUuid("00000001-0000-1000-0000-000000000001").unixTimestampMillis())
+                .isEqualTo(-12219292800000L);
+        // 4 294 967 295 ticks; truncation would answer -12219292370503.
+        assertThat(cryptoService.inspectUuid("ffffffff-0000-1000-0000-000000000000").unixTimestampMillis())
+                .isEqualTo(-12219292370504L);
+    }
+
+    @Test
     @DisplayName("Should reject blank, 31-hex, non-hex and misplaced-hyphen UUID inspect inputs")
     void shouldRejectInvalidInspectInputs() {
         assertThatThrownBy(() -> cryptoService.inspectUuid(null))

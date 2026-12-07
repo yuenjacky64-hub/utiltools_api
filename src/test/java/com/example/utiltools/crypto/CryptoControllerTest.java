@@ -314,6 +314,49 @@ class CryptoControllerTest {
     }
 
     @Test
+    @DisplayName("GET /api/v1/utils/crypto/uuid/inspect - shouldInspectV1VectorReturnsGregorianMillis")
+    void shouldInspectV1VectorReturnsGregorianMillis() throws Exception {
+        mockMvc.perform(get("/api/v1/utils/crypto/uuid/inspect")
+                        .param("value", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"))
+                .andExpect(jsonPath("$.data.version").value(1))
+                .andExpect(jsonPath("$.data.variant").value("RFC_4122"))
+                .andExpect(jsonPath("$.data.unixTimestampMillis").value(854991792216L));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/uuid/inspect - shouldInspectV6VectorReturnsGregorianMillis")
+    void shouldInspectV6VectorReturnsGregorianMillis() throws Exception {
+        mockMvc.perform(get("/api/v1/utils/crypto/uuid/inspect")
+                        .param("value", "1EC9414C-232A-6B00-B3C8-9F6BDECED846"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value("1ec9414c-232a-6b00-b3c8-9f6bdeced846"))
+                .andExpect(jsonPath("$.data.version").value(6))
+                .andExpect(jsonPath("$.data.variant").value("RFC_4122"))
+                .andExpect(jsonPath("$.data.unixTimestampMillis").value(1645557742000L));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/uuid/inspect - shouldInspectV8ReturnsNullTimestamp")
+    void shouldInspectV8ReturnsNullTimestamp() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/utils/crypto/uuid/inspect")
+                        .param("value", "017f22e2-79b0-8ccc-8ddd-0123456789ab"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(8))
+                .andExpect(jsonPath("$.data.variant").value("RFC_4122"))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode data = objectMapper.readTree(body).path("data");
+        assertThat(data.has("unixTimestampMillis")).isTrue();
+        assertThat(data.path("unixTimestampMillis").isNull()).isTrue();
+    }
+
+    @Test
     @DisplayName("GET /api/v1/utils/crypto/uuid/inspect - shouldRejectInvalidInspectInputAsBadRequest")
     void shouldRejectInvalidInspectInputAsBadRequest() throws Exception {
         for (String value : List.of(
