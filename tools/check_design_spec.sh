@@ -21,12 +21,17 @@
 #                     flag, no invented token appears, and a constant with no emitting route is
 #                     labelled `defined, not routed`
 #   --counts          one route path per line, `spec-route-rows=<r>` (§4.3 row count, must equal
-#                     shipped-routes exactly), then `spec-route-mentions=<n> spec-route-paths=<m>
+#                     shipped-routes exactly), then `spec-route-lines=<n> spec-route-paths=<m>
 #                     shipped-routes=<k>` (m must equal k exactly)
 #   --report-block ID reproduce the `- output:` tail of GAP block ID in the discovery report from that
 #                     block's own (unchanged) `- evidence:` command
 #   --self-test       fail-closed proof: a mutated scratch copy of the spec must fire each check's
-#                     pinned literal, and the pristine copy must exit 0
+#                     pinned literal, and the pristine copy must exit 0. Bounded and self-reporting:
+#                     the source-side ground truth is derived once and shared through a scratch cache
+#                     (DESIGN_SPEC_CACHE_DIR, set only here), each fixture run is wrapped in `timeout`,
+#                     and each fixture runs only the modes that can emit its literal. The suite prints
+#                     `self-test <pass>/<total> seconds=<n> budget=<b>` (measured runtime on the
+#                     reference host: 15 fixtures in ≈30 s against a 120 s budget)
 #   --all             --packages --routes --dto --ops --counts
 #
 # Pinned FAIL literals (every diagnostic also carries a `path:line` citation):
@@ -43,7 +48,10 @@
 #   FAIL: mapping mismatch
 #
 # Exit code 0 = every requested check passed, 1 = at least one check failed, 2 = usage error.
-# Env overrides (used by --self-test only): DESIGN_SPEC_FILE, DESIGN_SPEC_REPORT.
+# Env overrides (used by --self-test only): DESIGN_SPEC_FILE, DESIGN_SPEC_REPORT,
+# DESIGN_SPEC_CACHE_DIR (memoise source-derived ground truth; unset = always re-derive),
+# DESIGN_SPEC_FIXTURE_TIMEOUT (per-fixture `timeout`, default 20 s) and
+# DESIGN_SPEC_SELFTEST_BUDGET (wall-clock budget, default 120 s).
 
 set -uo pipefail
 
@@ -73,9 +81,24 @@ tree_head_line="$(grep -nE '^### Package Structure' "$SPEC" | head -1 | cut -d: 
 [ -n "$tree_head_line" ] || tree_head_line=0
 
 # ---------------------------------------------------------------- ground truth: sources
+# DESIGN_SPEC_CACHE_DIR is set only by --self-test, where the source-derived ground truth is invariant
+# across fixtures (they mutate the spec copy, never src/main). Every other run leaves it unset, so
+# each call re-derives from the sources: no cache to go stale.
+cache_file() { [ -n "${DESIGN_SPEC_CACHE_DIR:-}" ] || return 1; printf '%s/%s' "$DESIGN_SPEC_CACHE_DIR" "$1"; }
+memo() { # $1 = cache key, rest = command; replays the cached stdout when the cache dir is set
+    local key="$1" cf out rc
+    shift
+    cf="$(cache_file "$key")" || { "$@"; return; }
+    if [ -f "$cf" ]; then cat "$cf"; return 0; fi
+    out="$("$@")"; rc=$?
+    printf '%s' "$out" > "$cf"
+    printf '%s' "$out"
+    return "$rc"
+}
+
 # One `METHOD /path<TAB>file:line` per controller mapping annotation; base path from the
 # class-level @RequestMapping. An annotation without a path argument resolves to that prefix.
-shipped_routes() {
+shipped_routes_uncached() {
     local f
     while IFS= read -r f; do
         awk -v file="${f#"$TOP"/}" '
@@ -119,7 +142,7 @@ shipped_routes() {
 }
 
 # Per mapped controller method: `name<TAB>annotation text<TAB>derived route<TAB>file:line`.
-controller_methods() { # $1 = class file
+controller_methods_uncached() { # $1 = class file
     awk -v file="${1#"$TOP"/}" '
         { line[NR] = $0 }
         END {
@@ -246,9 +269,18 @@ catalogue_rows() {
 }
 
 # nth `|`-separated cell of a table row (1 = first cell between the outer bars).
-cell() { printf '%s' "$1" | awk -F'|' -v n="$2" '{ v = $(n + 1); gsub(/^[ \t]+|[ \t]+$/, "", v); printf "%s", v }'; }
-untick() { printf '%s' "$1" | tr -d '`' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g'; }
-norm_route() { printf '%s' "$1" | sed -E 's/[[:space:]]+/ /g; s/ +$//'; }
+# These three run once or more per §4.3 row (~80 rows) and are the hot path of --routes, so they are
+# pure bash: one awk/sed/tr process per call dominated --self-test's 15 fixture runs.
+cell() { # $1 = table row, $2 = 1-based cell index
+    local -a f=()
+    local v
+    IFS='|' read -r -a f <<< "$1"
+    v="${f[$2]:-}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    printf '%s' "${v%"${v##*[![:space:]]}"}"
+}
+untick() { local v="${1//\`/}"; v="${v#"${v%%[![:space:]]*}"}"; printf '%s' "${v%"${v##*[![:space:]]}"}"; }
+norm_route() { local v="$1"; while [[ "$v" == *$'\t'* || "$v" == *'  '* ]]; do v="${v//$'\t'/' '}"; v="${v//'  '/' '}"; done; printf '%s' "${v% }"; }
 
 JAVA_INDEX="$(find "$ROOT" -name '*.java' | LC_ALL=C sort)"
 java_file_for() { printf '%s\n' "$JAVA_INDEX" | grep -E "/${1//./\\.}\.java$" | head -1; }
@@ -267,6 +299,9 @@ type_defined() {
     done < <(printf '%s\n' "${rest//./$'\n'}")
     return 0
 }
+
+shipped_routes() { memo shipped-routes shipped_routes_uncached; }
+controller_methods() { memo "controller-methods-$(basename "$1")" controller_methods_uncached "$1"; }
 
 SHIPPED="$(shipped_routes | LC_ALL=C sort -u)"
 SHIPPED_N="$(printf '%s\n' "$SHIPPED" | grep -c .)"
@@ -547,13 +582,13 @@ mode_counts() {
     m="$(spec_routes | grep -c .)"
     u="$(spec_routes | cut -f2 | LC_ALL=C sort -u | grep -c .)"
     printf 'spec-route-rows=%s\n' "$ROUTE_ROWS"
-    printf 'spec-route-mentions=%s spec-route-paths=%s shipped-routes=%s\n' "$m" "$u" "$SHIPPED_N"
+    printf 'spec-route-lines=%s spec-route-paths=%s shipped-routes=%s\n' "$m" "$u" "$SHIPPED_N"
     if [ "$u" -ne "$SHIPPED_N" ]; then
         bad "route-mentions — spec-route-paths=$u != shipped-routes=$SHIPPED_N ($(cite "$tree_head_line"))"
         badlines=$((badlines + 1))
     fi
     [ "$badlines" -eq 0 ] && [ "$ROUTE_ROWS" -eq "$SHIPPED_N" ] &&
-        ok "counts mentions=$m paths=$u rows=$ROUTE_ROWS one-route-per-line"
+        ok "counts lines=$m paths=$u rows=$ROUTE_ROWS one-route-per-line"
 }
 
 mode_report_block() {
@@ -580,17 +615,34 @@ mode_report_block() {
 # Fail-closed proof. Each mutation of a scratch copy must fire its pinned literal; the pristine copy
 # must exit 0 — so a check that silently stops matching cannot pass as green.
 mode_self_test() {
-    local tmp rc out expect label
+    local tmp rc out expect label pass=0 total=0 started="$SECONDS" elapsed
+    local budget="${DESIGN_SPEC_SELFTEST_BUDGET:-120}" ftimeout="${DESIGN_SPEC_FIXTURE_TIMEOUT:-20}"
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '$tmp'" RETURN
+    mkdir -p "$tmp/cache"
 
-    run_on() { DESIGN_SPEC_FILE="$tmp/spec.md" DESIGN_SPEC_REPORT="$REPORT" \
-                 bash "$SELF" --packages --routes --dto --ops --counts >"$tmp/out" 2>&1; echo $?; }
-    assert() { # $1 = label, $2 = literal expected after 'FAIL: '
+    # Each fixture spawns a full gate run, so every run is bounded by `timeout` (a hung child can never
+    # outlast the suite, it becomes a named failure instead). The source-side ground truth is invariant
+    # across fixtures and is replayed from "$tmp/cache" (DESIGN_SPEC_CACHE_DIR), which is what makes the
+    # suite cheap enough to run in gate order.
+    # Each fixture runs only the modes that can emit its literal ($1): the pristine control keeps all
+    # five, every negative fixture names the one or two modes whose checks own the message it asserts.
+    run_on() { # $@ = modes
+        DESIGN_SPEC_CACHE_DIR="$tmp/cache" DESIGN_SPEC_FILE="$tmp/spec.md" DESIGN_SPEC_REPORT="$REPORT" \
+            timeout "$ftimeout" bash "$SELF" "$@" >"$tmp/out" 2>&1; echo $?; }
+    run_plain() { DESIGN_SPEC_FILE="$tmp/spec.md" DESIGN_SPEC_REPORT="$REPORT" \
+                 timeout "$ftimeout" bash "$SELF" --packages --routes --dto --ops --counts >"$tmp/out" 2>&1; echo $?; }
+    assert() { # $1 = label, $2 = literal expected after 'FAIL: ', $3.. = modes to run
         local rc2
-        rc2="$(run_on)"
-        if [ "$rc2" -ne 0 ] && grep -qF "FAIL: $2" "$tmp/out"; then
+        total=$((total + 1))
+        local -a modes=("${@:3}")
+        [ "${#modes[@]}" -gt 0 ] || modes=(--packages --routes --dto --ops --counts)
+        rc2="$(run_on "${modes[@]}")"
+        if [ "$rc2" -eq 124 ]; then
+            bad "self-test $1 — timed out after ${ftimeout}s"
+        elif [ "$rc2" -ne 0 ] && grep -qF "FAIL: $2" "$tmp/out"; then
+            pass=$((pass + 1))
             ok "self-test $1 fires '$2'"
         else
             bad "self-test $1 — expected 'FAIL: $2', rc=$rc2, got: $(grep -m2 '^FAIL' "$tmp/out" | tr '\n' ';')"
@@ -598,17 +650,19 @@ mode_self_test() {
     }
 
     cp "$SPEC" "$tmp/spec.md"
-    rc="$(run_on)"
-    if [ "$rc" -eq 0 ]; then ok "self-test pristine-exits-0"
+    total=$((total + 1))
+    rc="$(run_plain)"
+    if [ "$rc" -eq 0 ]; then pass=$((pass + 1)); ok "self-test pristine-exits-0"
+    elif [ "$rc" -eq 124 ]; then bad "self-test pristine — timed out after ${ftimeout}s"
     else bad "self-test pristine — expected exit 0, got $rc: $(grep -m3 '^FAIL' "$tmp/out" | tr '\n' ';')"; fi
 
     # 1. a shipped package entry removed from the tree
     sed -E '/^[├└]── text\/$/d' "$SPEC" > "$tmp/spec.md"
-    assert "package-line-deleted" "missing package"
+    assert "package-line-deleted" "missing package" "--packages"
 
     # 2. a file entry removed from the tree
     grep -vF 'OpenApiConfig.java' "$SPEC" > "$tmp/spec.md"
-    assert "file-line-deleted" "missing file"
+    assert "file-line-deleted" "missing file" "--packages"
 
     # 3. a file re-parented: the basename survives elsewhere in the document, so a whole-document
     #    substring test still passes — only a parent-path test catches this.
@@ -616,18 +670,18 @@ mode_self_test() {
            -e '0,/^│   ├── controller\/TextController\.java$/s//│   ├── JobStatus.java/' \
            "$SPEC" > "$tmp/spec.md"
     if grep -qF 'JobStatus.java' "$tmp/spec.md"; then
-        assert "file-reparented" "missing file"
+        assert "file-reparented" "missing file" "--packages"
     else
         bad "self-test file-reparented — fixture could not move the entry"
     fi
 
     # 4. a shipped route expunged from the document
     grep -vF '/api/v1/utils/text/lines' "$SPEC" > "$tmp/spec.md"
-    assert "route-line-deleted" "missing route"
+    assert "route-line-deleted" "missing route" "--routes"
 
     # 5. a documented route the server does not serve
     { cat "$SPEC"; printf '| 999 | `GET /api/v1/utils/phantom/nope` | `TextController.lines` | `@PostMapping("/lines")` | `—` | `TextLinesResponse` | `—` |\n'; } > "$tmp/spec.md"
-    assert "phantom-route-added" "unknown route"
+    assert "phantom-route-added" "unknown route" "--routes"
 
     # 6. an operation token the enum does not declare, added as a §4.4 row
     #    (print first, then insert, so the row lands *under* the §4.4 heading)
@@ -635,36 +689,36 @@ mode_self_test() {
                print "| `PHANTOM_OPERATION` | false | `POST /api/v1/utils/text/diff` |"
                done = 1
            }' "$SPEC" > "$tmp/spec.md"
-    assert "invented-operation-added" "unknown operation"
+    assert "invented-operation-added" "unknown operation" "--ops"
 
     # 7. a DTO that has no .java file — the contract table must not document invented types
     sed -E 's/`DateTimeConvertRequest`/`TotallyInventedRequest`/' "$SPEC" > "$tmp/spec.md"
-    assert "invented-dto-added" "unresolved dto — 'TotallyInventedRequest'"
+    assert "invented-dto-added" "unresolved dto — 'TotallyInventedRequest'" "--dto"
 
     # 8. a handler the controller does not declare
     sed -E 's/`CryptoController\.hash`/`AuditController.phantomHandler`/' "$SPEC" > "$tmp/spec.md"
-    assert "phantom-handler-added" "unknown handler — 'AuditController.phantomHandler'"
+    assert "phantom-handler-added" "unknown handler — 'AuditController.phantomHandler'" "--routes"
 
     # 9. a Mapping cell that does not quote the controller annotation
     sed -E '0,/`@PostMapping\("\/hash"\)`/s//`@DeleteMapping("\/hash")`/' "$SPEC" > "$tmp/spec.md"
-    assert "wrong-mapping-annotation" "mapping mismatch"
+    assert "wrong-mapping-annotation" "mapping mismatch" "--routes"
 
     # 10. two route paths on one line (INV-02)
     { cat "$SPEC"; printf '| 999 | `POST /api/v1/utils/jobs/hash` `POST /api/v1/utils/text/diff` | `—` | `—` | `—` | `—` | `—` |\n'; } > "$tmp/spec.md"
-    assert "two-routes-on-one-line" "multiple routes on one line"
+    assert "two-routes-on-one-line" "multiple routes on one line" "--counts"
 
     # 11. a tree line without its glyph
     sed -E '0,/^├── common\/$/s//common\//' "$SPEC" > "$tmp/spec.md"
-    assert "tree-glyph-stripped" "tree line"
+    assert "tree-glyph-stripped" "tree line" "--packages"
 
     # 12. a determinism flag that contradicts the enum constructor
     sed -E '0,/^\| `DATETIME_CONVERT` \| true \|/s//| `DATETIME_CONVERT` | false |/' "$SPEC" > "$tmp/spec.md"
-    assert "determinism-flag-flipped" "determinism mismatch"
+    assert "determinism-flag-flipped" "determinism mismatch" "--ops"
 
     # 13. a whole §4.3 contract row deleted — the route is still named elsewhere in the document,
     #     so the "every route is mentioned" test stays green; only the row count catches this.
     grep -vF '| `POST /api/v1/utils/audit/verify` | `AuditController.verify` |' "$SPEC" > "$tmp/spec.md"
-    assert "route-row-deleted" "missing row"
+    assert "route-row-deleted" "missing row" "--routes"
 
     # 14. the same contract row emitted twice — "exactly one row per shipped route". The duplicate is
     #     inserted next to the original (inside §4.3), which is how a copy/paste duplicate lands; a row
@@ -675,13 +729,19 @@ mode_self_test() {
          { print }' "$SPEC" > "$tmp/spec.md"
     # the guard reads table rows only (the same route is also named in §4.1/§4.2 prose)
     if [ "$(grep -cE '^\| [0-9]+ \| `POST /api/v1/utils/audit/verify`' "$tmp/spec.md")" -ge 2 ]; then
-        assert "route-row-duplicated" "duplicate row"
+        assert "route-row-duplicated" "duplicate row" "--routes"
     else
         bad "self-test route-row-duplicated — fixture could not duplicate the §4.3 row"
     fi
 
     rm -f "$tmp/spec.md" "$tmp/out"
-    rmdir "$tmp" 2>/dev/null
+    elapsed=$((SECONDS - started))
+    printf 'self-test %s/%s seconds=%s budget=%s\n' "$pass" "$total" "$elapsed" "$budget"
+    # NIT from the v3 review: the suite took ≈5 min with no way to tell slow from hung, and a caller's
+    # own timeout truncated it silently. Runtime is now bounded, published, and enforced here.
+    [ "$elapsed" -le "$budget" ] ||
+        bad "self-test budget — ${elapsed}s exceeds ${budget}s (DESIGN_SPEC_SELFTEST_BUDGET)"
+    rm -rf "$tmp" 2>/dev/null
 }
 
 # ---------------------------------------------------------------- dispatch
