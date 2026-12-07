@@ -752,6 +752,58 @@ public class ContactSubmissionService {
     }
 
     /**
+     * Renews the execution lease of the attempt that is currently {@code DISPATCHING} (REQ-02 /
+     * REQ-05): the caller proves it is still working, and the reaper's deadline moves forward
+     * instead of terminalizing a legitimately long delivery as dead.
+     *
+     * <p>Entirely inside one {@code registryLock} critical section, so the gate reads exactly the
+     * values the terminal transitions wrote (T-2). Four ordered gates, all before any write
+     * (H-INV-1): an unknown id is {@link ContactSubmissionNotFoundException} (404); a row that is
+     * not {@code DISPATCHING}, a stale attempt generation, and an absent or already-lapsed lease
+     * are {@link ContactTransitionConflictException} (409) with a bounded reason. Gate 4 is
+     * strictly {@code isAfter}, mirroring the reaper's {@code !isAfter}, so a renewal at the exact
+     * expiry instant is refused while the same instant is reaped (H-INV-2).</p>
+     *
+     * <p>On success only {@code lastHeartbeatAt} and {@code executionLeaseExpiresAt} move - the
+     * same configured lease the admission path stamps - and exactly one bounded
+     * {@code CONTACT_HEARTBEAT} journal entry is written (REQ-04). The attempt's own
+     * {@code CONTACT_SUBMIT} entry, its counters and its completion fields are untouched
+     * (H-INV-3 / H-INV-4).</p>
+     *
+     * @param submissionId the submission id
+     * @param expectedAttempt the attempt generation the caller believes it is renewing
+     * @return the renewed {@code DISPATCHING} snapshot
+     */
+    public ContactSubmissionResponse heartbeat(String submissionId, int expectedAttempt) {
+        synchronized (registryLock) {
+            MutableSubmission submission = requireSubmissionLocked(submissionId); // gate 1 -> 404
+            if (submission.status != ContactStatus.DISPATCHING) { // gate 2 -> 409
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "may only be heartbeated while DISPATCHING");
+            }
+            if (submission.attempt != expectedAttempt) { // gate 3 -> 409 (REQ-06 fencing)
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "stale attempt generation");
+            }
+            Instant now = Instant.now(clock);
+            if (submission.executionLeaseExpiresAt == null // gate 4 -> 409
+                    || !submission.executionLeaseExpiresAt.isAfter(now)) {
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "execution lease expired");
+            }
+            submission.lastHeartbeatAt = now;
+            submission.executionLeaseExpiresAt = now.plusSeconds(executionLeaseSeconds);
+            ContactSubmissionResponse renewed = snapshot(submission); // still DISPATCHING
+            journalHeartbeatQuietly(submission.submissionId, submission.attempt,
+                    submission.executionLeaseExpiresAt);
+            return renewed;
+        }
+    }
+
+    /**
      * Terminalizes attempts whose execution lease has lapsed (REQ-06): a stale {@code DISPATCHING}
      * attempt moves to {@code FAILED} with {@code CONTACT_DELIVERY_LEASE_EXPIRED}, its journal
      * entry is closed exactly once, and its pending counter is released so the admission gate
@@ -1527,6 +1579,39 @@ public class ContactSubmissionService {
     // ---------------------------------------------------------------------
 
     /**
+     * REQ-04: exactly one bounded {@code CONTACT_HEARTBEAT} entry per successful renewal, opened
+     * and closed in this call and never stored on the row, so no later transition can close it
+     * twice (H-INV-3). The detail carries only the submission id, the generation and the new lease
+     * expiry - no name, email, message or payload - and the request id is the ambient
+     * {@link RequestContext} value with the same synthetic fallback rule as {@link #beginQuietly}.
+     *
+     * <p>Best effort by contract (T-7): an audit failure must never change whether the lease was
+     * renewed, so every {@link RuntimeException} is swallowed and only logged.</p>
+     */
+    private void journalHeartbeatQuietly(String submissionId, int generation,
+            Instant leaseExpiresAt) {
+        AuditJournalService audit = this.journal;
+        if (audit == null) {
+            return;
+        }
+        String ambient = RequestContext.get();
+        String requestId = ambient != null ? ambient
+                : submissionId + ":heartbeat-" + generation;
+        try {
+            String entryId = audit.begin(OperationType.CONTACT_HEARTBEAT,
+                    ContactHeartbeatAuditDescriptor.of(submissionId, generation, leaseExpiresAt),
+                    requestId).id();
+            audit.succeed(entryId, Map.of(
+                    "submissionId", submissionId,
+                    "attempt", generation,
+                    "leaseExpiresAt", leaseExpiresAt.toString()));
+        } catch (RuntimeException e) {
+            log.debug("CONTACT_HEARTBEAT audit failed for submission {} attempt {}: {}",
+                    submissionId, generation, e.toString());
+        }
+    }
+
+    /**
      * Best effort by contract: an audit failure must never change whether an attempt starts, so
      * every throwable is swallowed and a null id simply means "this attempt has no journal
      * entry". The descriptor is bounded and carries no payload: the message body never leaves
@@ -1713,6 +1798,23 @@ public class ContactSubmissionService {
      */
     /** One queued attempt on a client lane: the row id plus the attempt generation it belongs to. */
     private record LaneEntry(String submissionId, int generation) {
+    }
+
+    /**
+     * REQ-04: the bounded detail of one {@code CONTACT_HEARTBEAT} journal entry - which
+     * submission, which attempt generation and the new lease expiry. Deliberately no contact
+     * payload: the heartbeat proves liveness, it never re-journals the submission. The expiry is
+     * carried as its ISO-8601 text, so the descriptor stays serializable by a journal whose
+     * {@link com.fasterxml.jackson.databind.ObjectMapper} has no {@code JavaTimeModule}.
+     */
+    private record ContactHeartbeatAuditDescriptor(String submissionId, int attempt,
+            String leaseExpiresAt) {
+
+        static ContactHeartbeatAuditDescriptor of(String submissionId, int attempt,
+                Instant leaseExpiresAt) {
+            return new ContactHeartbeatAuditDescriptor(submissionId, attempt,
+                    leaseExpiresAt.toString());
+        }
     }
 
     private static final class MutableSubmission {

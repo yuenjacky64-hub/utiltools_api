@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1179%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1248%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -68,7 +68,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1179 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1248 unit and integration tests)
 
 ---
 
@@ -217,6 +217,8 @@ utiltools_api/
 | `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate and the retained count; never redrives, retries, cancels or opens a `CONTACT_SUBMIT` journal entry |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`) or an exhausted attempt budget |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The only exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+
+| `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, or the lease has already expired (a dead lease is never revived); journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
 | `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
@@ -3490,6 +3492,20 @@ and the next submission is dispatched. The reaper never waits on the call — re
   `FAILED` / `QUEUED` / `DELIVERED` / `CANCELLED` (`409` `CONTACT_TRANSITION_CONFLICT`). Each submission
   carries a redrive count bounded by `utiltools.contact.max-redrives` (default `3`, non-negative);
   once the budget is spent, every further redrive is `409` `CONTACT_TRANSITION_CONFLICT`.
+- `POST .../submissions/{id}/heartbeat` renews the execution lease of a live attempt, so a
+  legitimately long delivery is not reaped as dead. The body is the caller's generation fence -
+  `{"attempt": n}` (`attempt` `@NotNull`, `@Min(1)`) - and the renewal is accepted only for an existing
+  row that is `DISPATCHING`, whose `attempt` equals `expectedAttempt`, and whose
+  `executionLeaseExpiresAt` is **strictly after** the clock instant; it then sets `lastHeartbeatAt` to
+  that instant and `executionLeaseExpiresAt` to `instant + utiltools.contact.execution-lease-seconds`,
+  leaving every other snapshot field untouched. Refusals happen before any mutation: `404`
+  `CONTACT_SUBMISSION_NOT_FOUND` for an unknown id, and `409` `CONTACT_TRANSITION_CONFLICT` (bounded
+  reason) for a non-`DISPATCHING` row, a stale generation left behind by retry or redrive, or an
+  already-expired/absent lease - a heartbeat at the exact expiry instant is refused rather than
+  reviving a dead lease. Each successful renewal writes exactly **one** `CONTACT_HEARTBEAT` journal row
+  (bounded detail: submission id, attempt, new expiry; non-replayable like `CONTACT_SUBMIT`) and never
+  opens or closes the attempt's own `CONTACT_SUBMIT` entry, which still closes exactly once when the
+  attempt terminalizes.
 - `DELETE .../submissions/{id}` withdraws a submission **before dispatch**: a successful (or repeated)
   cancel returns `200` with the `CANCELLED` snapshot — the attempt's error is
   `CONTACT_SUBMISSION_CANCELLED`, `nextRetryAt` is cleared, and the `CONTACT_SUBMIT` journal entry is
