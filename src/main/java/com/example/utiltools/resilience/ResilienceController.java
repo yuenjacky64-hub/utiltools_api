@@ -6,6 +6,7 @@ import com.example.utiltools.json.service.JsonQueryFallbackCache;
 import com.example.utiltools.json.service.JsonService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -65,5 +66,34 @@ public class ResilienceController {
         CircuitBreaker.ProbeResult result =
                 circuitBreaker.probe(fingerprint, () -> jsonService.query(new JsonQueryRequest(json, jsonPath)));
         return ApiResponse.success(result, result.probeSucceeded() ? "Probe succeeded" : "Probe failed");
+    }
+
+    /**
+     * Operator control: closes one explicitly named, quarantined fingerprint. The target is the
+     * {@link Fingerprints#HEADER} header, read with {@link Fingerprints#requireWellFormed(String)} so
+     * a missing, blank or malformed header is a 400 and never silently becomes
+     * {@link Fingerprints#DEFAULT}. The call is an operator action, not a utility operation: it
+     * records no {@code OperationType} entry, and the breaker's {@code OPERATOR_RESET} transition row
+     * — returned verbatim inside {@link FingerprintResetResponse#transition()} — is the audit surface.
+     */
+    @PostMapping("/reset")
+    @Operation(summary = "Reset one quarantined fingerprint",
+            description = "Closes the OPEN circuit of exactly the fingerprint named by the X-Client-Fingerprint header once the caller proves it observed that state: body expectedState must be OPEN and expectedConsecutiveFailures must equal the live count. Success writes exactly one OPERATOR_RESET transition row and returns the post-reset snapshot with that row; a stale count, a CLOSED/HALF_OPEN target, an unknown fingerprint or a live HALF_OPEN probe lease is refused with 409 PASS_RESET_CONFLICT and mutates nothing, and a missing, blank or malformed header is a 400 BAD_REQUEST")
+    public ApiResponse<FingerprintResetResponse> reset(
+            @RequestBody @Valid FingerprintResetRequest request,
+            @RequestHeader(value = Fingerprints.HEADER, required = false) String fingerprintHeader) {
+        String fingerprint = Fingerprints.requireWellFormed(fingerprintHeader);
+        AuditEntry transition = circuitBreaker.reset(fingerprint, request.expectedState(),
+                request.expectedConsecutiveFailures());
+        FingerprintResetResponse response = new FingerprintResetResponse(
+                fingerprint,
+                CircuitState.CLOSED,
+                0,
+                0,
+                null,
+                false,
+                null,
+                transition);
+        return ApiResponse.success(response, "Fingerprint reset");
     }
 }

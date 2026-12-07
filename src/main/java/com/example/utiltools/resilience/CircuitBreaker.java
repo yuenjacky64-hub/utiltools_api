@@ -179,12 +179,15 @@ public final class CircuitBreaker {
      * exactly one {@link CircuitTrigger#OPERATOR_RESET} row. Unknown fingerprints are never
      * created: an operator cannot reset a pass the breaker has not seen fail (REQ-01).</p>
      *
+     * @return the {@link CircuitTrigger#OPERATOR_RESET} row that was written
      * @throws PassResetConflictException when the reset is refused; nothing has been mutated
+     * @throws IllegalArgumentException when the fingerprint is null, blank or malformed; a
+     *         privileged reset never falls back to {@link Fingerprints#DEFAULT}
      */
-    public synchronized void reset(String fingerprint, CircuitState expectedState,
-                                   int expectedConsecutiveFailures) {
-        String key = Fingerprints.normalize(fingerprint);
-        Machine machine = machines.get(key);
+    public synchronized AuditEntry reset(String fingerprint, CircuitState expectedState,
+                                         int expectedConsecutiveFailures) {
+        String key = Fingerprints.requireWellFormed(fingerprint);
+        Machine machine = existingMachine(key);
         if (machine == null) {
             throw PassResetConflictException.unknownPass(key);
         }
@@ -209,7 +212,7 @@ public final class CircuitBreaker {
         machine.openedAt = null;
         machine.resetAt = null;
         machine.probeLeaseExpiresAt = null;
-        enterState(machine, CircuitState.CLOSED, CircuitTrigger.OPERATOR_RESET,
+        return enterState(machine, CircuitState.CLOSED, CircuitTrigger.OPERATOR_RESET,
                 "operator reset from OPEN after " + expectedConsecutiveFailures
                         + " consecutive failures");
     }
@@ -387,6 +390,22 @@ public final class CircuitBreaker {
     }
 
     /**
+     * Read-only, order-preserving lookup for the operator reset: {@code machines} is an
+     * access-ordered LRU map, so {@code get()} would move the entry to the tail and let a refused
+     * reset change the eviction order. A linear scan over the entry set does not count as an
+     * access, and the key is already well-formed, so no normalisation is needed here.
+     * Caller must hold the monitor.
+     */
+    private Machine existingMachine(String key) {
+        for (java.util.Map.Entry<String, Machine> entry : machines.entrySet()) {
+            if (entry.getKey().equals(key)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /**
      * Caller must hold the monitor. Keeps {@code machines.size() < maxFingerprints} so the following
      * insert cannot exceed the bound: the least-recently-used CLOSED machine goes first, and only when
      * every machine is non-CLOSED does the least-recently-used one overall go.
@@ -475,10 +494,13 @@ public final class CircuitBreaker {
         }
     }
 
-    /** Caller must hold the monitor: one transition row, plus a QUARANTINE row when a non-default key isolates. */
-    private void enterState(Machine machine, CircuitState to, CircuitTrigger trigger, String reason) {
+    /**
+     * Caller must hold the monitor: one transition row, plus a QUARANTINE row when a non-default key
+     * isolates. Returns the transition row (never the QUARANTINE row).
+     */
+    private AuditEntry enterState(Machine machine, CircuitState to, CircuitTrigger trigger, String reason) {
         CircuitState from = machine.state;
-        auditTrail.record(name, machine.fingerprint, from, to, trigger, reason);
+        AuditEntry transition = auditTrail.record(name, machine.fingerprint, from, to, trigger, reason);
         machine.state = to;
         if (to != CircuitState.HALF_OPEN) {
             // Leaving HALF_OPEN always drops the claim, whether it closed, reopened or was fast-failed.
@@ -496,6 +518,7 @@ public final class CircuitBreaker {
             machine.openedAt = null;
             machine.resetAt = null;
         }
+        return transition;
     }
 
     private static String reasonOf(Throwable error, String fallback) {
