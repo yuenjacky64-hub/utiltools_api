@@ -1,8 +1,10 @@
 package com.example.utiltools.contact;
 
 import com.example.utiltools.audit.model.AuditEntry;
+import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.service.AuditJournalService;
+import com.example.utiltools.common.RequestContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -15,6 +17,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -1555,6 +1558,359 @@ class ContactSubmissionServiceTest {
         }
     }
 
+    /**
+     * DOD-01 / REQ-02 / REQ-05: a renewal one millisecond before the old expiry moves the deadline
+     * to {@code now + executionLeaseSeconds}, changes nothing else in the snapshot, and makes the
+     * reaper's sweep at the old expiry a no-op - the very sweep that would otherwise have
+     * terminalized a legitimately long delivery.
+     */
+    @Test
+    @DisplayName("DOD-01: a heartbeat one millisecond before expiry renews the lease and survives the reap at the old expiry")
+    void shouldRenewLeaseOneMillisecondBeforeExpiryAndSurviveReap() {
+        AuditJournalService journal = newJournal();
+        startService(3);
+        service.setAuditJournal(journal);
+        dispatcher.holdGenerations.add(1);
+        try {
+            ContactSubmissionResponse submitted = service.submit(request("k-hb", "long delivery"));
+            ContactSubmissionResponse inFlight = pollUntil(submitted.id(),
+                    ContactStatus.DISPATCHING);
+            Instant admittedExpiry = inFlight.currentAttempt().executionLeaseExpiresAt();
+            assertThat(admittedExpiry).isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
+            // Admission already stamps lastHeartbeatAt; the renewal below moves it forward.
+            assertThat(inFlight.currentAttempt().lastHeartbeatAt())
+                    .isEqualTo(inFlight.currentAttempt().startedAt());
+
+            clock.advanceMillis(LEASE_SECONDS * 1000L - 1L); // one millisecond before expiry
+            Instant renewedAt = clock.instant();
+            assertThat(renewedAt).isEqualTo(admittedExpiry.minusMillis(1L));
+
+            ContactSubmissionResponse renewed = service.heartbeat(submitted.id(), 1);
+
+            assertThat(renewed.status()).isEqualTo(ContactStatus.DISPATCHING);
+            assertThat(renewed.attempt()).isEqualTo(1);
+            assertThat(renewed.currentAttempt().lastHeartbeatAt()).isEqualTo(renewedAt);
+            assertThat(renewed.currentAttempt().executionLeaseExpiresAt())
+                    .isEqualTo(renewedAt.plusSeconds(LEASE_SECONDS));
+            // Every other snapshot field is untouched by a renewal.
+            assertThat(renewed.name()).isEqualTo(inFlight.name());
+            assertThat(renewed.email()).isEqualTo(inFlight.email());
+            assertThat(renewed.message()).isEqualTo(inFlight.message());
+            assertThat(renewed.idempotencyKey()).isEqualTo(inFlight.idempotencyKey());
+            assertThat(renewed.maxAttempts()).isEqualTo(inFlight.maxAttempts());
+            assertThat(renewed.currentAttempt().attempt()).isEqualTo(1);
+            assertThat(renewed.currentAttempt().startedAt())
+                    .isEqualTo(inFlight.currentAttempt().startedAt());
+            assertThat(renewed.currentAttempt().completedAt()).isNull();
+            assertThat(renewed.currentAttempt().error()).isNull();
+            assertThat(renewed.currentAttempt().auditEntryId())
+                    .isEqualTo(inFlight.currentAttempt().auditEntryId());
+            assertThat(renewed.currentAttempt().nextRetryAt()).isNull();
+
+            // The old expiry instant: the reaper would have reaped the un-renewed attempt, but the
+            // renewed lease is alive, so the sweep must leave the row DISPATCHING.
+            clock.advanceMillis(1L);
+            assertThat(clock.instant()).isEqualTo(admittedExpiry);
+            assertThat(service.reapStaleDispatching()).isEqualTo(0);
+            assertThat(service.get(submitted.id()).status()).isEqualTo(ContactStatus.DISPATCHING);
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-02 / REQ-05: the renewal only buys the configured lease - once the renewed deadline
+     * lapses the reaper still terminalizes the attempt exactly once, on the existing
+     * {@code FAILED} / {@code CONTACT_DELIVERY_LEASE_EXPIRED} path, closing the attempt's own
+     * journal entry once and releasing the pending slot once.
+     */
+    @Test
+    @DisplayName("DOD-02: the renewed lease is still reaped exactly once after it expires")
+    void shouldReapRenewedLeaseExactlyOnceAfterItExpires() {
+        AuditJournalService journal = newJournal();
+        startService(3);
+        service.setAuditJournal(journal);
+        dispatcher.holdGenerations.add(1);
+        try {
+            ContactSubmissionResponse submitted = service.submit(request(null, "renewed then lost"));
+            pollUntil(submitted.id(), ContactStatus.DISPATCHING);
+            awaitCondition(() -> dispatcher.calls().size() >= 1);
+
+            clock.advanceMillis(LEASE_SECONDS * 1000L - 1L);
+            ContactSubmissionResponse renewed = service.heartbeat(submitted.id(), 1);
+            Instant renewedExpiry = renewed.currentAttempt().executionLeaseExpiresAt();
+
+            clock.advanceMillis(1L); // the old expiry: the renewal already covered it
+            assertThat(service.reapStaleDispatching()).isEqualTo(0);
+
+            clock.advanceMillis(LEASE_SECONDS * 1000L); // the renewed lease has lapsed too
+            assertThat(clock.instant()).isEqualTo(renewedExpiry.plusMillis(1L));
+            assertThat(service.reapStaleDispatching()).isEqualTo(1);
+
+            ContactSubmissionResponse reaped = service.get(submitted.id());
+            assertThat(reaped.status()).isEqualTo(ContactStatus.FAILED);
+            assertThat(reaped.attempt()).isEqualTo(1);
+            assertThat(reaped.currentAttempt().error())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DELIVERY_LEASE_EXPIRED);
+            assertThat(reaped.currentAttempt().completedAt()).isEqualTo(clock.instant());
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+
+            // Exactly one success (the renewal) and exactly one failed attempt entry.
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).hasSize(1);
+            assertThat(journal.list(10, JournalState.SUCCEEDED).get(0).operation())
+                    .isEqualTo(OperationType.CONTACT_HEARTBEAT);
+            assertThat(journal.list(10, JournalState.FAILED)).hasSize(1);
+            assertThat(journal.list(10, JournalState.FAILED).get(0).errorCode())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DELIVERY_LEASE_EXPIRED);
+            assertThat(journal.list(10, JournalState.PENDING)).isEmpty();
+
+            // A second sweep is a no-op: the terminal transition happened exactly once.
+            assertThat(service.reapStaleDispatching()).isEqualTo(0);
+            assertThat(journal.list(10, JournalState.FAILED)).hasSize(1);
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-03 / REQ-03: every refusal happens before any mutation. An unknown id is a 404; the
+     * {@code QUEUED}, {@code DELIVERED}, {@code FAILED}, {@code DEAD_LETTERED} and
+     * {@code CANCELLED} rows are 409 on the status gate; and a live {@code DISPATCHING} attempt
+     * heartbeated at the exact expiry instant is refused rather than reviving a dead lease -
+     * byte-identical snapshot and journal after every refusal.
+     */
+    @Test
+    @DisplayName("DOD-03: every non-DISPATCHING and dead-lease heartbeat is refused without mutation")
+    void shouldRefuseEveryNonDispatchingAndDeadLeaseHeartbeatWithoutMutation() throws Exception {
+        AuditJournalService journal = newJournal();
+        startService(3);
+        service.setAuditJournal(journal);
+
+        assertThatThrownBy(() -> service.heartbeat("sub-unknown", 1))
+                .isInstanceOf(ContactSubmissionNotFoundException.class);
+
+        for (ContactStatus status : List.of(ContactStatus.QUEUED, ContactStatus.DELIVERED,
+                ContactStatus.FAILED, ContactStatus.DEAD_LETTERED, ContactStatus.CANCELLED)) {
+            String id = "sub-" + status;
+            putSubmissionRow(id, status, 1, 2);
+            ContactSubmissionResponse before = service.get(id);
+            Map<String, String> rowBefore = submissionRowSnapshot();
+            int pendingBefore = readField(service, "pendingAttempts");
+            int journalBefore = journal.size();
+
+            assertThatThrownBy(() -> service.heartbeat(id, 2))
+                    .as("status %s", status)
+                    .isInstanceOf(ContactTransitionConflictException.class)
+                    .hasMessageContaining("may only be heartbeated while DISPATCHING");
+
+            assertThat(service.get(id)).as("snapshot of %s", status).isEqualTo(before);
+            assertThat(submissionRowSnapshot()).as("rows after %s", status).isEqualTo(rowBefore);
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(pendingBefore);
+            assertThat(journal.size()).as("journal after %s", status).isEqualTo(journalBefore);
+        }
+
+        // A live DISPATCHING attempt, heartbeated at the exact expiry instant: the shared strict
+        // predicate means the heartbeat must lose to the reaper's mirrored `!isAfter(now)` check.
+        dispatcher.holdGenerations.add(1);
+        try {
+            ContactSubmissionResponse live = service.submit(request("k-hb-expiry", "exact expiry"));
+            pollUntil(live.id(), ContactStatus.DISPATCHING);
+            clock.advance(LEASE_SECONDS); // now == executionLeaseExpiresAt
+            ContactSubmissionResponse before = service.get(live.id());
+            Map<String, String> rowBefore = submissionRowSnapshot();
+            int journalBefore = journal.size();
+
+            assertThatThrownBy(() -> service.heartbeat(live.id(), 1))
+                    .isInstanceOf(ContactTransitionConflictException.class)
+                    .hasMessageContaining("execution lease expired");
+
+            assertThat(service.get(live.id())).isEqualTo(before);
+            assertThat(submissionRowSnapshot()).isEqualTo(rowBefore);
+            assertThat(journal.size()).isEqualTo(journalBefore);
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+            // The refused renewal really did not revive the lease: the reaper still reaps it.
+            assertThat(service.reapStaleDispatching()).isEqualTo(1);
+            assertThat(service.get(live.id()).currentAttempt().error())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DELIVERY_LEASE_EXPIRED);
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-05 / REQ-04: one bounded {@code CONTACT_HEARTBEAT} row per successful renewal, carrying
+     * the caller request id and only the submission/attempt/expiry detail, while the attempt's own
+     * {@code CONTACT_SUBMIT} row stays {@code PENDING} until the attempt terminalizes - it closes
+     * exactly once, and no heartbeat touches it.
+     */
+    @Test
+    @DisplayName("DOD-05: exactly one CONTACT_HEARTBEAT per renewal, with the attempt's CONTACT_SUBMIT row left PENDING")
+    void shouldJournalExactlyOneContactHeartbeatPerSuccessAndLeaveContactSubmitPending() {
+        AuditJournalService journal = newJournal();
+        startService(3);
+        service.setAuditJournal(journal);
+        dispatcher.holdGenerations.add(1);
+        try {
+            RequestContext.set("req-submit-01");
+            ContactSubmissionResponse submitted = service.submit(request("k-journal", "heartbeats"));
+            pollUntil(submitted.id(), ContactStatus.DISPATCHING);
+
+            assertThat(journal.list(10, JournalState.PENDING)).hasSize(1);
+            String submitEntryId = journal.list(10, JournalState.PENDING).get(0).id();
+            assertThat(journal.list(10, JournalState.PENDING).get(0).operation())
+                    .isEqualTo(OperationType.CONTACT_SUBMIT);
+
+            clock.advance(1);
+            RequestContext.set("req-heartbeat-01");
+            ContactSubmissionResponse first = service.heartbeat(submitted.id(), 1);
+            RequestContext.clear();
+            clock.advance(1);
+            RequestContext.set("req-heartbeat-02");
+            service.heartbeat(submitted.id(), 1);
+            RequestContext.clear();
+
+            List<AuditEntry> successes = journal.list(10, JournalState.SUCCEEDED);
+            assertThat(successes).hasSize(2);
+            // Newest first: pick the first renewal by its own request id, not by list position.
+            AuditEntry heartbeatEntry = successes.stream()
+                    .filter(entry -> "req-heartbeat-01".equals(entry.requestId()))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(heartbeatEntry.operation()).isEqualTo(OperationType.CONTACT_HEARTBEAT);
+            assertThat(heartbeatEntry.requestId()).isEqualTo("req-heartbeat-01");
+            // Bounded detail only: submission id, generation and the new expiry - no payload.
+            assertThat(heartbeatEntry.request().path("submissionId").asText())
+                    .isEqualTo(submitted.id());
+            assertThat(heartbeatEntry.request().path("attempt").asInt()).isEqualTo(1);
+            assertThat(heartbeatEntry.request().path("leaseExpiresAt").asText())
+                    .isEqualTo(first.currentAttempt().executionLeaseExpiresAt().toString());
+            assertThat(heartbeatEntry.request().has("message")).isFalse();
+            assertThat(heartbeatEntry.request().has("email")).isFalse();
+            // Non-replayability is a property of the operation, not of the payload size:
+            // AuditedOperations.replayInvoke refuses CONTACT_HEARTBEAT with a
+            // ReplayConflictException, exactly like CONTACT_SUBMIT.
+
+            // The attempt's own entry is untouched by renewals: same id, still PENDING.
+            assertThat(journal.list(10, JournalState.PENDING)).hasSize(1);
+            assertThat(journal.list(10, JournalState.PENDING).get(0).id()).isEqualTo(submitEntryId);
+
+            dispatcher.release().countDown();
+            ContactSubmissionResponse delivered = pollUntil(submitted.id(),
+                    ContactStatus.DELIVERED);
+            assertThat(delivered.status()).isEqualTo(ContactStatus.DELIVERED);
+
+            AuditEntry closed = journal.find(submitEntryId).orElseThrow();
+            assertThat(closed.state()).isEqualTo(JournalState.SUCCEEDED);
+            assertThat(journal.list(10, JournalState.PENDING)).isEmpty();
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).hasSize(3);
+        } finally {
+            RequestContext.clear();
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-04 / REQ-03 / REQ-06: a generation fence, not a wall clock, is the authority on a late
+     * heartbeat. Once the reaped attempt 1 is superseded by the retried attempt 2 (and, later, on
+     * the redriven attempt after the ceiling), a heartbeat carrying the earlier generation is
+     * refused with {@code 409} before any mutation: the current attempt's lease is not extended
+     * and no {@code CONTACT_HEARTBEAT} audit row is written for the refused call.
+     */
+    @Test
+    @DisplayName("DOD-04: a stale generation after retry and after redrive is fenced out without extending the live lease or writing an audit row")
+    void shouldFenceStaleGenerationAfterRetryAndRedrive() {
+        AuditJournalService journal = newJournal();
+        startServiceWithRedrives(2, 1); // attempt ceiling 2, one redrive budget
+        service.setAuditJournal(journal);
+        try {
+            // -- attempt 1 is admitted, then reaped, so the row is FAILED and retryable.
+            dispatcher.holdGenerations.add(1);
+            String id = service.submit(request("k-fence", "fencing")).id();
+            pollUntil(id, ContactStatus.DISPATCHING);
+            clock.advance(LEASE_SECONDS + 1L);
+            assertThat(service.reapStaleDispatching()).isEqualTo(1);
+            assertThat(service.get(id).status()).isEqualTo(ContactStatus.FAILED);
+
+            // -- retry re-admits the row as attempt 2, whose lane is held so it stays DISPATCHING.
+            dispatcher.holdGenerations.remove(1);
+            dispatcher.rearmHold();
+            dispatcher.holdGenerations.add(2);
+            ContactSubmissionResponse retried = service.retry(id);
+            assertThat(retried.attempt()).isEqualTo(2);
+            pollUntil(id, ContactStatus.DISPATCHING);
+
+            ContactSubmissionResponse liveAttempt = service.get(id);
+            Instant leaseBefore = liveAttempt.currentAttempt().executionLeaseExpiresAt();
+            Map<String, String> rowsBefore = submissionRowSnapshot();
+            int journalBefore = journal.size();
+
+            // REQ-06: the superseded generation 1 cannot renew attempt 2's lease.
+            assertThatThrownBy(() -> service.heartbeat(id, 1))
+                    .isInstanceOf(ContactTransitionConflictException.class)
+                    .satisfies(ex -> {
+                        ContactTransitionConflictException conflict =
+                                (ContactTransitionConflictException) ex;
+                        assertThat(conflict.status()).isEqualTo(ContactStatus.DISPATCHING);
+                        assertThat(conflict.attempt()).isEqualTo(2);
+                        assertThat(conflict.reason()).isEqualTo("stale attempt generation");
+                    });
+            assertThat(service.get(id)).isEqualTo(liveAttempt);
+            assertThat(service.get(id).currentAttempt().executionLeaseExpiresAt())
+                    .isEqualTo(leaseBefore);
+            assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+            assertThat(journal.size()).isEqualTo(journalBefore);
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).isEmpty();
+
+            // -- the attempt ceiling turns the second lease expiry into DEAD_LETTERED, redriven
+            //    once as attempt 3, whose lane is held so it stays DISPATCHING.
+            dispatcher.holdGenerations.remove(2);
+            clock.advance(LEASE_SECONDS + 1L);
+            assertThat(service.reapStaleDispatching()).isEqualTo(1);
+            pollUntil(id, ContactStatus.DEAD_LETTERED);
+
+            dispatcher.rearmHold();
+            dispatcher.holdGenerations.add(3);
+            ContactSubmissionResponse redriven = service.redrive(id);
+            assertThat(redriven.attempt()).isEqualTo(3);
+            pollUntil(id, ContactStatus.DISPATCHING);
+
+            ContactSubmissionResponse redrivenAttempt = service.get(id);
+            Instant redrivenLease = redrivenAttempt.currentAttempt().executionLeaseExpiresAt();
+            Map<String, String> redrivenRowsBefore = submissionRowSnapshot();
+            int redrivenJournalBefore = journal.size();
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).isEmpty(); // heartbeats only
+
+            // REQ-06: neither the reaped generation 2 nor the dead-lettered generation 1 renews it.
+            for (int staleGeneration : new int[] {1, 2}) {
+                int generation = staleGeneration;
+                assertThatThrownBy(() -> service.heartbeat(id, generation))
+                        .isInstanceOf(ContactTransitionConflictException.class)
+                        .satisfies(ex -> assertThat(
+                                ((ContactTransitionConflictException) ex).reason())
+                                .isEqualTo("stale attempt generation"));
+            }
+            assertThat(service.get(id)).isEqualTo(redrivenAttempt);
+            assertThat(service.get(id).currentAttempt().executionLeaseExpiresAt())
+                    .isEqualTo(redrivenLease);
+            assertThat(submissionRowSnapshot()).isEqualTo(redrivenRowsBefore);
+            assertThat(journal.size()).isEqualTo(redrivenJournalBefore);
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).isEmpty();
+
+            // The live generation still renews - the fence refuses only superseded ones.
+            ContactSubmissionResponse renewed = service.heartbeat(id, 3);
+            assertThat(renewed.status()).isEqualTo(ContactStatus.DISPATCHING);
+            assertThat(renewed.currentAttempt().lastHeartbeatAt()).isEqualTo(clock.instant());
+            assertThat(renewed.currentAttempt().executionLeaseExpiresAt())
+                    .isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).hasSize(1);
+            assertThat(journal.list(10, JournalState.SUCCEEDED).get(0).operation())
+                    .isEqualTo(OperationType.CONTACT_HEARTBEAT);
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
     /** Per-generation dispatcher behaviour: hold, fail, or complete; counts every call. */
     private static final class ControllableDispatcher implements ContactDispatcher {
         final ConcurrentLinkedQueue<Integer> calls = new ConcurrentLinkedQueue<>();
@@ -1718,6 +2074,12 @@ class ContactSubmissionServiceTest {
 
         MutableClock advance(long seconds) {
             epochNanos.addAndGet(seconds * 1_000_000_000L);
+            return this;
+        }
+
+        /** Millisecond precision, so a renewal "one millisecond before expiry" is expressible. */
+        MutableClock advanceMillis(long millis) {
+            epochNanos.addAndGet(millis * 1_000_000L);
             return this;
         }
 

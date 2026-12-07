@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
@@ -353,6 +354,86 @@ class ContactControllerTest {
         mockMvc.perform(post(BASE + "/{id}/redrive", "sub-1"))
                 .andExpect(status().isTooManyRequests())
                 .andExpect(jsonPath("$.error").value("CONTACT_QUEUE_FULL"));
+    }
+
+    @Test
+    @DisplayName("POST {id}/heartbeat returns 200 for a live attempt and 400 for a malformed generation (REQ-01/DOD-06)")
+    void shouldHeartbeatLiveAttemptAndRejectMalformedGeneration() throws Exception {
+        Instant now = Instant.now();
+        when(service.heartbeat("sub-1", 2)).thenReturn(new ContactSubmissionResponse("sub-1",
+                ContactStatus.DISPATCHING, "Ada Lovelace", "ada@example.com",
+                "Saturday in June - is the venue step-free?", null, 2, 3,
+                new ContactAttempt(2, ContactStatus.DISPATCHING, now.minusSeconds(10), null, null,
+                        "entry-2", now, now.plusSeconds(30), null)));
+
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":2}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.id").value("sub-1"))
+                .andExpect(jsonPath("$.data.status").value("DISPATCHING"))
+                .andExpect(jsonPath("$.data.attempt").value(2))
+                .andExpect(jsonPath("$.data.currentAttempt.lastHeartbeatAt").exists())
+                .andExpect(jsonPath("$.data.currentAttempt.executionLeaseExpiresAt").exists());
+
+        verify(service, times(1)).heartbeat("sub-1", 2);
+
+        // T-6: an absent, null or non-positive generation is a bean-validation failure, not a 409.
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":0}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        verify(service, never()).heartbeat(anyString(), anyInt());
+    }
+
+    @Test
+    @DisplayName("POST {id}/heartbeat answers 404 for an unknown id and 409 for a stale or non-DISPATCHING generation (REQ-01/REQ-03)")
+    void shouldRefuseUnknownIdAndStaleGenerationHeartbeat() throws Exception {
+        when(service.heartbeat("unknown", 1))
+                .thenThrow(new ContactSubmissionNotFoundException("unknown"));
+
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "unknown")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":1}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_SUBMISSION_NOT_FOUND"));
+
+        when(service.heartbeat("sub-1", 1)).thenThrow(new ContactTransitionConflictException(
+                "sub-1", ContactStatus.DELIVERED, 1, 3,
+                "may only be heartbeated while DISPATCHING"));
+        when(service.heartbeat("sub-2", 1)).thenThrow(new ContactTransitionConflictException(
+                "sub-2", ContactStatus.DISPATCHING, 2, 3, "stale attempt generation"));
+        when(service.heartbeat("sub-3", 2)).thenThrow(new ContactTransitionConflictException(
+                "sub-3", ContactStatus.DISPATCHING, 2, 3, "execution lease expired"));
+
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":1}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_TRANSITION_CONFLICT"))
+                .andExpect(jsonPath("$.details.submissionId").value("sub-1"))
+                .andExpect(jsonPath("$.details.status").value("DELIVERED"))
+                .andExpect(jsonPath("$.details.reason").value("may only be heartbeated while DISPATCHING"));
+
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "sub-2")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":1}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONTACT_TRANSITION_CONFLICT"))
+                .andExpect(jsonPath("$.details.attempt").value(2))
+                .andExpect(jsonPath("$.details.reason").value("stale attempt generation"));
+
+        mockMvc.perform(post(BASE + "/{id}/heartbeat", "sub-3")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":2}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONTACT_TRANSITION_CONFLICT"))
+                .andExpect(jsonPath("$.details.reason").value("execution lease expired"));
     }
 
     @Test

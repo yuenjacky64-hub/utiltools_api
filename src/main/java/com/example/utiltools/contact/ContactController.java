@@ -154,6 +154,41 @@ public class ContactController {
         return ResponseEntity.ok(ApiResponse.success(service.redrive(id)));
     }
 
+    @PostMapping("/{id}/heartbeat")
+    @Operation(
+            summary = "Renew the execution lease of a live dispatch attempt",
+            description = "Generation-fenced lease renewal: legal only while the submission is "
+                    + "DISPATCHING, only for the attempt generation carried in the body, and only "
+                    + "while that attempt's execution lease is still alive. On success "
+                    + "lastHeartbeatAt and executionLeaseExpiresAt are renewed by the configured "
+                    + "lease (utiltools.contact.execution-lease-seconds) and exactly one bounded "
+                    + "CONTACT_HEARTBEAT journal entry is written; the attempt's CONTACT_SUBMIT "
+                    + "entry stays PENDING. An unknown id is 404 CONTACT_SUBMISSION_NOT_FOUND; a "
+                    + "non-DISPATCHING row, a stale generation or a lapsed lease is 409 "
+                    + "CONTACT_TRANSITION_CONFLICT and leaves the submission byte-identical.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Renewed: the still-DISPATCHING snapshot with the new "
+                                    + "lastHeartbeatAt and executionLeaseExpiresAt",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                            description = "Missing or non-positive attempt generation "
+                                    + "(VALIDATION_ERROR)",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_SUBMISSION_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_TRANSITION_CONFLICT: not DISPATCHING, stale "
+                                    + "attempt generation, or an expired lease",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactSubmissionResponse>> heartbeat(
+            @PathVariable("id") String id,
+            @Valid @RequestBody ContactHeartbeatRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(service.heartbeat(id, request.attempt())));
+    }
+
     @DeleteMapping("/{id}")
     @Operation(
             summary = "Withdraw a contact submission before dispatch starts",
