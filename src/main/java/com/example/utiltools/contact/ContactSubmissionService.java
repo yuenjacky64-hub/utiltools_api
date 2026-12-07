@@ -104,6 +104,10 @@ public class ContactSubmissionService {
     /** Bounded code an admission refused by the global dispatch gate is journaled under. */
     public static final String CONTACT_QUEUE_FULL = "CONTACT_QUEUE_FULL";
 
+    /** Bounded error code the deadline sweep stamps when a submission outlived its total-life
+     *  bound ({@code deadlineSeconds} or {@code utiltools.contact.default-deadline-seconds}). */
+    public static final String CONTACT_DEADLINE_EXCEEDED = "CONTACT_DEADLINE_EXCEEDED";
+
     /** Audit failure detail stamped when an attempt-ceiling failure is quarantined as
      *  {@code DEAD_LETTERED}: it closes the attempt's {@code CONTACT_SUBMIT} entry exactly
      *  once (INV-C2), distinct from the bounded row error the attempt already carries. */
@@ -126,6 +130,10 @@ public class ContactSubmissionService {
     private static final int DEFAULT_RETRY_BACKOFF_MAX_MS = 60_000;
     private static final int DEFAULT_RETRY_SCAN_INTERVAL_MS = 1000;
     private static final int DEFAULT_MAX_REDRIVES = 3;
+    /** REQ-02 default server-side total-life bound; {@code 0} disables it. */
+    private static final int DEFAULT_DEFAULT_DEADLINE_SECONDS = 0;
+    /** Hard ceiling of the total-life bound, mirrored by the request's {@code @Max(3600)}. */
+    static final int MAX_DEADLINE_SECONDS = 3600;
     /** REQ-02 default per-client cap on non-terminal ({@code QUEUED}/{@code DISPATCHING}) rows. */
     public static final int DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT = 20;
     /** REQ-04 default capacity of the in-process purge tombstone log (newest first). */
@@ -149,6 +157,9 @@ public class ContactSubmissionService {
     private final int maxActiveSubmissionsPerClient;
     /** REQ-04 bounded capacity of the payload-free purge tombstone log. */
     private final int purgeTombstoneCapacity;
+    /** Server-side total-life bound applied when a request omits {@code deadlineSeconds};
+     *  {@code 0} disables it (REQ-02). */
+    private final int defaultDeadlineSeconds;
     private final Clock clock;
     /** Optional audit journal; stays absent in test slices and direct construction. */
     private volatile AuditJournalService journal;
@@ -220,6 +231,7 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.max-active-submissions-per-client:20}")
             int maxActiveSubmissionsPerClient,
             @Value("${utiltools.contact.purge-tombstone-capacity:100}") int purgeTombstoneCapacity,
+            @Value("${utiltools.contact.default-deadline-seconds:0}") int defaultDeadlineSeconds,
             Clock clock) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
@@ -236,7 +248,8 @@ public class ContactSubmissionService {
                 retryScanIntervalMs,
                 maxRedrives,
                 maxActiveSubmissionsPerClient,
-                purgeTombstoneCapacity);
+                purgeTombstoneCapacity,
+                defaultDeadlineSeconds);
     }
 
     /**
@@ -313,6 +326,25 @@ public class ContactSubmissionService {
             int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
             int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
             int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity,
+                DEFAULT_DEFAULT_DEADLINE_SECONDS);
+    }
+
+    /**
+     * Test-visible constructor with the server-side default total-life bound explicit (REQ-02):
+     * {@code defaultDeadlineSeconds} is the bound applied when a request omits
+     * {@code deadlineSeconds}; {@code 0} disables it and anything outside {@code 0..3600} fails
+     * construction, exactly like the startup property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -326,6 +358,7 @@ public class ContactSubmissionService {
         this.maxRedrives = maxRedrives;
         this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
         this.purgeTombstoneCapacity = purgeTombstoneCapacity;
+        this.defaultDeadlineSeconds = defaultDeadlineSeconds;
         // REQ-02: fail startup on a non-positive quota instead of silently disabling the bound.
         if (maxActiveSubmissionsPerClient <= 0) {
             throw new IllegalStateException(
@@ -351,6 +384,14 @@ public class ContactSubmissionService {
                     "invalid contact purge configuration: utiltools.contact."
                             + "purge-tombstone-capacity=" + purgeTombstoneCapacity
                             + " must be positive");
+        }
+        // REQ-02: an out-of-range server default fails startup instead of silently disabling or
+        // mis-bounding every submission's total life.
+        if (defaultDeadlineSeconds < 0 || defaultDeadlineSeconds > MAX_DEADLINE_SECONDS) {
+            throw new IllegalStateException(
+                    "invalid contact deadline configuration: utiltools.contact."
+                            + "default-deadline-seconds=" + defaultDeadlineSeconds
+                            + " must be within 0.." + MAX_DEADLINE_SECONDS);
         }
         this.clock = clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
@@ -422,9 +463,20 @@ public class ContactSubmissionService {
         String email = request.email().trim();
         String message = request.message().trim();
         String key = normalizeKey(request.idempotencyKey());
-        String fingerprint = fingerprint(name, email, message);
+        // REQ-02: the effective bound is resolved exactly once per submission - the request's own
+        // deadlineSeconds when supplied, otherwise the server default - and frozen below as
+        // admittedAt + effectiveSeconds (final on the row, so retry / redrive / heartbeat and both
+        // sweeps can only read it).
+        int effectiveDeadlineSeconds = request.deadlineSeconds() != null
+                ? request.deadlineSeconds() : defaultDeadlineSeconds;
+        // REQ-03: the value actually used participates in the fingerprint, so the same key with the
+        // same payload and the same effective deadline replays while a different deadline conflicts.
+        String fingerprint = fingerprint(name, email, message, effectiveDeadlineSeconds);
         synchronized (registryLock) {
-            evictExpiredLocked(Instant.now(clock));
+            Instant admittedAt = Instant.now(clock);
+            Instant deadlineAt = effectiveDeadlineSeconds > 0
+                    ? admittedAt.plusSeconds(effectiveDeadlineSeconds) : null;
+            evictExpiredLocked(admittedAt);
             if (key != null) {
                 String existingId = idempotencyIndex.get(key);
                 if (existingId != null) {
@@ -445,8 +497,8 @@ public class ContactSubmissionService {
             }
             reserveAdmissionLocked(resolvedClient);
             MutableSubmission submission = new MutableSubmission(UUID.randomUUID().toString(), name,
-                    email, message, key, fingerprint, Instant.now(clock),
-                    admissionOrder.incrementAndGet(), maxAttempts);
+                    email, message, key, fingerprint, admittedAt,
+                    admissionOrder.incrementAndGet(), maxAttempts, deadlineAt);
             submission.clientKey = resolvedClient;
             submissions.put(submission.submissionId, submission);
             if (key != null) {
@@ -679,6 +731,14 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has exhausted its " + submission.maxAttempts + " attempts");
             }
+            // REQ-06: gate 3 - an expired total-life bound is terminal for the manual paths too.
+            // It answers the existing bounded 409 before any counter or row mutation, so the
+            // snapshot, lease, idempotency mapping and quota count are untouched.
+            if (pastDeadline(submission, Instant.now(clock))) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "has passed its total-life deadline");
+            }
             int nextAttempt = submission.attempt + 1;
             // REQ-01 (this task): the retrying caller's request id is captured here, under the
             // lock, before the attempt is handed to the executor.
@@ -773,6 +833,13 @@ public class ContactSubmissionService {
                 throw new ContactTransitionConflictException(submission.submissionId, submission.status,
                         submission.attempt, submission.maxAttempts,
                         "has exhausted its " + maxRedrives + " redrives");
+            }
+            // REQ-06: gate 6 - a row quarantined before its deadline can no longer be redriven
+            // after it; same bounded 409, no mutation.
+            if (pastDeadline(submission, Instant.now(clock))) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "has passed its total-life deadline");
             }
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
@@ -925,6 +992,13 @@ public class ContactSubmissionService {
                         submission.status, submission.attempt, submission.maxAttempts,
                         "execution lease expired");
             }
+            // REQ-06: gate 5 - after the total-life bound no renewal is possible, so the check
+            // runs before the lease/heartbeat writes and nothing is extended.
+            if (pastDeadline(submission, now)) {
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "has passed its total-life deadline");
+            }
             submission.lastHeartbeatAt = now;
             submission.executionLeaseExpiresAt = now.plusSeconds(executionLeaseSeconds);
             ContactSubmissionResponse renewed = snapshot(submission); // still DISPATCHING
@@ -932,6 +1006,57 @@ public class ContactSubmissionService {
                     submission.executionLeaseExpiresAt);
             return renewed;
         }
+    }
+
+    /**
+     * REQ-06 at-or-after deadline predicate, evaluated under {@code registryLock} like the other
+     * expiry checks ({@code !expiry.isAfter(now)}). Reads the frozen bound only.
+     */
+    private boolean pastDeadline(MutableSubmission submission, Instant now) {
+        return submission.deadlineAt != null && !submission.deadlineAt.isAfter(now);
+    }
+
+    /**
+     * REQ-05: fails every non-terminal submission whose frozen total-life bound has elapsed. Runs
+     * <em>before</em> {@link #reapStaleDispatching()} inside the same guarded pass, so a row whose
+     * lease and deadline have both lapsed is failed as {@code CONTACT_DEADLINE_EXCEEDED} rather
+     * than as a lease expiry.
+     *
+     * <p>{@code DISPATCHING} moves to {@code FAILED} through {@link
+     * #terminalizeLocked(MutableSubmission, ContactStatus, String, Instant)}, which already clears
+     * heartbeats and the lease, drops {@code nextRetryAt}, withdraws the lane entry, closes the
+     * generation's {@code CONTACT_SUBMIT} journal entry exactly once and releases the charge
+     * exactly once. A {@code FAILED} row is only quiesced ({@code nextRetryAt = null}):
+     * {@code FAILED -> FAILED} is not a legal edge, and its bounded error and {@code completedAt}
+     * stay truthful (INV-D3). Everything else is terminal and untouched.</p>
+     *
+     * @return the number of rows transitioned to {@code FAILED} by this sweep
+     */
+    int reapExpiredDeadlines() {
+        int reaped;
+        synchronized (registryLock) {
+            Instant now = Instant.now(clock);
+            reaped = 0;
+            for (MutableSubmission submission : submissions.values()) {
+                if (!pastDeadline(submission, now)) {
+                    continue;
+                }
+                if (submission.status == ContactStatus.DISPATCHING) {
+                    // Capture the worker handle before terminalizing: terminalizeLocked nulls it.
+                    DispatchWorker captured = submission.dispatchWorker;
+                    terminalizeLocked(submission, ContactStatus.FAILED,
+                            CONTACT_DEADLINE_EXCEEDED, now);
+                    if (captured != null && captured.generation() == submission.attempt
+                            && captured.thread() != Thread.currentThread()) {
+                        captured.thread().interrupt();
+                    }
+                    reaped++;
+                } else if (submission.status == ContactStatus.FAILED) {
+                    submission.nextRetryAt = null;
+                }
+            }
+        }
+        return reaped;
     }
 
     /**
@@ -984,7 +1109,14 @@ public class ContactSubmissionService {
      */
     @Scheduled(fixedDelayString = "${utiltools.contact.reaper-interval-ms:5000}")
     public void reapScheduled() {
-        guard.run(MaintenancePass.CONTACT_REAP_SCHEDULED, this::reapStaleDispatching);
+        guard.run(MaintenancePass.CONTACT_REAP_SCHEDULED, this::reapPass);
+    }
+
+    /**
+     * REQ-05: one guarded pass, deadline sweep first — deadline expiry wins over lease expiry.
+     */
+    int reapPass() {
+        return reapExpiredDeadlines() + reapStaleDispatching();
     }
 
     /**
@@ -1120,6 +1252,12 @@ public class ContactSubmissionService {
         synchronized (registryLock) {
             due = new ArrayList<>();
             for (MutableSubmission submission : submissions.values()) {
+                // REQ-06: a row past its total-life bound is never a candidate; its stale
+                // schedule is cleared in this same pass so it is not re-examined (INV-D4).
+                if (pastDeadline(submission, now)) {
+                    submission.nextRetryAt = null;
+                    continue;
+                }
                 if (submission.status == ContactStatus.FAILED
                         && submission.nextRetryAt != null
                         && !submission.nextRetryAt.isAfter(now)) {
@@ -1167,6 +1305,12 @@ public class ContactSubmissionService {
             if (submission.status != ContactStatus.FAILED || submission.nextRetryAt == null
                     || submission.nextRetryAt.isAfter(now)
                     || submission.attempt >= submission.maxAttempts) {
+                return false;
+            }
+            // REQ-06: defensive second gate - automatic retry is refused past the bound, and the
+            // schedule is quiesced so the row is not re-examined.
+            if (pastDeadline(submission, now)) {
+                submission.nextRetryAt = null;
                 return false;
             }
             nextAttempt = submission.attempt + 1;
@@ -1229,7 +1373,9 @@ public class ContactSubmissionService {
      */
     private Instant computeNextRetryAt(MutableSubmission submission, Instant completedAt,
             String error) {
+        // REQ-06: a deadline failure never schedules a retry (INV-D2) - the bound is spent.
         if (error == null || CONTACT_SUBMISSION_CANCELLED.equals(error)
+                || CONTACT_DEADLINE_EXCEEDED.equals(error)
                 || submission.attempt >= submission.maxAttempts) {
             return null;
         }
@@ -1237,7 +1383,12 @@ public class ContactSubmissionService {
         for (int i = 1; i < submission.attempt && delayMs < retryBackoffMaxMs; i++) {
             delayMs = Math.min((long) retryBackoffMaxMs, delayMs * 2);
         }
-        return completedAt.plusMillis(delayMs);
+        Instant candidate = completedAt.plusMillis(delayMs);
+        // REQ-06: a schedule at or after the frozen bound is not written.
+        if (submission.deadlineAt != null && !candidate.isBefore(submission.deadlineAt)) {
+            return null;
+        }
+        return candidate;
     }
 
     /** Clamps an optional list limit into {@code [1, MAX_LIST_LIMIT]} (jobs' pattern). */
@@ -1707,7 +1858,8 @@ public class ContactSubmissionService {
     private ContactSubmissionResponse snapshot(MutableSubmission submission) {
         return new ContactSubmissionResponse(submission.submissionId, submission.status,
                 submission.name, submission.email, submission.message, submission.idempotencyKey,
-                submission.attempt, submission.maxAttempts, currentAttempt(submission));
+                submission.attempt, submission.maxAttempts, currentAttempt(submission),
+                submission.deadlineAt);
     }
 
     private ContactAttempt currentAttempt(MutableSubmission submission) {
@@ -1894,11 +2046,17 @@ public class ContactSubmissionService {
      * same injective encoding the jobs' fingerprint uses — only fields that normalize to the
      * same canonical form collide (REQ-04).
      */
-    private static String fingerprint(String name, String email, String message) {
+    private static String fingerprint(String name, String email, String message,
+            int effectiveDeadlineSeconds) {
         StringBuilder canonical = new StringBuilder(64);
         appendField(canonical, name);
         appendField(canonical, email);
         appendField(canonical, message);
+        // REQ-03: the effective total-life bound is part of the key's identity. Appending it
+        // through the same length-prefixed encoding keeps the digest injective, so a payload and a
+        // bound can never collide, and a request that omits the field keeps its old key space
+        // (effectiveDeadlineSeconds == 0 when the server default is disabled).
+        appendField(canonical, Integer.toString(effectiveDeadlineSeconds));
         byte[] bytes = canonical.toString().getBytes(StandardCharsets.UTF_8);
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
@@ -1970,6 +2128,12 @@ public class ContactSubmissionService {
         final String idempotencyKey;
         final String fingerprint;
         final Instant createdAt;
+        /**
+         * REQ-02: the frozen total-life bound ({@code admittedAt + effectiveSeconds}), {@code null}
+         * when no bound applies. {@code final} is the freeze: {@link #submit} is the only writer and
+         * retry, redrive, heartbeat and both sweeps can only read it (INV-D1).
+         */
+        final Instant deadlineAt;
         final long admissionOrder;
         /**
          * {@code final} at first admission (REQ-04); {@link #redrive} is the only other writer
@@ -2018,7 +2182,7 @@ public class ContactSubmissionService {
 
         MutableSubmission(String submissionId, String name, String email, String message,
                 String idempotencyKey, String fingerprint, Instant createdAt, long admissionOrder,
-                int maxAttempts) {
+                int maxAttempts, Instant deadlineAt) {
             this.submissionId = submissionId;
             this.name = name;
             this.email = email;
@@ -2027,6 +2191,7 @@ public class ContactSubmissionService {
             this.idempotencyKey = idempotencyKey;
             this.fingerprint = fingerprint;
             this.createdAt = createdAt;
+            this.deadlineAt = deadlineAt;
             this.admissionOrder = admissionOrder;
             this.maxAttempts = maxAttempts;
         }

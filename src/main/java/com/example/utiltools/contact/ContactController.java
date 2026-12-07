@@ -56,7 +56,11 @@ public class ContactController {
             description = "Reserves a slot in the bounded dispatch pool and queues a first attempt. "
                     + "The same idempotency key with the same normalized payload replays the "
                     + "existing snapshot; with a different payload it is 409 "
-                    + "CONTACT_IDEMPOTENCY_CONFLICT; a saturated pool is 429 CONTACT_QUEUE_FULL.",
+                    + "CONTACT_IDEMPOTENCY_CONFLICT; a saturated pool is 429 CONTACT_QUEUE_FULL. "
+                    + "An optional deadlineSeconds (1..3600) bounds the submission's total lifetime "
+                    + "from admission; the snapshot echoes the frozen deadlineAt, omitted when "
+                    + "utiltools.contact.default-deadline-seconds=0 and the request sends none. A "
+                    + "row that outlives its bound is failed with CONTACT_DEADLINE_EXCEEDED.",
             responses = {
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
                             description = "Malformed or oversize payload (VALIDATION_ERROR)",

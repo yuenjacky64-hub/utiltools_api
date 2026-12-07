@@ -101,6 +101,57 @@ class ContactControllerTest {
     }
 
     @Test
+    @DisplayName("POST accepts a valid deadlineSeconds and projects the frozen deadlineAt (REQ-01/REQ-04)")
+    void shouldAcceptDeadlineSecondsAndProjectDeadlineAt() throws Exception {
+        Instant admitted = Instant.parse("2026-01-01T00:00:00Z");
+        when(service.submit(any(ContactSubmissionRequest.class), anyString())).thenReturn(
+                new ContactSubmissionResponse("sub-dl", ContactStatus.QUEUED, "Ada Lovelace",
+                        "ada@example.com", "Saturday in June - is the venue step-free?", null, 1,
+                        3, new ContactAttempt(1, ContactStatus.QUEUED, admitted, null, null, null,
+                                null, null, null),
+                        admitted.plusSeconds(120)));
+
+        mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"name\": \"Ada Lovelace\", \"email\": \"ada@example.com\", "
+                        + "\"message\": \"Saturday in June - is the venue step-free?\", "
+                        + "\"deadlineSeconds\": 120}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.deadlineAt").value("2026-01-01T00:02:00Z"));
+
+        // The bound reached the service unchanged; an unbounded snapshot omits the field.
+        verify(service).submit(eq(new ContactSubmissionRequest("Ada Lovelace", "ada@example.com",
+                "Saturday in June - is the venue step-free?", null, 120)), anyString());
+
+        when(service.submit(any(ContactSubmissionRequest.class), anyString())).thenReturn(
+                snapshot("sub-nobound", ContactStatus.QUEUED, 1, admitted));
+        mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON).content(VALID_BODY))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.deadlineAt").doesNotExist());
+    }
+
+    @Test
+    @DisplayName("POST answers 400 VALIDATION_ERROR for a missing-in-range deadlineSeconds (REQ-01)")
+    void shouldReturn400ForOutOfRangeDeadline() throws Exception {
+        for (String deadline : new String[] {"0", "-1", "3601"}) {
+            mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"name\": \"Ada\", \"email\": \"ada@example.com\", "
+                            + "\"message\": \"hi\", \"deadlineSeconds\": " + deadline + "}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details").isArray());
+        }
+        // A malformed (non-numeric) bound is an unreadable body, i.e. the existing BAD_REQUEST
+        // envelope — never a 500.
+        mockMvc.perform(post(BASE).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"name\": \"Ada\", \"email\": \"ada@example.com\", "
+                        + "\"message\": \"hi\", \"deadlineSeconds\": \"soon\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+        verify(service, never()).submit(any(ContactSubmissionRequest.class), anyString());
+    }
+
+    @Test
     @DisplayName("POST answers 409 CONTACT_IDEMPOTENCY_CONFLICT for a reused key with a different payload")
     void shouldReturn409ForIdempotencyConflict() throws Exception {
         when(service.submit(any(ContactSubmissionRequest.class), anyString())).thenThrow(

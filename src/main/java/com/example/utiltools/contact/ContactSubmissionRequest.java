@@ -1,5 +1,7 @@
 package com.example.utiltools.contact;
 
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
@@ -16,6 +18,9 @@ import jakarta.validation.constraints.Size;
  *   <li>{@code message} required, 2000 characters or fewer</li>
  *   <li>{@code idempotencyKey} optional, 128 characters or fewer; omitted or blank keys skip
  *       the idempotency index entirely (REQ-04)</li>
+ *   <li>{@code deadlineSeconds} optional total-life bound, {@code 1..3600} seconds; omitted means
+ *       the server default {@code utiltools.contact.default-deadline-seconds} applies
+ *       ({@code 0} = no bound)</li>
  * </ul>
  *
  * <p>Blank-or-shorter payloads are rejected up front by the {@code @Valid} path of
@@ -38,7 +43,11 @@ public record ContactSubmissionRequest(
         String message,
 
         @Size(max = 128, message = "idempotencyKey must be 128 characters or fewer")
-        String idempotencyKey
+        String idempotencyKey,
+
+        @Min(value = 1, message = "deadlineSeconds must be at least 1")
+        @Max(value = 3600, message = "deadlineSeconds must be at most 3600")
+        Integer deadlineSeconds
 ) {
 
     /**
@@ -46,6 +55,15 @@ public record ContactSubmissionRequest(
      * is stamped with a blank-free key of {@code null} and skips the idempotency index.
      */
     public ContactSubmissionRequest(String name, String email, String message) {
-        this(name, email, message, null);
+        this(name, email, message, null, null);
+    }
+
+    /**
+     * Backward-compatible constructor for callers that carry an idempotency key but no
+     * total-life bound: such a request falls back to the server default deadline.
+     */
+    public ContactSubmissionRequest(String name, String email, String message,
+            String idempotencyKey) {
+        this(name, email, message, idempotencyKey, null);
     }
 }
