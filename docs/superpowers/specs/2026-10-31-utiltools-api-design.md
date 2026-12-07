@@ -352,6 +352,7 @@ com.example.utiltools/
 │   ├── ContactAuditDescriptor.java
 │   ├── ContactController.java
 │   ├── ContactDispatcher.java
+│   ├── ContactHeartbeatRequest.java
 │   ├── ContactIdempotencyConflictException.java
 │   ├── ContactQuarantineStatusResponse.java
 │   ├── ContactQueueFullException.java
