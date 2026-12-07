@@ -19,6 +19,13 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * {@code utiltools.audit.max-entries × threshold}. A live {@code IN_PROGRESS} claim that has not
  * lapsed contributes {@code 0}.
  *
+ * <p>Both counters stay truthful after an operator reset
+ * ({@code POST /api/v1/utils/audit/entries/{id}/replay/reset}): the reset zeroes the entry's live
+ * exhaustion counter, so a reset entry contributes {@code 0} to {@code totalExpirationCount},
+ * while its historical {@code REPLAY_LEASE_QUARANTINED} tombstone is append-only and therefore
+ * still counted by {@code quarantinedCount}. After a reset the two numbers legitimately diverge —
+ * {@code quarantinedCount} is a history, {@code totalExpirationCount} a live budget.
+ *
  * <p>The body is counts only: no entry id, detail, stored request, stored result, replay owner
  * token or lease deadline is ever carried by this DTO, and {@code timestamp} / {@code requestId}
  * come from the {@code ApiResponse} envelope rather than being duplicated here.</p>
