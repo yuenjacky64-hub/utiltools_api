@@ -46,7 +46,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, current global time |
-| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
+| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
@@ -162,6 +162,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/url/parse` | Decompose a URL into `scheme`, `userInfo`, `host`, `port`, `path`, raw `query`, `fragment` and an ordered, duplicate-preserving list of decoded query `parameters` (absent components are `null`) |
 | `POST` | `/api/v1/utils/crypto/idn` | Convert an internationalized domain name between its Unicode and ASCII/Punycode (`xn--`) form (`ENCODE` / `DECODE`); the response always carries both `ascii` and `unicode` plus `changed` (domain capped at 1024 characters, ASCII form at 253) |
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
+| `POST` | `/api/v1/utils/crypto/hmac/verify` | Verify a presented HMAC signature in constant time (`MessageDigest.isEqual`) and return the JCE `algorithm` (`HmacSHA256`, …) plus a deterministic `valid` flag; `signature` is even-length hex, case-insensitive, `400 BAD_REQUEST` for malformed hex and `400 VALIDATION_ERROR` for blank or oversized fields |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
@@ -1269,6 +1270,61 @@ name whose ASCII form exceeds 253 characters, or a non-LDH ASCII name such as `a
 `replay.state = VERIFIED` with an identical `result` / `ascii` / `unicode`, without rewriting the stored entry
 and without appending a second journal entry.
 
+#### K. HMAC Signature Verification
+`POST /api/v1/utils/crypto/hmac/verify` answers the question `crypto/hash` leaves open: does a presented HMAC
+signature actually match this content and secret? It recomputes the HMAC and compares the two byte arrays with
+**`MessageDigest.isEqual`** — a constant-time comparison — never with `String.equals`, so the verdict cannot leak
+how many leading bytes matched.
+
+| field | meaning |
+| :--- | :--- |
+| `algorithm` | the requested hash algorithm (case-insensitive, same set and aliases as `crypto/hash`), echoed in the response as the JCE name actually used (`HmacSHA256`, `HmacSHA512`, `HmacSHA1`, `HmacMD5`, …) |
+| `content` | the UTF-8 text the signature was computed over, capped at **8192 characters** |
+| `secretKey` | the UTF-8 HMAC key, capped at **8192 characters**; never echoed back and redacted in the journal |
+| `signature` | the presented signature as **even-length hex**, trimmed before decoding, at most **128 characters** (128 hex digits = the 64-byte SHA-512 MAC ceiling) |
+| `valid` | `true` only for an exact match; a well-formed signature that simply does not match is `false`, not an error |
+
+Produce the signature with the `secretKey` variant of `crypto/hash` (see **B. HMAC-SHA256 Signature**) and pass
+its `hash` field here as `signature`.
+
+```bash
+# Verify the RFC 4231 test-case-2 HMAC-SHA256 signature of "what do ya want for nothing?" under key "Jefe"
+curl -X POST http://localhost:8080/api/v1/utils/crypto/hmac/verify \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm": "SHA-256",
+       "content": "what do ya want for nothing?",
+       "secretKey": "Jefe",
+       "signature": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"}'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "HMAC verification complete",
+  "data": {
+    "algorithm": "HmacSHA256",
+    "valid": true
+  },
+  "timestamp": "2026-12-07T00:00:00Z"
+}
+```
+
+Hex decoding is case-insensitive, so `5BDC…` and `5bdc…` verify identically, and a lower-case `algorithm`
+(`sha-256`, `md5`) is normalised the same way `crypto/hash` normalises it. Change one character of `content`,
+`secretKey` or `signature` and the same request answers `"valid": false` inside a `200` envelope — a mismatch is a
+verdict, not a failure. Only a signature that is not valid hex or has an odd length is a client error: HTTP `400`
+with error `BAD_REQUEST`. A blank `algorithm`, `content`, `secretKey` or `signature`, a `content` or `secretKey`
+over 8192 characters, a `signature` over 128 characters and an unsupported `algorithm` are rejected with HTTP
+`400` and error `VALIDATION_ERROR` **before** the service runs, so they never reach the journal. The response
+carries only `algorithm` and `valid` — neither the secret key nor the raw signature is ever echoed.
+
+**Journal & replay:** each call is recorded as a `CRYPTO_HMAC_VERIFY` entry marked deterministic that moves
+`PENDING` -> `SUCCEEDED`/`FAILED`. The stored request redacts `secretKey` as `"***"` while `signature` stays
+visible (it is a public digest and a mismatch diagnosis needs it). `POST /api/v1/utils/audit/entries/{id}/replay`
+re-runs the comparison and answers `replay.state = VERIFIED` with the same `valid` value, without rewriting the
+stored entry and without appending a second journal entry.
+
 ---
 
 ### 3. JSON & Data Processor Utility
@@ -1812,9 +1868,9 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All forty journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All forty-four journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
-`datetime/overlap`, `datetime/cron-next`, `crypto/hash`,
+`datetime/overlap`, `datetime/cron-next`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,

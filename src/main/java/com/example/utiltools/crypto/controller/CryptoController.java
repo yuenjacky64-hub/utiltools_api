@@ -14,6 +14,8 @@ import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
+import com.example.utiltools.crypto.dto.HmacVerifyRequest;
+import com.example.utiltools.crypto.dto.HmacVerifyResponse;
 import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
@@ -53,6 +55,13 @@ public class CryptoController {
     public ApiResponse<HashResponse> hash(@Valid @RequestBody HashRequest request) {
         HashResponse result = auditedOperations.hash(request);
         return ApiResponse.success(result, "Hash generated successfully");
+    }
+
+    @PostMapping("/hmac/verify")
+    @Operation(summary = "Verify an HMAC signature in constant time", description = "Computes HmacSHA-224/256/384/512, HmacSHA-1 or HmacMD5 over the UTF-8 content with the UTF-8 secretKey and compares it to the presented hex signature with MessageDigest.isEqual; answers valid=true only on an exact match")
+    public ApiResponse<HmacVerifyResponse> hmacVerify(@Valid @RequestBody HmacVerifyRequest request) {
+        HmacVerifyResponse result = auditedOperations.hmacVerify(request);
+        return ApiResponse.success(result, "HMAC verification complete");
     }
 
     @PostMapping("/base64")

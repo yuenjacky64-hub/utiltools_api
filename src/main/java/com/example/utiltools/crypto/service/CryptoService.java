@@ -12,6 +12,8 @@ import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
+import com.example.utiltools.crypto.dto.HmacVerifyRequest;
+import com.example.utiltools.crypto.dto.HmacVerifyResponse;
 import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
@@ -41,6 +43,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
@@ -104,6 +107,9 @@ public class CryptoService {
     // once a single label reaches 1001 code units. No label that long can be a valid hostname, so the
     // service rejects it up front instead of letting it fall through to the 500 handler.
     private static final int IDN_MAX_LABEL_CODE_UNITS = 1000;
+    // Mirrors @Size(max = 128) on HmacVerifyRequest.signature: an HMAC-SHA512 signature is 64 bytes, i.e.
+    // 128 hex characters, so a longer string cannot be a signature for any supported algorithm.
+    private static final int HMAC_SIGNATURE_MAX_LENGTH = 128;
 
     private static final String UUID_VERSION_V4 = "V4";
     private static final String UUID_VERSION_V7 = "V7";
@@ -168,6 +174,79 @@ public class CryptoService {
             } catch (NoSuchAlgorithmException e) {
                 throw new IllegalArgumentException("Unsupported hash algorithm: " + rawAlgorithm, e);
             }
+        }
+    }
+
+    /**
+     * Verifies a presented HMAC signature over {@code content} in constant time.
+     *
+     * <p>Reuses {@link #hash} algorithm normalisation, so the accepted aliases are identical: {@code SHA-256},
+     * {@code SHA256}, {@code SHA-224}, {@code SHA224}, {@code SHA-384}, {@code SHA-512}, {@code SHA-1},
+     * {@code MD5}. The digest is {@code HmacS...} over the UTF-8 {@code content} keyed with the UTF-8
+     * {@code secretKey}; the hex {@code signature} (trimmed, case-insensitive, even length) is decoded
+     * strictly and compared with {@link MessageDigest#isEqual(byte[], byte[])} — never with
+     * {@code String.equals} / {@code Arrays.equals}, so a mismatch never short-circuits on the first
+     * differing byte. Malformed hex (non-hex digit, odd length, over 128 characters) throws
+     * {@link IllegalArgumentException}; a well-formed but non-matching signature answers {@code valid=false}.
+     *
+     * @param request algorithm, content, secretKey and hex signature
+     * @return the JCE HMAC algorithm actually used ({@code HmacSHA256}, ...) and the constant-time verdict
+     */
+    public HmacVerifyResponse hmacVerify(HmacVerifyRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        String content = request.content() == null ? "" : request.content();
+        if (content.length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException("content must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
+        String secretKey = request.secretKey() == null ? "" : request.secretKey();
+        if (secretKey.isBlank()) {
+            throw new IllegalArgumentException("secretKey is required");
+        }
+        if (secretKey.length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "secretKey must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
+        // Algorithm normalisation is reused from hash(), so the accepted aliases are identical.
+        String standardAlg = normalizeAlgorithm(request.algorithm().trim().toUpperCase(Locale.ROOT));
+        String hmacAlg = "Hmac" + standardAlg.replace("-", "");
+        byte[] signature = decodeHexSignature(request.signature());
+        byte[] expectedBytes;
+        try {
+            Mac mac = Mac.getInstance(hmacAlg);
+            mac.init(new SecretKeySpec(secretKey.getBytes(StandardCharsets.UTF_8), hmacAlg));
+            expectedBytes = mac.doFinal(content.getBytes(StandardCharsets.UTF_8));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalArgumentException(
+                    "Failed to generate HMAC with algorithm " + hmacAlg + ": " + e.getMessage(), e);
+        }
+        // Constant-time comparison of the recomputed MAC and the decoded presented signature.
+        return new HmacVerifyResponse(hmacAlg, MessageDigest.isEqual(expectedBytes, signature));
+    }
+
+    /**
+     * Strict hex decode of a presented signature: accepts only the characters {@code 0-9a-fA-F}, upper or
+     * lower case, and requires an even length so a half byte is a client error rather than a silent
+     * truncation. The {@value #HMAC_SIGNATURE_MAX_LENGTH}-character cap bounds the allocation for a direct
+     * (non-HTTP) caller; {@code HmacVerifyRequest} mirrors that cap with {@code @Size}.
+     */
+    private static byte[] decodeHexSignature(String signature) {
+        String trimmed = signature == null ? "" : signature.trim();
+        if (trimmed.isEmpty()) {
+            throw new IllegalArgumentException("signature is required");
+        }
+        if (trimmed.length() > HMAC_SIGNATURE_MAX_LENGTH) {
+            throw new IllegalArgumentException(
+                    "signature must be at most " + HMAC_SIGNATURE_MAX_LENGTH + " characters");
+        }
+        if ((trimmed.length() & 1) != 0) {
+            throw new IllegalArgumentException("Invalid signature: must be an even-length hexadecimal string");
+        }
+        try {
+            return HEX_FORMAT.parseHex(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid signature: must be an even-length hexadecimal string", e);
         }
     }
 

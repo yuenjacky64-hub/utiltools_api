@@ -1804,4 +1804,169 @@ class CryptoControllerTest {
         assertThat(stored.state()).isEqualTo(JournalState.SUCCEEDED);
         assertThat(stored.result()).isEqualTo(entry.result());
     }
+
+    // RFC 4231 test case 2: key "Jefe", data "what do ya want for nothing?".
+    private static final String HMAC_SECRET = "Jefe";
+    private static final String HMAC_CONTENT = "what do ya want for nothing?";
+    private static final String HMAC_SHA256_SIGNATURE =
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+
+    private static String hmacVerifyBody(String algorithm, String content, String secretKey, String signature) {
+        return "{\"algorithm\":\"" + algorithm + "\",\"content\":\"" + content
+                + "\",\"secretKey\":\"" + secretKey + "\",\"signature\":\"" + signature + "\"}";
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hmac/verify - should return data.valid true and false for matching and non-matching signatures")
+    void shouldVerifyHmacSignature() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, HMAC_SECRET, HMAC_SHA256_SIGNATURE)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("HmacSHA256"))
+                .andExpect(jsonPath("$.data.valid").value(true));
+
+        // Lower-case algorithm plus upper-case hex must verify identically.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("sha-256", HMAC_CONTENT, HMAC_SECRET,
+                                HMAC_SHA256_SIGNATURE.toUpperCase())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(true));
+
+        // Well-formed signature over different content: a false verdict, not an error.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", "what do ya want for nothing!", HMAC_SECRET,
+                                HMAC_SHA256_SIGNATURE)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.valid").value(false));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, "not-the-key", HMAC_SHA256_SIGNATURE)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hmac/verify - should answer 400 VALIDATION_ERROR for blank or oversized fields")
+    void shouldRejectInvalidHmacVerifyRequest() throws Exception {
+        // Blank signature.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, HMAC_SECRET, "   ")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // Blank secret key.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, " ", HMAC_SHA256_SIGNATURE)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // Missing fields entirely.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // Oversized content (8193) and oversized signature (129) are rejected before the call is journalled.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", "a".repeat(8193), HMAC_SECRET, HMAC_SHA256_SIGNATURE)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, HMAC_SECRET, "a".repeat(129))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hmac/verify - should answer 400 BAD_REQUEST for malformed hex signatures")
+    void shouldRejectMalformedHmacSignature() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, HMAC_SECRET, "not-hex-at-all")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, HMAC_SECRET, HMAC_SHA256_SIGNATURE + "a")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hmac/verify - should journal a replayable CRYPTO_HMAC_VERIFY entry without secrets")
+    void shouldJournalHmacVerifyOperation() throws Exception {
+        Set<String> before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HMAC_VERIFY)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+
+        String successBody = mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, HMAC_SECRET, HMAC_SHA256_SIGNATURE)))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        // The response carries only the normalised algorithm and the verdict.
+        assertThat(successBody).doesNotContain(HMAC_SECRET);
+        assertThat(successBody).doesNotContain(HMAC_SHA256_SIGNATURE);
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HMAC_VERIFY)
+                .filter(e -> !before.contains(e.id()))
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.result().path("algorithm").asText()).isEqualTo("HmacSHA256");
+        assertThat(entry.result().path("valid").asBoolean()).isTrue();
+        assertThat(entry.result().has("secretKey")).isFalse();
+        assertThat(entry.result().has("signature")).isFalse();
+
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).contains("CRYPTO_HMAC_VERIFY");
+        assertThat(listing).contains("\"secretKey\":\"***\"");
+        assertThat(listing).doesNotContain(HMAC_SECRET);
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("replay").path("state").asText()).isEqualTo(ReplayState.VERIFIED.name());
+        assertThat(replayed.path("result").path("algorithm").asText()).isEqualTo("HmacSHA256");
+        assertThat(replayed.path("result").path("valid").asBoolean()).isTrue();
+        assertThat(replayed.path("result").has("secretKey")).isFalse();
+        assertThat(replayed.path("result").has("signature")).isFalse();
+        assertThat(Instant.parse(replayed.path("completedAt").asText())).isEqualTo(entry.completedAt());
+
+        List<AuditEntry> after = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HMAC_VERIFY)
+                .toList();
+        assertThat(after).hasSize(before.size() + 1);
+        assertThat(after).extracting(AuditEntry::id).contains(entry.id());
+    }
 }
