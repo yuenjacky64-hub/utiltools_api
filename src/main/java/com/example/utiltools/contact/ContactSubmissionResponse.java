@@ -2,6 +2,8 @@ package com.example.utiltools.contact;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 
+import java.time.Instant;
+
 /**
  * Snapshot of a contact submission as returned by every {@code /api/v1/utils/contact/submissions}
  * route and wrapped unchanged in the standard {@code ApiResponse} envelope:
@@ -19,6 +21,9 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  *   <li>{@code maxAttempts} — the retry budget; {@code retry} is legal only while
  *       {@code attempt < maxAttempts} and the status is {@code FAILED}</li>
  *   <li>{@code currentAttempt} — the full {@link ContactAttempt} record of the attempt below</li>
+ *   <li>{@code deadlineAt} — the frozen total-life bound ({@code admittedAt + deadlineSeconds})
+ *       when one applies; set once at admission and never moved by retry, redrive or heartbeat,
+ *       omitted from JSON when no bound applies</li>
  * </ul>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -31,6 +36,18 @@ public record ContactSubmissionResponse(
         String idempotencyKey,
         int attempt,
         int maxAttempts,
-        ContactAttempt currentAttempt
+        ContactAttempt currentAttempt,
+        Instant deadlineAt
 ) {
+
+    /**
+     * Backward-compatible constructor for the call sites that predate the total-life bound: such a
+     * snapshot carries no {@code deadlineAt} and serializes exactly as before.
+     */
+    public ContactSubmissionResponse(String id, ContactStatus status, String name, String email,
+            String message, String idempotencyKey, int attempt, int maxAttempts,
+            ContactAttempt currentAttempt) {
+        this(id, status, name, email, message, idempotencyKey, attempt, maxAttempts,
+                currentAttempt, null);
+    }
 }
