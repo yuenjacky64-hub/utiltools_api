@@ -19,8 +19,22 @@ public record MaintenancePassesResponse(
         List<Row> passes,
         int auditSize,
         int auditCapacity,
-        List<Transition> recentTransitions
+        List<Transition> recentTransitions,
+        /** Process-wide operator gate projection (REQ-05); always present, never mutating. */
+        Suspension suspension
 ) {
+
+    /**
+     * The operator suspension gate as read from {@link MaintenancePassGuard#suspension()} (REQ-05).
+     * While {@code suspended} is {@code false} the other three components are {@code null}.
+     */
+    public record Suspension(
+            boolean suspended,
+            String suspensionId,
+            Instant suspendedAt,
+            String reason
+    ) {
+    }
 
     /** One pass: circuit state, quarantine telemetry, the probe deadline and its execution deadline. */
     public record Row(
@@ -47,7 +61,11 @@ public record MaintenancePassesResponse(
             /** Accepted {@code POST /passes/{pass}/reset} transitions for this pass. */
             long resets,
             /** When the last reset was accepted, or {@code null} if never. */
-            Instant lastResetAt
+            Instant lastResetAt,
+            /** Ticks refused by the process-wide operator gate; a reset never moves it. */
+            long suspended,
+            /** When the last tick was refused by the gate, or {@code null} if never. */
+            Instant lastSuspendedAt
     ) {
     }
 

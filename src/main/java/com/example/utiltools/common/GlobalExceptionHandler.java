@@ -14,6 +14,7 @@ import com.example.utiltools.jobs.JobQuotaExceededException;
 import com.example.utiltools.jobs.JobRetryConflictException;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
 import com.example.utiltools.resilience.PassResetConflictException;
+import com.example.utiltools.scheduling.PassSuspensionConflictException;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -170,6 +171,17 @@ public class GlobalExceptionHandler {
         details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
         details.put("reason", ex.reason() != null ? ex.reason().name() : null);
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "PASS_RESET_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(PassSuspensionConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handlePassSuspensionConflict(
+            PassSuspensionConflictException ex) {
+        // Bounded details only: the refusal kind and the still-active gate instant, never request text.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("kind", ex.kind().name());
+        details.put("suspendedAt", ex.suspendedAt());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "PASS_SUSPENSION_CONFLICT", details);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
