@@ -21,6 +21,7 @@ public enum OperationType {
     CRYPTO_CHECKSUM(true),
     CRYPTO_URL(true),
     CRYPTO_URL_PARSE(true),
+    CRYPTO_IDN(true),
     CRYPTO_JWT_DECODE(true),
     CRYPTO_UUID(false),
     JSON_FORMAT(true),

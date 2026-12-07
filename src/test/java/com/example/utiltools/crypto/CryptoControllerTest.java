@@ -15,6 +15,7 @@ import com.example.utiltools.json.service.JsonService;
 import com.example.utiltools.text.service.TextService;
 import com.example.utiltools.resilience.ResilienceConfig;
 import com.example.utiltools.crypto.controller.CryptoController;
+import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.service.CryptoService;
@@ -1643,5 +1644,164 @@ class CryptoControllerTest {
         assertThat(replayed.path("result").path("algorithm").asText()).isEqualTo("ADLER32");
         assertThat(replayed.path("result").path("checksum").asText()).isEqualTo("091E01DE");
         assertThat(replayed.path("result").path("value").asLong()).isEqualTo(152961502L);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/idn - ENCODE returns the Punycode form plus both representations")
+    void shouldEncodeIdnDomainToPunycode() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "domain": "münchen.de"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("ENCODE"))
+                .andExpect(jsonPath("$.data.input").value("münchen.de"))
+                .andExpect(jsonPath("$.data.result").value("xn--mnchen-3ya.de"))
+                .andExpect(jsonPath("$.data.ascii").value("xn--mnchen-3ya.de"))
+                .andExpect(jsonPath("$.data.unicode").value("münchen.de"))
+                .andExpect(jsonPath("$.data.changed").value(true));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/idn - DECODE returns the Unicode form while ascii stays Punycode")
+    void shouldDecodePunycodeDomainToUnicode() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "decode", "domain": "xn--mnchen-3ya.de"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("DECODE"))
+                .andExpect(jsonPath("$.data.input").value("xn--mnchen-3ya.de"))
+                .andExpect(jsonPath("$.data.result").value("münchen.de"))
+                .andExpect(jsonPath("$.data.ascii").value("xn--mnchen-3ya.de"))
+                .andExpect(jsonPath("$.data.unicode").value("münchen.de"))
+                .andExpect(jsonPath("$.data.changed").value(true));
+
+        // An already-ASCII name is unchanged by ENCODE, so both representations equal the input.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "domain": "example.com"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("example.com"))
+                .andExpect(jsonPath("$.data.ascii").value("example.com"))
+                .andExpect(jsonPath("$.data.unicode").value("example.com"))
+                .andExpect(jsonPath("$.data.changed").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/idn - invalid names are BAD_REQUEST and unknown actions VALIDATION_ERROR")
+    void shouldRejectInvalidIdnDomainAndUnknownAction() throws Exception {
+        // Empty label.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "domain": "a..b"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        // A label over 63 octets.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("action", "ENCODE", "domain", "a".repeat(64) + ".example"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        // Non-LDH ASCII is not a convertible name.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "domain": "a_b.example"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        // Labels reaching 1001..1024 UTF-16 code units pass @Size(max = 1024) but cannot be converted;
+        // they must still answer 400 BAD_REQUEST rather than 500 INTERNAL_SERVER_ERROR.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "domain", "ü".repeat(1001)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "domain", "ü".repeat(1024)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        // Unknown action and blank domain are request-shape faults.
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "PUNYCODE", "domain": "münchen.de"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "domain": "   "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/idn - journal and replay are SUCCEEDED and VERIFIED")
+    void shouldJournalAndReplayIdnOperation() throws Exception {
+        int before = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_IDN)
+                .count();
+
+        mockMvc.perform(post("/api/v1/utils/crypto/idn")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "domain": "bücher.example"}
+                                """))
+                .andExpect(status().isOk());
+
+        assertThat(OperationType.CRYPTO_IDN.isDeterministic()).isTrue();
+
+        AuditEntry entry = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_IDN)
+                .findFirst()
+                .orElseThrow();
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.result().path("result").asText()).isEqualTo("xn--bcher-kva.example");
+        assertThat(entry.result().path("ascii").asText()).isEqualTo("xn--bcher-kva.example");
+        assertThat(entry.result().path("unicode").asText()).isEqualTo("bücher.example");
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("state").asText()).isEqualTo(JournalState.SUCCEEDED.name());
+        IdnResponse original = objectMapper.treeToValue(entry.result(), IdnResponse.class);
+        IdnResponse replayedResult = objectMapper.treeToValue(replayed.path("result"), IdnResponse.class);
+        assertThat(replayedResult).isEqualTo(original);
+        assertThat(replayedResult.changed()).isTrue();
+
+        List<AuditEntry> after = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_IDN)
+                .toList();
+        assertThat(after).hasSize(before + 1);
+        AuditEntry stored = after.stream().filter(e -> e.id().equals(entry.id())).findFirst().orElseThrow();
+        assertThat(stored.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(stored.result()).isEqualTo(entry.result());
     }
 }
