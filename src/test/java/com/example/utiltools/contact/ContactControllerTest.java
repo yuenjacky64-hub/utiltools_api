@@ -18,6 +18,7 @@ import java.util.List;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -206,7 +207,7 @@ class ContactControllerTest {
     @DisplayName("GET " + BASE + "/quarantine-status projects the redrive budget and mutates nothing")
     void quarantineStatusReportsAggregateWithoutMutatingCalls() throws Exception {
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 7));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -218,6 +219,7 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.data.pendingDispatchGate").value(2))
                 .andExpect(jsonPath("$.data.retainedSubmissionCount").value(5))
                 .andExpect(jsonPath("$.data.maxActiveSubmissionsPerClient").value(20))
+                .andExpect(jsonPath("$.data.purgedCount").value(7))
                 .andExpect(jsonPath("$.data.id").doesNotExist())
                 .andExpect(jsonPath("$.data.status").doesNotExist())
                 .andExpect(jsonPath("$.data.name").doesNotExist())
@@ -243,7 +245,7 @@ class ContactControllerTest {
         when(service.get("quarantine-status"))
                 .thenThrow(new ContactSubmissionNotFoundException("quarantine-status"));
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 7));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -475,5 +477,231 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.details.submissionId").value("sub-1"))
                 .andExpect(jsonPath("$.details.status").value("DISPATCHING"))
                 .andExpect(jsonPath("$.details.attempt").value(1));
+    }
+
+    @Test
+    @DisplayName("POST {id}/purge returns 200 with the payload-free tombstone for a DEAD_LETTERED row")
+    void purgeReturnsPurgedTombstoneForDeadLetteredRow() throws Exception {
+        ContactPurgeRecord record = new ContactPurgeRecord("sub-1", 3, ContactStatus.DEAD_LETTERED,
+                1, Instant.parse("2026-01-01T00:00:00Z"));
+        when(service.purge("sub-1", 3)).thenReturn(record);
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\": 3}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.submissionId").value("sub-1"))
+                .andExpect(jsonPath("$.data.attempt").value(3))
+                .andExpect(jsonPath("$.data.priorStatus").value("DEAD_LETTERED"))
+                .andExpect(jsonPath("$.data.redrives").value(1))
+                .andExpect(jsonPath("$.data.purgedAt").exists())
+                .andExpect(jsonPath("$.data.name").doesNotExist())
+                .andExpect(jsonPath("$.data.email").doesNotExist())
+                .andExpect(jsonPath("$.data.message").doesNotExist())
+                .andExpect(jsonPath("$.data.fingerprint").doesNotExist());
+
+        verify(service, times(1)).purge("sub-1", 3);
+    }
+
+    
+    @Test
+    @DisplayName("POST {id}/purge answers 404 CONTACT_SUBMISSION_NOT_FOUND for an unknown id "
+            + "and 400 VALIDATION_ERROR for a missing or non-positive attempt")
+    void purgeUnknownIdIsNotFoundAndInvalidBodyIsValidationError() throws Exception {
+        when(service.purge("gone", 1)).thenThrow(new ContactSubmissionNotFoundException("gone"));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "gone")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\": 1}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_SUBMISSION_NOT_FOUND"));
+
+        // Missing, null and non-positive generations are bean-validation failures, not 409s.
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\": null}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\": 0}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        verify(service, times(1)).purge("gone", 1);
+        verify(service, never()).purge(eq("sub-1"), anyInt());
+    }
+
+    @Test
+    @DisplayName("POST {id}/purge answers 409 CONTACT_TRANSITION_CONFLICT for a live row or a "
+            + "stale generation")
+    void shouldReturn409ForIllegalPurge() throws Exception {
+        when(service.purge("live", 1)).thenThrow(new ContactTransitionConflictException("live",
+                ContactStatus.QUEUED, 1, 3, "purge requires DEAD_LETTERED"));
+        when(service.purge("stale", 1)).thenThrow(new ContactTransitionConflictException("stale",
+                ContactStatus.DEAD_LETTERED, 2, 3, "stale attempt generation: expected 2"));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "live")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\": 1}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_TRANSITION_CONFLICT"))
+                .andExpect(jsonPath("$.details.submissionId").value("live"))
+                .andExpect(jsonPath("$.details.status").value("QUEUED"));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "stale")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\": 1}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONTACT_TRANSITION_CONFLICT"))
+                .andExpect(jsonPath("$.details.attempt").value(2));
+    }
+
+    @Test
+    @DisplayName("GET " + BASE + "/purges returns the read-only payload-free tombstone listing")
+    void shouldReturnPurgeLog() throws Exception {
+        when(service.purgeLog(5)).thenReturn(new ContactPurgeLogResponse(List.of(
+                new ContactPurgeRecord("sub-2", 2, ContactStatus.DEAD_LETTERED, 0,
+                        Instant.parse("2026-01-02T00:00:00Z")),
+                new ContactPurgeRecord("sub-1", 3, ContactStatus.DEAD_LETTERED, 1,
+                        Instant.parse("2026-01-01T00:00:00Z"))), 5, 200));
+
+        mockMvc.perform(get(BASE + "/purges").param("limit", "5"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.limit").value(5))
+                .andExpect(jsonPath("$.data.capacity").value(200))
+                .andExpect(jsonPath("$.data.purges.length()").value(2))
+                .andExpect(jsonPath("$.data.purges[0].submissionId").value("sub-2"))
+                .andExpect(jsonPath("$.data.purges[0].purgedAt").exists())
+                .andExpect(jsonPath("$.data.purges[0].name").doesNotExist())
+                .andExpect(jsonPath("$.data.purges[0].email").doesNotExist())
+                .andExpect(jsonPath("$.data.purges[0].message").doesNotExist())
+                .andExpect(jsonPath("$.data.purges[0].fingerprint").doesNotExist());
+
+        verify(service, times(1)).purgeLog(5);
+        verify(service, never()).purge(anyString(), anyInt());
+    }
+
+    @Test
+    @DisplayName("GET " + BASE + "/purges passes a null limit through so the service clamps it")
+    void shouldReturnPurgeLogWithoutLimit() throws Exception {
+        when(service.purgeLog(isNull()))
+                .thenReturn(new ContactPurgeLogResponse(List.of(), 100, 200));
+
+        mockMvc.perform(get(BASE + "/purges"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.purges.length()").value(0))
+                .andExpect(jsonPath("$.data.limit").value(100));
+
+        verify(service, times(1)).purgeLog(isNull());
+    }
+
+    @Test
+    @DisplayName("a purged id answers 404 on fetch and the purge listing holds exactly one payload-free row")
+    void purgeThenFetchIsNotFoundAndPurgesListsOneRow() throws Exception {
+        ContactPurgeRecord record = new ContactPurgeRecord("sub-1", 3, ContactStatus.DEAD_LETTERED,
+                1, Instant.parse("2026-01-01T00:00:00Z"));
+        when(service.purge("sub-1", 3)).thenReturn(record);
+        when(service.get("sub-1")).thenThrow(new ContactSubmissionNotFoundException("sub-1"));
+        when(service.purgeLog(isNull())).thenReturn(new ContactPurgeLogResponse(
+                List.of(record), 20, 200));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":3}"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get(BASE + "/{id}", "sub-1"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("CONTACT_SUBMISSION_NOT_FOUND"));
+
+        mockMvc.perform(get(BASE + "/purges"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.purges.length()").value(1))
+                .andExpect(jsonPath("$.data.purges[0].submissionId").value("sub-1"))
+                .andExpect(jsonPath("$.data.purges[0].attempt").value(3))
+                .andExpect(jsonPath("$.data.purges[0].purgedAt").value(record.purgedAt().toString()));
+
+        verify(service, times(1)).purge("sub-1", 3);
+        verify(service, times(1)).purgeLog(isNull());
+    }
+
+    @Test
+    @DisplayName("a second purge of the same id answers 404 and writes no second tombstone")
+    void secondPurgeIsNotFoundAndWritesNoTombstone() throws Exception {
+        ContactPurgeRecord record = new ContactPurgeRecord("sub-1", 3, ContactStatus.DEAD_LETTERED,
+                1, Instant.parse("2026-01-01T00:00:00Z"));
+        when(service.purge("sub-1", 3)).thenReturn(record)
+                .thenThrow(new ContactSubmissionNotFoundException("sub-1"));
+        when(service.purgeLog(isNull())).thenReturn(new ContactPurgeLogResponse(
+                List.of(record), 20, 200));
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":3}"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post(BASE + "/{id}/purge", "sub-1")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"attempt\":3}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("CONTACT_SUBMISSION_NOT_FOUND"));
+
+        // The listing still holds exactly the one tombstone written by the first purge.
+        mockMvc.perform(get(BASE + "/purges"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.purges.length()").value(1));
+
+        verify(service, times(2)).purge("sub-1", 3);
+        verify(service, times(1)).purgeLog(isNull());
+    }
+
+    @Test
+    @DisplayName("GET " + BASE + "/purges clamps its limit and repeated polling is a pure read")
+    void purgesLimitIsClampedAndPollingIsReadOnly() throws Exception {
+        when(service.purgeLog(0)).thenReturn(new ContactPurgeLogResponse(List.of(), 1, 200));
+        when(service.purgeLog(9999)).thenReturn(new ContactPurgeLogResponse(List.of(),
+                ContactSubmissionService.MAX_LIST_LIMIT, 200));
+
+        mockMvc.perform(get(BASE + "/purges").param("limit", "0"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.limit").value(1))
+                .andExpect(jsonPath("$.data.purges.length()").value(0));
+
+        mockMvc.perform(get(BASE + "/purges").param("limit", "9999"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.limit").value(ContactSubmissionService.MAX_LIST_LIMIT))
+                .andExpect(jsonPath("$.data.purges.length()").value(0));
+
+        // Repeated polling with no limit returns the same bounded tombstone listing.
+        when(service.purgeLog(isNull())).thenReturn(new ContactPurgeLogResponse(
+                List.of(new ContactPurgeRecord("sub-1", 3, ContactStatus.DEAD_LETTERED, 1,
+                        Instant.parse("2026-01-01T00:00:00Z"))), 20, 200));
+        mockMvc.perform(get(BASE + "/purges"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.purges.length()").value(1));
+        mockMvc.perform(get(BASE + "/purges"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.purges.length()").value(1));
+
+        verify(service, times(2)).purgeLog(isNull());
+        verify(service, never()).purge(anyString(), anyInt());
+        verify(service, never()).get(anyString());
+    }
+
+    @Test
+    @DisplayName("GET " + BASE + "/purges is not shadowed by the {id} route")
+    void purgesIsNotShadowedBySubmissionIdRoute() throws Exception {
+        when(service.purgeLog(isNull()))
+                .thenReturn(new ContactPurgeLogResponse(List.of(), 100, 200));
+
+        mockMvc.perform(get(BASE + "/purges"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        verify(service, never()).get(anyString());
     }
 }

@@ -69,6 +69,15 @@ class ContactSubmissionServiceTest {
         return service;
     }
 
+    /** startService plus an explicit purge-tombstone capacity (REQ-04), for the bound cases. */
+    private ContactSubmissionService startServiceWithPurgeCapacity(int maxAttempts,
+            int purgeTombstoneCapacity) {
+        dispatcher = new ControllableDispatcher();
+        service = new ContactSubmissionService(dispatcher, 1, 1, 0L, maxAttempts, LEASE_SECONDS,
+                1000, 0, clock, 1000, 60_000, 1000, 3, 20, purgeTombstoneCapacity);
+        return service;
+    }
+
     /** startService plus explicit backoff base/cap (seconds), for the automatic-retry scans. */
     private ContactSubmissionService startServiceWithBackoff(int maxAttempts, int baseSeconds,
             int capSeconds) {
@@ -498,6 +507,11 @@ class ContactSubmissionServiceTest {
     /** The live {@code submissions} registry, seen as raw rows so a test can snapshot it. */
     private Map<String, Object> submissionRegistry() {
         return readField(service, "submissions");
+    }
+
+    /** The live {@code idempotencyIndex}, so a purge test can assert the key really was released. */
+    private Map<String, String> idempotencyIndex() {
+        return readField(service, "idempotencyIndex");
     }
 
     /** Every row's observable state, so a purity assertion is a single map comparison. */
@@ -1308,6 +1322,238 @@ class ContactSubmissionServiceTest {
         assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
         assertThat(journal.list(10, JournalState.FAILED)).hasSize(2);
         assertThat(journal.list(10, JournalState.PENDING)).isEmpty();
+    }
+
+    // ── Operator purge of a quarantined row (REQ-01 … REQ-05) ──────────────────
+
+    /**
+     * REQ-01/REQ-03/DOD-01: a legal purge removes the quarantined row, releases its idempotency
+     * mapping and its quota charge, and appends exactly one payload-free tombstone that both the
+     * payload-free listing and the quarantine projection report.
+     */
+    @Test
+    @DisplayName("REQ-01/REQ-03/DOD-01: purge removes the DEAD_LETTERED row and appends one payload-free tombstone")
+    void purgeRemovesDeadLetteredRowAndAppendsTombstone() throws Exception {
+        startService(1);
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse dead = pollUntil(
+                service.submit(request("k-purge", "purge me")).id(), ContactStatus.DEAD_LETTERED);
+        assertThat(service.quarantineStatus().deadLetteredCount()).isEqualTo(1);
+
+        Instant purgeStamp = clock.instant();
+        ContactPurgeRecord tombstone = service.purge(dead.id(), 1);
+
+        // REQ-03: the tombstone is exactly the fenced generation and nothing else.
+        assertThat(tombstone.submissionId()).isEqualTo(dead.id());
+        assertThat(tombstone.attempt()).isEqualTo(1);
+        assertThat(tombstone.priorStatus()).isEqualTo(ContactStatus.DEAD_LETTERED);
+        assertThat(tombstone.redrives()).isZero();
+        assertThat(tombstone.purgedAt()).isEqualTo(purgeStamp);
+
+        // The row, its idempotency mapping and its quota charge are all gone.
+        assertThatThrownBy(() -> service.get(dead.id()))
+                .isInstanceOf(ContactSubmissionNotFoundException.class);
+        assertThat(submissionRegistry()).isEmpty();
+        assertThat(idempotencyIndex()).isEmpty();
+        assertCounters(service, 0);
+
+        // REQ-04: one tombstone, newest first, carrying no name / email / message / fingerprint.
+        ContactPurgeLogResponse purges = service.purgeLog(null);
+        assertThat(purges.purges()).containsExactly(tombstone);
+        assertThat(purges.limit()).isEqualTo(ContactSubmissionService.DEFAULT_LIST_LIMIT);
+        assertThat(purges.capacity())
+                .isEqualTo(ContactSubmissionService.DEFAULT_PURGE_TOMBSTONE_CAPACITY);
+        // The tombstone exposes no payload accessor at all: its record shape is the whole contract.
+        assertThat(java.util.Arrays.stream(ContactPurgeRecord.class.getRecordComponents())
+                .map(java.lang.reflect.RecordComponent::getName).toList())
+                .containsExactly("submissionId", "attempt", "priorStatus", "redrives", "purgedAt");
+
+        // REQ-05: the projection reconciles the purged and the still-quarantined populations.
+        ContactQuarantineStatusResponse projection = service.quarantineStatus();
+        assertThat(projection.purgedCount()).isEqualTo(1);
+        assertThat(projection.deadLetteredCount()).isZero();
+        assertThat(projection.retainedSubmissionCount()).isZero();
+
+        // REQ-06: a second purge of the same id is 404 and writes no second tombstone.
+        assertThatThrownBy(() -> service.purge(dead.id(), 1))
+                .isInstanceOf(ContactSubmissionNotFoundException.class);
+        assertThat(service.purgeLog(null).purges()).containsExactly(tombstone);
+        assertThat(service.quarantineStatus().purgedCount()).isEqualTo(1);
+    }
+
+    /**
+     * REQ-03/DOD-02: the purge clears the idempotency mapping, so the same key with the same
+     * payload creates a brand-new submission instead of returning the removed row or a conflict.
+     */
+    @Test
+    @DisplayName("REQ-03/DOD-03: the purge releases the idempotency key so a fresh submit reuses it")
+    void purgeReleasesIdempotencyKeyForReuse() {
+        startService(1);
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse dead = pollUntil(
+                service.submit(request("k-reuse", "payload A")).id(), ContactStatus.DEAD_LETTERED);
+        service.purge(dead.id(), 1);
+        assertThat(idempotencyIndex()).isEmpty();
+
+        dispatcher.failGenerations.clear();
+        ContactSubmissionResponse resubmitted = service.submit(request("k-reuse", "payload A"));
+        assertThat(resubmitted.id()).isNotEqualTo(dead.id());
+        assertThat(resubmitted.message()).isEqualTo("payload A");
+        assertThat(resubmitted.idempotencyKey()).isEqualTo("k-reuse");
+        assertThat(idempotencyIndex()).containsEntry("k-reuse", resubmitted.id());
+        assertThatThrownBy(() -> service.get(dead.id()))
+                .isInstanceOf(ContactSubmissionNotFoundException.class);
+
+        pollUntil(resubmitted.id(), ContactStatus.DELIVERED);
+        // The tombstone outlives the key: the audit trace is not recycled with the mapping.
+        assertThat(service.purgeLog(null).purges()).extracting(ContactPurgeRecord::submissionId)
+                .containsExactly(dead.id());
+    }
+
+    /**
+     * REQ-02/DOD-03: every refusal happens before the first mutation - a live, retryable,
+     * terminal, stale-generation or unknown id leaves the row, its idempotency mapping, the quota
+     * counters and the tombstone log byte-identical.
+     */
+    @Test
+    @DisplayName("REQ-02/DOD-07: purge refuses every non-DEAD_LETTERED row and unknown ids without writing")
+    void purgeRefusesNonDeadLetteredRowsWithoutWriting() throws Exception {
+        startServiceWithRedrives(3, 3);
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse failed = pollUntil(
+                service.submit(request("k-failed", "retryable")).id(), ContactStatus.FAILED);
+        assertPurgeRefused(failed.id(), ContactStatus.FAILED, 1,
+                "may only be purged while DEAD_LETTERED");
+
+        dispatcher.failGenerations.clear();
+        ContactSubmissionResponse delivered = pollUntil(
+                service.submit(request("k-delivered", "done")).id(), ContactStatus.DELIVERED);
+        assertPurgeRefused(delivered.id(), ContactStatus.DELIVERED, 1,
+                "may only be purged while DEAD_LETTERED");
+
+        // Hand-built rows reach the shapes a live service only visits transiently.
+        putSubmissionRow("row-queued", ContactStatus.QUEUED, 0, 1);
+        assertPurgeRefused("row-queued", ContactStatus.QUEUED, 1,
+                "may only be purged while DEAD_LETTERED");
+        putSubmissionRow("row-dispatching", ContactStatus.DISPATCHING, 0, 1);
+        assertPurgeRefused("row-dispatching", ContactStatus.DISPATCHING, 1,
+                "may only be purged while DEAD_LETTERED");
+        putSubmissionRow("row-cancelled", ContactStatus.CANCELLED, 0, 1);
+        assertPurgeRefused("row-cancelled", ContactStatus.CANCELLED, 1,
+                "may only be purged while DEAD_LETTERED");
+
+        assertThatThrownBy(() -> service.purge("never-submitted", 1))
+                .isInstanceOf(ContactSubmissionNotFoundException.class);
+        assertThat(service.purgeLog(null).purges()).isEmpty();
+    }
+
+    /**
+     * REQ-02/DOD-08: a DEAD_LETTERED row is still fenced by its generation - a stale request is
+     * refused with 409 and the row, its snapshot and the tombstone log stay byte-identical.
+     */
+    @Test
+    @DisplayName("REQ-02/DOD-08: a stale attempt generation is refused without writing")
+    void purgeRefusesStaleGenerationWithoutWriting() throws Exception {
+        startService(1);
+        // A quarantined row is still fenced by its generation: the stale request is refused.
+        putSubmissionRow("row-dead", ContactStatus.DEAD_LETTERED, 1, 2);
+        assertPurgeRefused("row-dead", ContactStatus.DEAD_LETTERED, 1, "the request fences attempt");
+
+        // The same row purges once the caller sends the generation it actually holds.
+        ContactPurgeRecord purged = service.purge("row-dead", 2);
+        assertThat(purged.submissionId()).isEqualTo("row-dead");
+        assertThat(purged.attempt()).isEqualTo(2);
+        assertThat(purged.redrives()).isEqualTo(1);
+        assertThat(submissionRegistry()).doesNotContainKey("row-dead");
+    }
+
+    /** One refusal: 409 with the documented reason plus a byte-identical row and tombstone log. */
+    private void assertPurgeRefused(String id, ContactStatus expected, int expectedAttempt,
+            String reasonFragment) {
+        ContactSubmissionResponse before = service.get(id);
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        List<ContactPurgeRecord> purgesBefore = service.purgeLog(null).purges();
+        assertThatThrownBy(() -> service.purge(id, expectedAttempt))
+                .isInstanceOf(ContactTransitionConflictException.class)
+                .satisfies(ex -> {
+                    ContactTransitionConflictException conflict =
+                            (ContactTransitionConflictException) ex;
+                    assertThat(conflict.submissionId()).isEqualTo(id);
+                    assertThat(conflict.status()).isEqualTo(expected);
+                    assertThat(conflict.reason()).contains(reasonFragment);
+                });
+        assertThat(service.get(id)).isEqualTo(before);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertThat(service.purgeLog(null).purges()).isEqualTo(purgesBefore);
+    }
+
+    /**
+     * REQ-04/DOD-04: the tombstone log keeps the newest records up to the configured capacity and
+     * the listing clamps its limit exactly like the submission listing.
+     */
+    @Test
+    @DisplayName("REQ-04/DOD-10: the purge tombstone log evicts the oldest records beyond its capacity")
+    void purgeLogEvictsOldestBeyondCapacity() throws Exception {
+        startServiceWithPurgeCapacity(1, 2);
+        for (int i = 1; i <= 3; i++) {
+            putSubmissionRow("dead-" + i, ContactStatus.DEAD_LETTERED, 0, 1);
+            clock.advance(1);
+            service.purge("dead-" + i, 1);
+        }
+
+        ContactPurgeLogResponse log = service.purgeLog(10);
+        assertThat(log.capacity()).isEqualTo(2);
+        // Newest first; the oldest tombstone was dropped by the bound.
+        assertThat(log.purges()).extracting(ContactPurgeRecord::submissionId)
+                .containsExactly("dead-3", "dead-2");
+        assertThat(service.purgeLogSize()).isEqualTo(2);
+
+        assertThat(service.purgeLog(1).purges()).hasSize(1);
+        assertThat(service.purgeLog(1).purges().get(0).submissionId()).isEqualTo("dead-3");
+        assertThat(service.purgeLog(0).limit()).isEqualTo(1);
+        assertThat(service.purgeLog(-5).limit()).isEqualTo(1);
+        assertThat(service.purgeLog(10_000).limit())
+                .isEqualTo(ContactSubmissionService.MAX_LIST_LIMIT);
+        assertThat(service.purgeLog(null).limit())
+                .isEqualTo(ContactSubmissionService.DEFAULT_LIST_LIMIT);
+        assertThat(service.purgeLog(null).purges()).hasSize(2);
+
+        // REQ-05: the projection counts the retained tombstones, not the purged history.
+        assertThat(service.quarantineStatus().purgedCount()).isEqualTo(2);
+
+        assertThatThrownBy(() -> startServiceWithPurgeCapacity(1, 0))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("purge-tombstone-capacity");
+    }
+
+    /**
+     * REQ-04/REQ-05/DOD-04: repeated polling of the tombstone listing and of the quarantine
+     * projection is a pure read - registry, quota counters and tombstone log stay byte-identical -
+     * and the projection reconciles the purged and the quarantined populations from one snapshot.
+     */
+    @Test
+    @DisplayName("REQ-04/REQ-05/DOD-05: quarantined and purged counts reconcile from the same registry snapshot")
+    void quarantineStatusReportsPurgedCountFromSameSnapshot() throws Exception {
+        startServiceWithPurgeCapacity(1, 5);
+        putSubmissionRow("dead-1", ContactStatus.DEAD_LETTERED, 0, 1);
+        putSubmissionRow("dead-2", ContactStatus.DEAD_LETTERED, 0, 1);
+        service.purge("dead-1", 1);
+
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        List<ContactPurgeRecord> purgesBefore = service.purgeLog(null).purges();
+        ContactPurgeLogResponse first = service.purgeLog(10);
+        ContactPurgeLogResponse second = service.purgeLog(10);
+        ContactQuarantineStatusResponse projection = service.quarantineStatus();
+
+        assertThat(second).isEqualTo(first);
+        assertThat(service.quarantineStatus()).isEqualTo(projection);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertThat(service.purgeLog(null).purges()).isEqualTo(purgesBefore);
+        assertThat(purgesBefore).hasSize(1);
+
+        assertThat(projection.deadLetteredCount()).isEqualTo(1);
+        assertThat(projection.purgedCount()).isEqualTo(1);
+        assertThat(projection.retainedSubmissionCount()).isEqualTo(1);
     }
 
     @Test
