@@ -28,10 +28,12 @@
 #   --self-test       fail-closed proof: a mutated scratch copy of the spec must fire each check's
 #                     pinned literal, and the pristine copy must exit 0. Bounded and self-reporting:
 #                     the source-side ground truth is derived once and shared through a scratch cache
-#                     (DESIGN_SPEC_CACHE_DIR, set only here), each fixture run is wrapped in `timeout`,
-#                     and each fixture runs only the modes that can emit its literal. The suite prints
-#                     `self-test <pass>/<total> seconds=<n> budget=<b>` (measured runtime on the
-#                     reference host: 15 fixtures in ≈30 s against a 120 s budget)
+#                     that this suite mints itself (`mktemp -d`, mode 700, per-run nonce), each fixture
+#                     run is wrapped in `timeout`, and each fixture runs only the modes that can emit
+#                     its literal. One fixture (`cache-dir-seeded-ignored`) proves a pre-seeded
+#                     DESIGN_SPEC_CACHE_DIR cannot replay a phantom route/handler as green. The suite
+#                     prints `self-test <pass>/<total> seconds=<n> budget=<b>` (measured runtime on the
+#                     reference host: 16 fixtures in ≈30 s against a 120 s budget)
 #   --all             --packages --routes --dto --ops --counts
 #
 # Pinned FAIL literals (every diagnostic also carries a `path:line` citation):
@@ -49,9 +51,12 @@
 #
 # Exit code 0 = every requested check passed, 1 = at least one check failed, 2 = usage error.
 # Env overrides (used by --self-test only): DESIGN_SPEC_FILE, DESIGN_SPEC_REPORT,
-# DESIGN_SPEC_CACHE_DIR (memoise source-derived ground truth; unset = always re-derive),
 # DESIGN_SPEC_FIXTURE_TIMEOUT (per-fixture `timeout`, default 20 s) and
 # DESIGN_SPEC_SELFTEST_BUDGET (wall-clock budget, default 120 s).
+# DESIGN_SPEC_CACHE_DIR memoises the source-derived ground truth, but only for a run that echoes back
+# (DESIGN_SPEC_SELFTEST_NONCE) the per-run nonce this suite wrote into the cache dir it created
+# itself. A directory handed in from outside fails the handshake and is ignored — every call then
+# re-derives from src/main, so a seeded cache cannot turn an invented route or handler into a pass.
 
 set -uo pipefail
 
@@ -81,11 +86,22 @@ tree_head_line="$(grep -nE '^### Package Structure' "$SPEC" | head -1 | cut -d: 
 [ -n "$tree_head_line" ] || tree_head_line=0
 
 # ---------------------------------------------------------------- ground truth: sources
-# DESIGN_SPEC_CACHE_DIR is set only by --self-test, where the source-derived ground truth is invariant
-# across fixtures (they mutate the spec copy, never src/main). Every other run leaves it unset, so
-# each call re-derives from the sources: no cache to go stale.
-cache_file() { [ -n "${DESIGN_SPEC_CACHE_DIR:-}" ] || return 1; printf '%s/%s' "$DESIGN_SPEC_CACHE_DIR" "$1"; }
-memo() { # $1 = cache key, rest = command; replays the cached stdout when the cache dir is set
+# The source-derived ground truth is memoised for --self-test only, where it is invariant across
+# fixtures (they mutate the spec copy, never src/main). The cache is not trusted merely because a
+# caller named a directory: mode_self_test mints a per-run nonce into the directory it just created
+# (`mktemp -d`, mode 700) and exports it, and a cached replay happens only when the directory echoes
+# that nonce back. A pre-seeded DESIGN_SPEC_CACHE_DIR — the v4 review demonstrated that one, plus a
+# phantom `shipped-routes` line, made an invented route *and* an invented handler print
+# `design-spec check: ok` — fails the handshake and is ignored; the same is true of any other caller,
+# so no environment variable can reach the fail-open path (plan §5 T10).
+cache_nonce_ok() {
+    local dir="${DESIGN_SPEC_CACHE_DIR:-}" nonce="${DESIGN_SPEC_SELFTEST_NONCE:-}"
+    [ -n "$dir" ] && [ -n "$nonce" ] || return 1
+    [ -d "$dir" ] && [ -f "$dir/.selftest-nonce" ] || return 1
+    [ "$(cat "$dir/.selftest-nonce" 2>/dev/null)" = "$nonce" ] || return 1
+}
+cache_file() { cache_nonce_ok || return 1; printf '%s/%s' "$DESIGN_SPEC_CACHE_DIR" "$1"; }
+memo() { # $1 = cache key, rest = command; replays the cached stdout only for a self-minted cache dir
     local key="$1" cf out rc
     shift
     cf="$(cache_file "$key")" || { "$@"; return; }
@@ -301,7 +317,9 @@ type_defined() {
 }
 
 shipped_routes() { memo shipped-routes shipped_routes_uncached; }
-controller_methods() { memo "controller-methods-$(basename "$1")" controller_methods_uncached "$1"; }
+# Keyed by the path under TOP, not the bare basename: two controllers sharing a file name in different
+# packages must not share a cache entry (the `basename` collision the v4 NIT flagged).
+controller_methods() { local rel="${1#"$TOP"/}"; memo "controller-methods-${rel//\//__}" controller_methods_uncached "$1"; }
 
 SHIPPED="$(shipped_routes | LC_ALL=C sort -u)"
 SHIPPED_N="$(printf '%s\n' "$SHIPPED" | grep -c .)"
@@ -615,17 +633,27 @@ mode_report_block() {
 # Fail-closed proof. Each mutation of a scratch copy must fire its pinned literal; the pristine copy
 # must exit 0 — so a check that silently stops matching cannot pass as green.
 mode_self_test() {
-    local tmp rc out expect label pass=0 total=0 started="$SECONDS" elapsed
+    local tmp rc out expect label pass=0 total=0 started="$SECONDS" elapsed evil nonce
     local budget="${DESIGN_SPEC_SELFTEST_BUDGET:-120}" ftimeout="${DESIGN_SPEC_FIXTURE_TIMEOUT:-20}"
     tmp="$(mktemp -d)"
     # shellcheck disable=SC2064
     trap "rm -rf '$tmp'" RETURN
     mkdir -p "$tmp/cache"
 
+    # Cache handshake (plan §5 T10, v4 MUST_FIX): the ground-truth cache is honoured only by runs that
+    # can echo back the nonce minted here, into the directory created here. A directory handed to the
+    # gate from outside — pre-seeded with phantom `shipped-routes` / controller entries — cannot pass
+    # `cache_nonce_ok`, so it is ignored and the gate stays red on an invented route/handler.
+    nonce="$( { od -An -N16 -tx1 /dev/urandom 2>/dev/null || printf '%s-%s-%s-%s' "$$" "$RANDOM" "$RANDOM" "$SECONDS"; } | tr -d ' \n')"
+    printf '%s' "$nonce" > "$tmp/cache/.selftest-nonce"
+    chmod 600 "$tmp/cache/.selftest-nonce"
+    export DESIGN_SPEC_SELFTEST_NONCE="$nonce"
+    export DESIGN_SPEC_CACHE_DIR="$tmp/cache"
+
     # Each fixture spawns a full gate run, so every run is bounded by `timeout` (a hung child can never
     # outlast the suite, it becomes a named failure instead). The source-side ground truth is invariant
-    # across fixtures and is replayed from "$tmp/cache" (DESIGN_SPEC_CACHE_DIR), which is what makes the
-    # suite cheap enough to run in gate order.
+    # across fixtures and is replayed from "$tmp/cache" (DESIGN_SPEC_CACHE_DIR + the exported nonce),
+    # which is what makes the suite cheap enough to run in gate order.
     # Each fixture runs only the modes that can emit its literal ($1): the pristine control keeps all
     # five, every negative fixture names the one or two modes whose checks own the message it asserts.
     run_on() { # $@ = modes
@@ -732,6 +760,56 @@ mode_self_test() {
         assert "route-row-duplicated" "duplicate row" "--routes"
     else
         bad "self-test route-row-duplicated — fixture could not duplicate the §4.3 row"
+    fi
+
+    # 15. a pre-seeded cache directory the run did not create (v4 MUST_FIX, plan §5 T10) — the exact
+    #     v4 probe, run both ways so the fixture cannot pass for the wrong reason. The accepted spec
+    #     gains one invented §4.3 row; the cache is a snapshot of this run's own cache plus a phantom
+    #     `shipped-routes` line and a phantom AuditController handler (cache files carry no trailing
+    #     newline, so planted rows are newline-guarded). (i) handed in without the nonce — the way an
+    #     outside caller can — the dir must be ignored and the invented route stay red; (ii) with a
+    #     nonce minted into the same dir the planted bytes do replay (`shipped=81`, exit 0), which
+    #     proves they were live and that (i)'s red came from the handshake, not an inert fixture.
+    total=$((total + 1))
+    evil="$tmp/evil-cache"
+    selftest_plant() { # $1 = cache file, $2 = row; cache files are written without a trailing newline
+        [ -s "$1" ] && [ -n "$(tail -c1 "$1")" ] && printf '\n' >> "$1"
+        printf '%s\n' "$2" >> "$1"
+    }
+    phantom_row="$(printf 'GET /api/v1/utils/phantom/nope\ttext/controller/TextController.java:1')"
+    phantom_handler="$(printf 'phantomHandler\t@GetMapping("/phantom")\tGET /api/v1/utils/phantom/nope\tsrc/main/java/com/example/utiltools/audit/controller/AuditController.java:1')"
+    if cp -a "$tmp/cache" "$evil" 2>/dev/null && rm -f "$evil/.selftest-nonce" && [ -f "$evil/shipped-routes" ]; then
+        selftest_plant "$evil/shipped-routes" "$phantom_row"
+        for f in "$evil"/controller-methods-*AuditController.java; do
+            [ -f "$f" ] || continue
+            selftest_plant "$f" "$phantom_handler"
+        done
+        # the invented row has to land inside §4.3 (a row pasted after the section is not a row at all)
+        phantom_table_row='| 999 | `GET /api/v1/utils/phantom/nope` | `AuditController.phantomHandler` | `@GetMapping("/phantom")` | `—` | `AuditController` | `—` |'
+        awk -v row="$phantom_table_row" '/^\| [0-9]+ \| `POST \/api\/v1\/utils\/audit\/verify` \|/ && !done {
+                 print; printf "%s\n", row; done = 1; next
+             }
+             { print }' "$SPEC" > "$tmp/spec.md"
+        rc="$(DESIGN_SPEC_SELFTEST_NONCE= DESIGN_SPEC_CACHE_DIR="$evil" DESIGN_SPEC_FILE="$tmp/spec.md" \
+              DESIGN_SPEC_REPORT="$REPORT" timeout "$ftimeout" bash "$SELF" --routes >"$tmp/out" 2>&1; echo $?)"
+        if [ "$rc" -eq 124 ]; then
+            bad "self-test cache-dir-seeded-ignored — timed out after ${ftimeout}s"
+        elif [ "$rc" -ne 0 ] && grep -qF 'FAIL: unknown route' "$tmp/out"; then
+            printf '%s' 'seeded-by-selftest' > "$evil/.selftest-nonce"
+            rc="$(DESIGN_SPEC_SELFTEST_NONCE=seeded-by-selftest DESIGN_SPEC_CACHE_DIR="$evil" \
+                  DESIGN_SPEC_FILE="$tmp/spec.md" DESIGN_SPEC_REPORT="$REPORT" \
+                  timeout "$ftimeout" bash "$SELF" --routes >"$tmp/out" 2>&1; echo $?)"
+            if [ "$rc" -eq 0 ] && grep -qF 'PASS routes shipped=81' "$tmp/out"; then
+                pass=$((pass + 1))
+                ok "self-test cache-dir-seeded-ignored fires 'unknown route' (and ignores the planted replay)"
+            else
+                bad "self-test cache-dir-seeded-ignored — fixture has no teeth: the planted cache replayed to nothing (rc=$rc, got: $(grep -m1 -E '^(FAIL|PASS routes)' "$tmp/out"))"
+            fi
+        else
+            bad "self-test cache-dir-seeded-ignored — a foreign cache dir reached the replay path (rc=$rc, got: $(grep -m2 '^FAIL' "$tmp/out" | tr '\n' ';'))"
+        fi
+    else
+        bad "self-test cache-dir-seeded-ignored — fixture could not seed a foreign cache dir"
     fi
 
     rm -f "$tmp/spec.md" "$tmp/out"
