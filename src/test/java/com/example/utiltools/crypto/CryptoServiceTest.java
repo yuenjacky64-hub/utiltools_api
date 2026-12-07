@@ -35,8 +35,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import javax.crypto.Mac;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -50,6 +52,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1821,12 +1824,35 @@ class CryptoServiceTest {
                 .derivedKeyHex()).isNotEqualTo(first.derivedKeyHex());
     }
 
+    /**
+     * Counts how often the production derivation path asks the JCE for a factory, so the negative test can
+     * prove that a rejected request never creates one. The flag is observable only because every
+     * derivation goes through {@link CryptoService#factoryFor(String)}.
+     */
+    private static final class FactoryCountingCryptoService extends CryptoService {
+
+        private final AtomicInteger factoryCalls = new AtomicInteger();
+
+        @Override
+        protected SecretKeyFactory factoryFor(String jceAlgorithm) throws NoSuchAlgorithmException {
+            factoryCalls.incrementAndGet();
+            return super.factoryFor(jceAlgorithm);
+        }
+
+        int factoryCalls() {
+            return factoryCalls.get();
+        }
+    }
+
     @Test
-    @DisplayName("pbkdf2 - should reject out-of-bounds input before any derivation runs")
+    @DisplayName("pbkdf2 - should reject out-of-bounds input before the JCE factory is reached")
     void pbkdf2ShouldRejectOutOfBoundsWithoutDeriving() {
         // Every guard throws IllegalArgumentException from the validation block, before a
-        // SecretKeyFactory/PBEKeySpec exists; a derived key here would be an IllegalStateException
-        // ("PBKDF2 algorithm unavailable") or a bogus hex result instead.
+        // SecretKeyFactory/PBEKeySpec exists. The counting subclass makes that observable: if a guard ran
+        // after the factory lookup — or if an unsupported algorithm were handed to the JCE, which would
+        // surface as NoSuchAlgorithmException/IllegalStateException instead — factoryCalls() would not stay
+        // zero below.
+        FactoryCountingCryptoService cryptoService = new FactoryCountingCryptoService();
         assertThatThrownBy(() -> cryptoService.pbkdf2(null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("request is required");
@@ -1869,6 +1895,14 @@ class CryptoServiceTest {
         assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "PBKDF2WithHmacSHA1")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("algorithm must be SHA-256 or SHA-512");
+
+        // Not one rejection above reached the factory: no SecretKeyFactory was ever requested, so nothing was
+        // derived and nothing could have leaked a key.
+        assertThat(cryptoService.factoryCalls()).isZero();
+        // The counter is live, so the zero above is evidence and not a dead flag: an accepted request asks the
+        // JCE exactly once.
+        cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, null));
+        assertThat(cryptoService.factoryCalls()).isEqualTo(1);
         // a blank-but-present algorithm is not a whitelist entry, so the service falls back to SHA-256 exactly
         // like an omitted one (the HTTP boundary already rejects "" through @Pattern)
         assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "   ")).algorithm())

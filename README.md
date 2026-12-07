@@ -903,16 +903,6 @@ curl -X POST "http://localhost:8080/api/v1/utils/crypto/uuid/v5" \
 
 Returns `canonical` `2ed6657d-e927-568b-95e1-2665a8aea6a2`, `compact` `2ed6657de927568b95e12665a8aea6a2` and `version` `V5`; identical inputs always yield the same UUID, and the request is journalled as `CRYPTO_UUID_V5` for byte-identical replay.
 
-**Deterministic PBKDF2 (HMAC-SHA256 / HMAC-SHA512):**
-
-```bash
-curl -X POST "http://localhost:8080/api/v1/utils/crypto/pbkdf2" \
-  -H "Content-Type: application/json" \
-  -d '{"password":"password","salt":"salt","iterations":1,"keyLengthBytes":32}'
-```
-
-Returns `derivedKeyHex` `120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b` with `algorithm` `PBKDF2WithHmacSHA256`, `iterations` `1` and `keyLengthBytes` `32`; pass `"algorithm":"sha-512"` to select `PBKDF2WithHmacSHA512`. Identical requests always yield identical output, and the call is journalled as `CRYPTO_PBKDF2` (password redacted) so it replays as `VERIFIED` without a second entry.
-
 **Response (v4 default, `compact=true`):**
 ```json
 {
@@ -1359,6 +1349,49 @@ re-runs the comparison and answers `replay.state = VERIFIED` with the same `vali
 stored entry and without appending a second journal entry.
 
 ---
+
+
+#### L. PBKDF2 Key Derivation (HMAC-SHA256 / HMAC-SHA512)
+The deterministic, journalled way to turn a password into key material: `password` and `salt` are
+non-blank and at most 8192 characters, `iterations` is required in `1..1000000`, `keyLengthBytes` is
+required in `16..128`, and the optional case-insensitive `algorithm` (`SHA-256` — the default — or
+`SHA-512`) selects the PRF.
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/utils/crypto/pbkdf2" \
+  -H "Content-Type: application/json" \
+  -d '{"password":"password","salt":"salt","iterations":1,"keyLengthBytes":32}'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "Operation successful",
+  "data": {
+    "derivedKeyHex": "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+    "algorithm": "PBKDF2WithHmacSHA256",
+    "iterations": 1,
+    "keyLengthBytes": 32
+  },
+  "timestamp": "2026-10-30T16:50:38.954060989Z"
+}
+```
+
+`derivedKeyHex` is lowercase hex and always twice `keyLengthBytes` characters long; identical requests
+reproduce identical output, and `"algorithm":"sha-512"` selects `PBKDF2WithHmacSHA512` (32-byte key over
+the same inputs yields `867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252`).
+
+A blank `password` or `salt`, a value longer than 8192 characters, a missing `iterations` or
+`keyLengthBytes`, an `iterations` outside `1..1000000`, a `keyLengthBytes` outside `16..128`, or an
+`algorithm` other than `SHA-256`/`SHA-512` answers HTTP `400` with error `VALIDATION_ERROR` **before** any
+derivation runs, so a rejected call never reaches `SecretKeyFactory` and never reaches the journal. The
+service re-checks the same bounds, so a direct service call cannot bypass them.
+
+The call is journalled as `CRYPTO_PBKDF2`: the stored request has `password` masked, and the stored
+result keeps `algorithm`, `iterations` and `keyLengthBytes` with `derivedKeyHex` masked, so the derived key
+(a password verifier) is returned only in the HTTP response and never from the audit read API. Replay
+re-derives the key from the retained request and reports `VERIFIED` without appending a second entry.
 
 ### 3. JSON & Data Processor Utility
 

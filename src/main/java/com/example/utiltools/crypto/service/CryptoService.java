@@ -327,7 +327,7 @@ public class CryptoService {
         PBEKeySpec spec = new PBEKeySpec(passwordChars, request.salt().getBytes(StandardCharsets.UTF_8),
                 iterations, keyLength * 8);
         try {
-            byte[] derived = SecretKeyFactory.getInstance(jceAlgorithm).generateSecret(spec).getEncoded();
+            byte[] derived = factoryFor(jceAlgorithm).generateSecret(spec).getEncoded();
             return new Pbkdf2Response(HEX_FORMAT.formatHex(derived), jceAlgorithm, iterations, keyLength);
         } catch (GeneralSecurityException e) {
             // Unreachable for the two whitelisted names on any supported JDK: a broken JCE is an
@@ -337,6 +337,19 @@ public class CryptoService {
             spec.clearPassword();
             Arrays.fill(passwordChars, '\0');
         }
+    }
+
+    /**
+     * Resolves the JCE factory for a whitelisted PBKDF2 transform. It is the single point where
+     * {@code getInstance} is called, and it is {@code protected} (not {@code public}) so a test can
+     * observe that a rejected request never reaches the factory at all without widening the public API.
+     *
+     * @param jceAlgorithm one of {@code PBKDF2WithHmacSHA256} / {@code PBKDF2WithHmacSHA512}
+     * @return the platform {@link SecretKeyFactory} for that transform
+     * @throws NoSuchAlgorithmException if the JDK does not ship the transform
+     */
+    protected SecretKeyFactory factoryFor(String jceAlgorithm) throws NoSuchAlgorithmException {
+        return SecretKeyFactory.getInstance(jceAlgorithm);
     }
 
     public Base64Response base64(Base64Request request) {

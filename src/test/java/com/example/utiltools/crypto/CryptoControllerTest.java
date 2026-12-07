@@ -2244,7 +2244,13 @@ class CryptoControllerTest {
         AuditEntry entry = entries.get(0);
         assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
         assertThat(entry.replayable()).isTrue();
-        assertThat(entry.result().path("derivedKeyHex").asText()).isEqualTo(PBKDF2_SHA256_VECTOR);
+        // The journalled result keeps the shape but masks the key: the derived key is a password verifier, so
+        // it must never be readable from the audit API (REQ-04 / DOD-14). The HTTP response above is the only
+        // place the real key appears.
+        assertThat(entry.result().path("derivedKeyHex").asText()).isEqualTo("***");
+        assertThat(entry.result().path("algorithm").asText()).isEqualTo("PBKDF2WithHmacSHA256");
+        assertThat(entry.result().path("iterations").asInt()).isEqualTo(1);
+        assertThat(entry.result().path("keyLengthBytes").asInt()).isEqualTo(32);
         // the password is redacted in the retained request, the salt is not sensitive
         assertThat(entry.request().path("password").asText()).isEqualTo("***");
         assertThat(entry.request().path("salt").asText()).isEqualTo("salt");
@@ -2258,6 +2264,10 @@ class CryptoControllerTest {
         assertThat(listing).contains("CRYPTO_PBKDF2");
         assertThat(listing).contains("\"password\":\"***\"");
         assertThat(listing).doesNotContain("\"password\":\"password\"");
+        // The derived key never reaches the audit read API either — neither in the listing nor in the entry.
+        assertThat(listing).doesNotContain(PBKDF2_SHA256_VECTOR);
+        assertThat(objectMapper.writeValueAsString(journal.find(entry.id()).orElseThrow().result()))
+                .doesNotContain(PBKDF2_SHA256_VECTOR);
 
         String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
                 .andExpect(status().isOk())
@@ -2267,8 +2277,11 @@ class CryptoControllerTest {
                 .getContentAsString();
 
         JsonNode replayed = objectMapper.readTree(replayBody).path("data");
-        assertThat(replayed.path("result").path("derivedKeyHex").asText()).isEqualTo(PBKDF2_SHA256_VECTOR);
+        // Replay reports the same masked projection the entry stored — it re-derives the key (that is why the
+        // outcome is VERIFIED) but publishes no more than the write path did.
+        assertThat(replayed.path("result").path("derivedKeyHex").asText()).isEqualTo("***");
         assertThat(replayed.path("result").path("algorithm").asText()).isEqualTo("PBKDF2WithHmacSHA256");
+        assertThat(replayBody).doesNotContain(PBKDF2_SHA256_VECTOR);
         // Replay re-derives from the retained original request and must not append a second entry.
         assertThat(journal.list(200, null).stream()
                 .filter(e -> e.operation() == OperationType.CRYPTO_PBKDF2)
