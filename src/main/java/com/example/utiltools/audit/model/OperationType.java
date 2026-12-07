@@ -25,6 +25,7 @@ public enum OperationType {
     CRYPTO_IDN(true),
     CRYPTO_JWT_DECODE(true),
     CRYPTO_UUID(false),
+    CRYPTO_UUID_V5(true),
     JSON_FORMAT(true),
     JSON_VALIDATE(true),
     JSON_QUERY(true),

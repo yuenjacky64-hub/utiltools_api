@@ -26,6 +26,8 @@ import com.example.utiltools.crypto.dto.UrlRequest;
 import com.example.utiltools.crypto.dto.UrlResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV5Request;
+import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -170,5 +172,18 @@ public class CryptoController {
             @RequestParam(value = "value", required = false) String value) {
         UuidInspectResponse result = cryptoService.inspectUuid(value);
         return ApiResponse.success(result, "UUID inspected successfully");
+    }
+
+    @PostMapping("/uuid/v5")
+    @Operation(summary = "Derive a deterministic UUIDv5 from a namespace and name",
+            description = "RFC 9562 UUIDv5: SHA-1 over the 16 namespace bytes followed by the raw UTF-8 name "
+                    + "bytes, with the version nibble set to 5 and the RFC 4122/9562 variant bits applied. "
+                    + "namespace accepts canonical 8-4-4-4-12 or compact 32-hex form, case-insensitively, "
+                    + "trimmed; name is hashed as received (no trimming, no normalisation) and is capped at "
+                    + "8192 characters. Deterministic: identical inputs always yield the same uuid. Returns "
+                    + "canonical (lowercase 8-4-4-4-12), compact (32 hex) and version \"V5\".")
+    public ApiResponse<UuidV5Response> uuidV5(@Valid @RequestBody UuidV5Request request) {
+        UuidV5Response result = auditedOperations.uuidV5(request);
+        return ApiResponse.success(result, "UUIDv5 derived successfully");
     }
 }
