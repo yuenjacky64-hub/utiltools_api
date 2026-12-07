@@ -9,6 +9,7 @@ import java.time.ZoneOffset;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -202,6 +203,188 @@ final class MaintenancePassGuardTest {
         assertThat(counted.succeeded() + counted.failed() + counted.skipped())
                 .isEqualTo((long) threads * perThread);
         assertThat(counted.state()).isEqualTo(CircuitState.CLOSED);
+    }
+
+    @Test
+    @DisplayName("a tick refused by the gate after a prior success records SUSPENDED and runs no body")
+    void shouldRecordSuspendedOutcomeWithoutRunningBodyAfterPriorSuccess() {
+        AtomicInteger executed = new AtomicInteger();
+        guard.run(PASS, executed::incrementAndGet);
+        MaintenancePassGuard.PassSnapshot succeeded = row(PASS);
+        assertThat(succeeded.succeeded()).isEqualTo(1);
+
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.suspend("incident: reaper runaway");
+        assertThat(gate.suspended()).isTrue();
+        assertThat(gate.suspensionId()).isNotBlank();
+        assertThat(gate.suspendedAt()).isEqualTo(clock.instant());
+        assertThat(gate.reason()).isEqualTo("incident: reaper runaway");
+
+        clock.advanceMillis(5_000L);
+        guard.run(PASS, executed::incrementAndGet);
+
+        MaintenancePassGuard.PassSnapshot suspended = row(PASS);
+        assertThat(executed.get()).isEqualTo(1);
+        assertThat(suspended.suspended()).isEqualTo(1);
+        assertThat(suspended.lastSuspendedAt()).isEqualTo(START.plusMillis(5_000L));
+        assertThat(suspended.lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SUSPENDED);
+        assertThat(suspended.succeeded()).isEqualTo(succeeded.succeeded());
+        assertThat(suspended.failed()).isZero();
+        assertThat(suspended.skipped()).isZero();
+        assertThat(suspended.state()).isEqualTo(CircuitState.CLOSED);
+        // the gate is not a circuit transition: no probe lease and no audit row
+        assertThat(suspended.nextProbeAt()).isNull();
+        assertThat(guard.auditSize()).isZero();
+    }
+
+    @Test
+    @DisplayName("a tick refused by the gate after a prior failure keeps failed unchanged")
+    void shouldRecordSuspendedOutcomeAfterPriorFailureWithCountersUnchanged() {
+        MaintenancePass failing = MaintenancePass.CONTACT_RETRY_SCHEDULED;
+        assertThatThrownBy(() -> guard.run(failing, () -> {
+            throw new IllegalStateException("retry blew up");
+        })).isInstanceOf(IllegalStateException.class);
+        MaintenancePassGuard.PassSnapshot failed = row(failing);
+        assertThat(failed.failed()).isEqualTo(1);
+        assertThat(failed.consecutiveFailures()).isEqualTo(1);
+
+        guard.suspend("deploy: rolling restart");
+        AtomicInteger executed = new AtomicInteger();
+        guard.run(failing, executed::incrementAndGet);
+
+        MaintenancePassGuard.PassSnapshot suspended = row(failing);
+        assertThat(executed.get()).isZero();
+        assertThat(suspended.lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SUSPENDED);
+        assertThat(suspended.suspended()).isEqualTo(1);
+        assertThat(suspended.failed()).isEqualTo(failed.failed());
+        assertThat(suspended.succeeded()).isEqualTo(failed.succeeded());
+        assertThat(suspended.skipped()).isEqualTo(failed.skipped());
+        // the breaker's own failure counter is untouched by the gate
+        assertThat(suspended.consecutiveFailures()).isEqualTo(failed.consecutiveFailures());
+        assertThat(suspended.state()).isEqualTo(failed.state());
+    }
+
+    @Test
+    @DisplayName("resuming with the current token lets the next tick execute")
+    void shouldExecuteNextTickAfterResumeWithCurrentToken() {
+        guard.suspend("incident");
+        AtomicInteger executed = new AtomicInteger();
+        guard.run(PASS, executed::incrementAndGet);
+        assertThat(executed.get()).isZero();
+
+        MaintenancePassGuard.SuspensionSnapshot released =
+                guard.resume(guard.suspension().suspensionId());
+        assertThat(released.suspended()).isFalse();
+        assertThat(guard.suspension().suspended()).isFalse();
+
+        clock.advanceMillis(1_000L);
+        guard.run(PASS, executed::incrementAndGet);
+        assertThat(executed.get()).isEqualTo(1);
+        assertThat(row(PASS).succeeded()).isEqualTo(1);
+        assertThat(row(PASS).lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SUCCEEDED);
+        // the refused tick is still reported: resume resets no counter
+        assertThat(row(PASS).suspended()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a stale resume token leaves the gate suspended and executes nothing")
+    void shouldStaySuspendedAndExecuteNothingForStaleResumeToken() {
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.suspend("incident");
+        MaintenancePassGuard.PassSnapshot before = row(PASS);
+
+        assertThatThrownBy(() -> guard.resume("stale-token"))
+                .isInstanceOf(PassSuspensionConflictException.class);
+        // no normalisation: a case or whitespace variant is not the token either
+        assertThatThrownBy(() -> guard.resume(gate.suspensionId().toUpperCase(java.util.Locale.ROOT)))
+                .isInstanceOf(PassSuspensionConflictException.class);
+        assertThatThrownBy(() -> guard.resume(" " + gate.suspensionId()))
+                .isInstanceOf(PassSuspensionConflictException.class);
+        assertThat(guard.suspension()).isEqualTo(gate);
+
+        AtomicInteger executed = new AtomicInteger();
+        guard.run(PASS, executed::incrementAndGet);
+        assertThat(executed.get()).isZero();
+
+        MaintenancePassGuard.PassSnapshot after = row(PASS);
+        assertThat(after.suspended()).isEqualTo(before.suspended() + 1);
+        assertThat(after.succeeded()).isEqualTo(before.succeeded());
+        assertThat(after.failed()).isEqualTo(before.failed());
+        assertThat(after.skipped()).isEqualTo(before.skipped());
+        assertThat(after.state()).isEqualTo(before.state());
+        assertThat(guard.auditSize()).isZero();
+    }
+
+    @Test
+    @DisplayName("an OPEN pass keeps its state, failures and probe timing across suspend/resume")
+    void shouldKeepOpenPassStateAndFailuresAcrossSuspendAndResume() {
+        quarantine(PASS);
+        MaintenancePassGuard.PassSnapshot open = row(PASS);
+        assertThat(open.state()).isEqualTo(CircuitState.OPEN);
+        assertThat(open.nextProbeAt()).isNotNull();
+
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.suspend("incident");
+        MaintenancePassGuard.PassSnapshot duringSuspension = row(PASS);
+        assertThat(duringSuspension.state()).isEqualTo(CircuitState.OPEN);
+        assertThat(duringSuspension.consecutiveFailures()).isEqualTo(open.consecutiveFailures());
+        assertThat(duringSuspension.nextProbeAt()).isEqualTo(open.nextProbeAt());
+
+        guard.resume(gate.suspensionId());
+
+        MaintenancePassGuard.PassSnapshot afterResume = row(PASS);
+        assertThat(afterResume.state()).isEqualTo(CircuitState.OPEN);
+        assertThat(afterResume.consecutiveFailures()).isEqualTo(open.consecutiveFailures());
+        assertThat(afterResume.nextProbeAt()).isEqualTo(open.nextProbeAt());
+        assertThat(afterResume.succeeded()).isEqualTo(open.succeeded());
+        assertThat(afterResume.failed()).isEqualTo(open.failed());
+        assertThat(afterResume.skipped()).isEqualTo(open.skipped());
+        assertThat(afterResume.suspended()).isZero();
+
+        // resume granted no probe: the still-cooling tick is refused by the breaker, not the gate
+        guard.run(PASS, () -> {
+        });
+        assertThat(row(PASS).skipped()).isEqualTo(open.skipped() + 1);
+        assertThat(row(PASS).lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SKIPPED);
+    }
+
+    @Test
+    @DisplayName("a body already running when suspend is applied still finishes and is counted once")
+    void shouldLetInFlightBodyFinishAndCountItOnceAcrossSuspend() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger inFlightInvocations = new AtomicInteger();
+        Future<?> attempt = workers.submit(() -> guard.run(PASS, () -> {
+            inFlightInvocations.incrementAndGet();
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }));
+        assertThat(started.await(10, TimeUnit.SECONDS)).isTrue();
+
+        // REQ-04: suspend is an admission fence, not an interrupt
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.suspend("deploy: rolling restart");
+        release.countDown();
+        attempt.get(10, TimeUnit.SECONDS);
+
+        MaintenancePassGuard.PassSnapshot inFlightRow = row(PASS);
+        assertThat(inFlightInvocations.get()).isEqualTo(1);
+        assertThat(inFlightRow.succeeded()).isEqualTo(1);
+        assertThat(inFlightRow.failed()).isZero();
+        assertThat(inFlightRow.suspended()).isZero();
+        assertThat(inFlightRow.state()).isEqualTo(CircuitState.CLOSED);
+        assertThat(inFlightRow.lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SUCCEEDED);
+
+        // only the ticks arriving after the gate is active are refused
+        AtomicInteger laterTicks = new AtomicInteger();
+        guard.run(PASS, laterTicks::incrementAndGet);
+        assertThat(laterTicks.get()).isZero();
+        assertThat(row(PASS).suspended()).isEqualTo(1);
+
+        guard.resume(gate.suspensionId());
+        guard.run(PASS, laterTicks::incrementAndGet);
+        assertThat(laterTicks.get()).isEqualTo(1);
+        assertThat(row(PASS).succeeded()).isEqualTo(2);
     }
 
     /** Drives {@code pass} to OPEN with the default failure threshold of three. */
