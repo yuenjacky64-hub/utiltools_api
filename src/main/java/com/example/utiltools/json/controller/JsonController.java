@@ -6,6 +6,8 @@ import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffRequest;
 import com.example.utiltools.json.dto.JsonDiffResponse;
+import com.example.utiltools.json.dto.JsonEscapeRequest;
+import com.example.utiltools.json.dto.JsonEscapeResponse;
 import com.example.utiltools.json.dto.JsonFlattenRequest;
 import com.example.utiltools.json.dto.JsonFlattenResponse;
 import com.example.utiltools.json.dto.JsonFormatRequest;
@@ -26,6 +28,8 @@ import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
 import com.example.utiltools.json.dto.JsonToNdjsonRequest;
 import com.example.utiltools.json.dto.JsonToNdjsonResponse;
+import com.example.utiltools.json.dto.JsonUnescapeRequest;
+import com.example.utiltools.json.dto.JsonUnescapeResponse;
 import com.example.utiltools.json.dto.JsonUnflattenRequest;
 import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonValidateRequest;
@@ -129,6 +133,27 @@ public class JsonController {
     public ApiResponse<JsonPointerResponse> pointer(@Valid @RequestBody JsonPointerRequest request) {
         JsonPointerResponse result = auditedOperations.pointer(request);
         return ApiResponse.success(result, "JSON pointer resolved successfully");
+    }
+
+    @PostMapping("/escape")
+    @Operation(summary = "Escape text into a JSON string literal",
+            description = "Wraps arbitrary text in a complete, quoted JSON string literal with quotes, "
+                    + "backslashes and control characters escaped, and reports its code-point length. "
+                    + "Non-ASCII characters are left verbatim. Blank or over-1000000-character text is "
+                    + "rejected with 400 VALIDATION_ERROR.")
+    public ApiResponse<JsonEscapeResponse> escape(@Valid @RequestBody JsonEscapeRequest request) {
+        JsonEscapeResponse result = auditedOperations.escape(request);
+        return ApiResponse.success(result, "JSON string escaped successfully");
+    }
+
+    @PostMapping("/unescape")
+    @Operation(summary = "Unescape a JSON string literal",
+            description = "Decodes exactly one JSON string token back into its raw text; non-string values, "
+                    + "malformed escapes and trailing tokens are rejected with 400 BAD_REQUEST, and blank or "
+                    + "over-1000000-character json is rejected with 400 VALIDATION_ERROR.")
+    public ApiResponse<JsonUnescapeResponse> unescape(@Valid @RequestBody JsonUnescapeRequest request) {
+        JsonUnescapeResponse result = auditedOperations.unescape(request);
+        return ApiResponse.success(result, "JSON string unescaped successfully");
     }
 
     @PostMapping("/to-csv")

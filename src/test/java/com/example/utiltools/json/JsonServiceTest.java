@@ -5,6 +5,8 @@ import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffDetail;
 import com.example.utiltools.json.dto.JsonDiffRequest;
 import com.example.utiltools.json.dto.JsonDiffResponse;
+import com.example.utiltools.json.dto.JsonEscapeRequest;
+import com.example.utiltools.json.dto.JsonEscapeResponse;
 import com.example.utiltools.json.dto.JsonFlattenRequest;
 import com.example.utiltools.json.dto.JsonFromCsvRequest;
 import com.example.utiltools.json.dto.JsonFromCsvResponse;
@@ -25,6 +27,8 @@ import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
 import com.example.utiltools.json.dto.JsonToNdjsonRequest;
 import com.example.utiltools.json.dto.JsonToNdjsonResponse;
+import com.example.utiltools.json.dto.JsonUnescapeRequest;
+import com.example.utiltools.json.dto.JsonUnescapeResponse;
 import com.example.utiltools.json.dto.JsonUnflattenRequest;
 import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonValidateRequest;
@@ -1749,6 +1753,78 @@ class JsonServiceTest {
 
         String atLimit = "/a".repeat(64);
         assertThat(jsonService.pointer(new JsonPointerRequest("{}", atLimit)).found()).isFalse();
+    }
+
+    @Test
+    @DisplayName("escape/unescape - quotes and control characters are escaped, non-ASCII is preserved")
+    void shouldEscapeQuotesControlsAndPreserveNonAscii() throws Exception {
+        String text = "line1\n\"quoted\"\ttab\\backslash";
+        JsonEscapeResponse escaped = jsonService.escape(new JsonEscapeRequest(text));
+
+        assertThat(escaped.escaped()).startsWith("\"").endsWith("\"");
+        assertThat(escaped.escaped()).contains("line1\\n");
+        assertThat(escaped.escaped()).contains("\\\"quoted\\\"");
+        assertThat(escaped.escaped()).contains("\\t");
+        assertThat(escaped.escaped()).contains("\\\\backslash");
+        assertThat(escaped.length()).isEqualTo(escaped.escaped().codePointCount(0, escaped.escaped().length()));
+        assertThat(new ObjectMapper().readTree(escaped.escaped()).textValue()).isEqualTo(text);
+
+        // Round trip: the literal decodes back to the byte-identical original text.
+        JsonUnescapeResponse back = jsonService.unescape(new JsonUnescapeRequest(escaped.escaped()));
+        assertThat(back.text()).isEqualTo(text);
+        assertThat(back.length()).isEqualTo(text.codePointCount(0, text.length()));
+
+        // Non-ASCII is left verbatim by the shared mapper; a surrogate pair counts as one code point.
+        String nonAscii = "h\u00e9llo \ud83d\ude42";
+        JsonEscapeResponse nonAsciiEscaped = jsonService.escape(new JsonEscapeRequest(nonAscii));
+        assertThat(nonAsciiEscaped.escaped()).contains(nonAscii);
+        assertThat(nonAsciiEscaped.length()).isEqualTo(nonAscii.codePointCount(0, nonAscii.length()) + 2);
+        JsonUnescapeResponse nonAsciiBack = jsonService.unescape(new JsonUnescapeRequest(nonAsciiEscaped.escaped()));
+        assertThat(nonAsciiBack.text()).isEqualTo(nonAscii);
+        assertThat(nonAsciiBack.length()).isEqualTo(7);
+    }
+
+    @Test
+    @DisplayName("unescape - rejects every non-string, malformed and trailing-token shape with IllegalArgumentException")
+    void shouldRejectInvalidLiteralsAndReportCodePointLength() {
+        String text = "line1\n\"quoted\"";
+        JsonEscapeResponse escaped = jsonService.escape(new JsonEscapeRequest(text));
+        assertThat(escaped.length()).isEqualTo(19);
+        assertThat(jsonService.unescape(new JsonUnescapeRequest(escaped.escaped())).length())
+                .isEqualTo(text.codePointCount(0, text.length()));
+
+        // Unquoted text, non-string scalars, container values and the null token.
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("abc")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("123")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not a number");
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("true")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not a boolean");
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("{\"a\":1}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not a object");
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("[1,2]")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not a array");
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("null")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("json must contain a JSON string value");
+
+        // Malformed escape sequence and trailing tokens.
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("\"bad\\q\"")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("json must be exactly one JSON string literal");
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("\"ok\" \"trailing\"")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("json must be exactly one JSON string literal");
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("\"unterminated")))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Failures surface as the unchecked IllegalArgumentException that GlobalExceptionHandler maps to 400.
+        assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("   ")))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static final int MAX_KEYS = 10000;
