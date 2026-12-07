@@ -179,6 +179,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/unflatten` | Rebuild a nested object from separator-joined keys; rejects conflicting paths such as a with a.b, depth above 64 and more than 10000 keys |
 | `POST` | `/api/v1/utils/json/diff` | Compare two JSON documents and report `added`, `removed` and `changed` paths (with old/new values and a pinned `summary`) at any nesting level, journalled as `JSON_DIFF` |
 | `POST` | `/api/v1/utils/json/pointer` | Resolve one RFC 6901 JSON Pointer (`/a/b/0`, `~1` = `/`, `~0` = `~`, `""` = whole document) and report the addressed node with its `valueType`, journalled as `JSON_POINTER` |
+| `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |
+| `POST` | `/api/v1/utils/json/unescape` | Decode exactly one JSON string token back into the original text, rejecting non-string values, malformed escapes and trailing tokens with 400 `BAD_REQUEST`, journalled as `JSON_UNESCAPE` |
 | `POST` | `/api/v1/utils/text/transform` | Apply a deterministic case/format operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`) to a string |
 | `POST` | `/api/v1/utils/text/normalize` | Compose or decompose Unicode text with `java.text.Normalizer` in form `NFC`, `NFD`, `NFKC` or `NFKD` (matched case-insensitively), echoing the form, the result, `changed` and the code-point `length`; a result that would exceed the 1,000,000-character bound is rejected with `400 BAD_REQUEST`; journalled as `TEXT_NORMALIZE` |
 | `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware) |
@@ -1330,7 +1332,9 @@ stored entry and without appending a second journal entry.
 ### 3. JSON & Data Processor Utility
 
 Covers formatting and minification, syntax validation, JSONPath querying, atomic RFC 6902-style patching,
-declarative RFC 7396 merge-patch, and NDJSON / JSON Lines conversion (array <-> line-delimited records).
+declarative RFC 7396 merge-patch, NDJSON / JSON Lines conversion (array <-> line-delimited records), and string-literal
+escape/unescape: `json/escape` turns arbitrary text into a complete quoted JSON string literal and `json/unescape`
+recovers the original text from exactly one JSON string token.
 
 #### A. Format / Pretty-Print or Minify JSON
 `indent` is optional: it must be an integer in **1-8**, defaults to **2** spaces per nesting level when omitted, and is ignored when `minify` is `true`. Values outside 1-8 are rejected with HTTP 400 and `error` `VALIDATION_ERROR`.
@@ -1868,11 +1872,12 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All forty-four journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All forty-six journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
+`json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
 `text/diff`, `text/matches`, `text/wrap`, `text/lines` — are recorded in a **bounded

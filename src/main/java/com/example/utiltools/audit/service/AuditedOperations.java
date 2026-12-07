@@ -52,6 +52,8 @@ import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffRequest;
 import com.example.utiltools.json.dto.JsonDiffResponse;
+import com.example.utiltools.json.dto.JsonEscapeRequest;
+import com.example.utiltools.json.dto.JsonEscapeResponse;
 import com.example.utiltools.json.dto.JsonFlattenRequest;
 import com.example.utiltools.json.dto.JsonFlattenResponse;
 import com.example.utiltools.json.dto.JsonFormatRequest;
@@ -65,6 +67,8 @@ import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPointerRequest;
 import com.example.utiltools.json.dto.JsonPointerResponse;
 import com.example.utiltools.json.dto.JsonQueryRequest;
+import com.example.utiltools.json.dto.JsonUnescapeRequest;
+import com.example.utiltools.json.dto.JsonUnescapeResponse;
 import com.example.utiltools.json.dto.JsonUnflattenRequest;
 import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonQueryResponse;
@@ -302,6 +306,14 @@ public class AuditedOperations {
         return record(OperationType.JSON_POINTER, request, () -> jsonService.pointer(request));
     }
 
+    public JsonEscapeResponse escape(JsonEscapeRequest request) {
+        return record(OperationType.JSON_ESCAPE, request, () -> jsonService.escape(request));
+    }
+
+    public JsonUnescapeResponse unescape(JsonUnescapeRequest request) {
+        return record(OperationType.JSON_UNESCAPE, request, () -> jsonService.unescape(request));
+    }
+
     public TextTransformResponse transform(TextTransformRequest request) {
         return record(OperationType.TEXT_TRANSFORM, request, () -> textService.transform(request));
     }
@@ -394,6 +406,8 @@ public class AuditedOperations {
             case JSON_FROM_NDJSON -> jsonService.fromNdjson((JsonFromNdjsonRequest) request);
             case JSON_DIFF -> jsonService.diff((JsonDiffRequest) request);
             case JSON_POINTER -> jsonService.pointer((JsonPointerRequest) request);
+            case JSON_ESCAPE -> jsonService.escape((JsonEscapeRequest) request);
+            case JSON_UNESCAPE -> jsonService.unescape((JsonUnescapeRequest) request);
             case TEXT_TRANSFORM -> textService.transform((TextTransformRequest) request);
             case TEXT_STATS -> textService.stats((TextStatsRequest) request);
             case TEXT_REPLACE -> textService.replace((TextReplaceRequest) request);
