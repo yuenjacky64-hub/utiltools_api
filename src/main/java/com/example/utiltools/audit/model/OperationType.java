@@ -14,6 +14,7 @@ public enum OperationType {
     DATETIME_CRON_NEXT(true),
     DATETIME_CURRENT(false),
     CRYPTO_HASH(true),
+    CRYPTO_HMAC_VERIFY(true),
     CRYPTO_BASE64(true),
     CRYPTO_BASE32(true),
     CRYPTO_BASE58(true),

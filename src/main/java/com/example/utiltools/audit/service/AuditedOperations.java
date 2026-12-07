@@ -15,6 +15,8 @@ import com.example.utiltools.crypto.dto.ChecksumResponse;
 import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
+import com.example.utiltools.crypto.dto.HmacVerifyRequest;
+import com.example.utiltools.crypto.dto.HmacVerifyResponse;
 import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
@@ -188,6 +190,12 @@ public class AuditedOperations {
         return record(OperationType.CRYPTO_HASH, request, () -> cryptoService.hash(request));
     }
 
+    // The journal redacts secretKey (SENSITIVE_FIELDS) and the signature is a presented value, not a
+    // result: the entry stores both so a replay can re-run the same verification and compare the verdict.
+    public HmacVerifyResponse hmacVerify(HmacVerifyRequest request) {
+        return record(OperationType.CRYPTO_HMAC_VERIFY, request, () -> cryptoService.hmacVerify(request));
+    }
+
     public Base64Response base64(Base64Request request) {
         return record(OperationType.CRYPTO_BASE64, request, () -> cryptoService.base64(request));
     }
@@ -359,6 +367,7 @@ public class AuditedOperations {
             case DATETIME_CRON_NEXT -> dateTimeService.cronNext((DateTimeCronRequest) request);
             case DATETIME_CURRENT -> dateTimeService.getCurrentTime(timeZoneOf(request));
             case CRYPTO_HASH -> cryptoService.hash((HashRequest) request);
+            case CRYPTO_HMAC_VERIFY -> cryptoService.hmacVerify((HmacVerifyRequest) request);
             case CRYPTO_BASE64 -> cryptoService.base64((Base64Request) request);
             case CRYPTO_BASE32 -> cryptoService.base32((Base32Request) request);
             case CRYPTO_BASE58 -> cryptoService.base58((Base58Request) request);
