@@ -163,6 +163,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/idn` | Convert an internationalized domain name between its Unicode and ASCII/Punycode (`xn--`) form (`ENCODE` / `DECODE`); the response always carries both `ascii` and `unicode` plus `changed` (domain capped at 1024 characters, ASCII form at 253) |
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
 | `POST` | `/api/v1/utils/crypto/hmac/verify` | Verify a presented HMAC signature in constant time (`MessageDigest.isEqual`) and return the JCE `algorithm` (`HmacSHA256`, …) plus a deterministic `valid` flag; `signature` is even-length hex, case-insensitive, `400 BAD_REQUEST` for malformed hex and `400 VALIDATION_ERROR` for blank or oversized fields |
+| `POST` | `/api/v1/utils/crypto/totp` | Generate or verify an RFC 6238 time-based one-time password (`GENERATE` / `VERIFY`); Base32 `secret` is the raw HMAC key, `algorithm` is `SHA1` (default), `SHA256` or `SHA512`, `digits` 6..8 (default 6), `periodSeconds` 1..300 (default 30) and `windowSteps` 0..10 (default 1); `400 BAD_REQUEST` for malformed Base32 or code, `400 VALIDATION_ERROR` for out-of-range fields; `secret` is never echoed and is journalled as `***` on a non-replayable `CRYPTO_TOTP` entry |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
@@ -1330,6 +1331,77 @@ carries only `algorithm` and `valid` — neither the secret key nor the raw sign
 visible (it is a public digest and a mismatch diagnosis needs it). `POST /api/v1/utils/audit/entries/{id}/replay`
 re-runs the comparison and answers `replay.state = VERIFIED` with the same `valid` value, without rewriting the
 stored entry and without appending a second journal entry.
+
+#### L. Time-Based One-Time Passwords (RFC 6238)
+`POST /api/v1/utils/crypto/totp` is the one-time-password companion of `crypto/hmac/verify`: instead of comparing a
+signature the caller minted, it computes — or checks — the **RFC 6238** code for the current time step, so two
+parties sharing one Base32 secret agree on a fresh 6-to-8-digit code every `periodSeconds`.
+
+| field | meaning |
+| :--- | :--- |
+| `action` | required: `GENERATE` or `VERIFY`, case-insensitive |
+| `secret` | the shared **Base32** key (RFC 4648, case-insensitive, optional `=` padding), trimmed before decoding, capped at **512 characters**; decoded to **raw bytes** as the HMAC key and never echoed back |
+| `algorithm` | `SHA1` (default), `SHA256` or `SHA512`, case-insensitive; echoed in the response as the JCE name actually used (`HmacSHA1`, `HmacSHA256`, `HmacSHA512`) |
+| `digits` | code length **6..8**, default `6` |
+| `periodSeconds` | time-step length **1..300**, default `30` |
+| `windowSteps` | how many neighbouring steps a `VERIFY` may accept, **0..10**, default `1` |
+| `timestampEpochSeconds` | optional non-negative epoch second; when absent the service reads its injected clock |
+| `code` | required for `VERIFY`: an exactly-`digits`-long ASCII decimal string (leading zeros significant); a wrong but well-formed code is a verdict, not an error |
+
+The counter is `floor(epochSeconds / periodSeconds)`, hashed as a **8-byte big-endian** integer with HMAC over the
+raw secret bytes, then **dynamically truncated**: the low nibble of the last digest byte selects the 4-byte window,
+the top bit of that window is masked off, and the resulting 31-bit integer is reduced modulo `10^digits` and
+zero-padded. `windowSteps` widens a `VERIFY` symmetrically — offsets `0, -1, +1, -2, +2, …` up to `windowSteps`
+are tried, and the first hit reports its `matchedOffsetStep` (`0` = the current step) and `matchedCounter`. Every
+candidate is compared with `MessageDigest.isEqual` on equal-length ASCII bytes, so the verdict leaks nothing about
+how many leading digits were right.
+
+```bash
+# RFC 6238 Appendix B: SHA-1, 8 digits, the ASCII key "12345678901234567890" at T=59
+curl -X POST http://localhost:8080/api/v1/utils/crypto/totp \
+  -H "Content-Type: application/json" \
+  -d '{"action": "GENERATE",
+       "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+       "digits": 8,
+       "timestampEpochSeconds": 59}'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "TOTP operation completed successfully",
+  "data": {
+    "action": "GENERATE",
+    "algorithm": "HmacSHA1",
+    "digits": 8,
+    "periodSeconds": 30,
+    "timestampEpochSeconds": 59,
+    "counter": 1,
+    "code": "94287082",
+    "valid": true,
+    "matchedOffsetStep": null,
+    "matchedCounter": null
+  },
+  "timestamp": "2026-12-07T00:00:00Z"
+}
+```
+
+`VERIFY` takes the same fields plus `code` and returns the same envelope with `code` empty and either
+`"valid": true` with `matchedOffsetStep` / `matchedCounter`, or `"valid": false` with both of those `null` — a
+mismatch is a verdict inside a `200`, never a failure. Tune `algorithm`, `digits` and `periodSeconds` to match the
+authenticator app: those values are echoed on every response so the client can confirm what was actually used. A
+`secret` that is not valid Base32 (or an unpadded length that no Base32 string can have), a `VERIFY` without `code`
+and a `code` that is not exactly `digits` decimal digits are rejected with HTTP `400` and error `BAD_REQUEST`. A blank
+`secret`, a `secret` over 512 characters, an unsupported `algorithm`, `digits` outside 6..8, `periodSeconds`
+outside 1..300, `windowSteps` outside 0..10, a negative `timestampEpochSeconds` or an unknown `action` are rejected
+with HTTP `400` and error `VALIDATION_ERROR` **before** the service runs, so they never reach the journal.
+
+**Journal & replay:** each call is recorded as a `CRYPTO_TOTP` entry that moves `PENDING` ->
+`SUCCEEDED`/`FAILED`. The stored request redacts `secret` as `"***"` and the stored result never contains it, so the
+shared key is not observable through `/api/v1/utils/audit/entries`. The entry is marked **non-deterministic** because
+an omitted `timestampEpochSeconds` resolves from the wall clock, so `POST /api/v1/utils/audit/entries/{id}/replay`
+refuses it with HTTP `409` and error `REPLAY_CONFLICT` ("non-deterministic") instead of fabricating a second code.
 
 ---
 

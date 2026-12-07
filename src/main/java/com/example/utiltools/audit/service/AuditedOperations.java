@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.TotpRequest;
+import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlRequest;
@@ -202,6 +204,12 @@ public class AuditedOperations {
 
     public Base64Response base64(Base64Request request) {
         return record(OperationType.CRYPTO_BASE64, request, () -> cryptoService.base64(request));
+    }
+
+    // The journal redacts the Base32 secret (SENSITIVE_FIELDS "secret") and refuses replay because a TOTP
+    // step is non-deterministic.
+    public TotpResponse totp(TotpRequest request) {
+        return record(OperationType.CRYPTO_TOTP, request, () -> cryptoService.totp(request));
     }
 
     public Base32Response base32(Base32Request request) {
@@ -391,6 +399,10 @@ public class AuditedOperations {
             case CRYPTO_UUID -> cryptoService.generateUuids(intOf(request, "count"), booleanOf(request, "compact"),
                     stringOf(request, "version"));
             case CRYPTO_JWT_DECODE -> cryptoService.jwtDecode((JwtDecodeRequest) request);
+            // A TOTP step is wall-clock dependent: claimReplay already refuses the non-deterministic
+            // operation, and this arm is the defence-in-depth refusal behind it.
+            case CRYPTO_TOTP -> throw new ReplayConflictException(null,
+                    "a TOTP step is wall-clock dependent and non-replayable");
             case JSON_FORMAT -> jsonService.format((JsonFormatRequest) request);
             case JSON_VALIDATE -> jsonService.validate((JsonValidateRequest) request);
             // liveOnly() strips the opt-in flag: replaying a stored opt-in request must never serve

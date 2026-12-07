@@ -1344,6 +1344,7 @@ class CryptoControllerTest {
                 "{POST [/api/v1/utils/crypto/url]}",
                 "{POST [/api/v1/utils/crypto/url/parse]}",
                 "{POST [/api/v1/utils/crypto/jwt/decode]}",
+                "{POST [/api/v1/utils/crypto/totp]}",
                 "{GET [/api/v1/utils/crypto/uuid]}",
                 "{GET [/api/v1/utils/crypto/uuid/inspect]}");
         Set<String> shipped = handlerMapping.getHandlerMethods().keySet().stream()
@@ -1968,5 +1969,214 @@ class CryptoControllerTest {
                 .toList();
         assertThat(after).hasSize(before.size() + 1);
         assertThat(after).extracting(AuditEntry::id).contains(entry.id());
+    }
+
+    // ---------------------------------------------------------------- RFC 6238 TOTP
+
+    /** RFC 6238 Appendix B: the SHA-1 vectors use the ASCII key "12345678901234567890". */
+    private static final String TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/totp - GENERATE returns the RFC 6238 code for the resolved step")
+    void shouldGenerateTotpCode() throws Exception {
+        String body = objectMapper.writeValueAsString(Map.of(
+                "action", "GENERATE",
+                "secret", TOTP_SECRET,
+                "algorithm", "SHA1",
+                "digits", 8,
+                "periodSeconds", 30,
+                "timestampEpochSeconds", 59));
+
+        String response = mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("GENERATE"))
+                .andExpect(jsonPath("$.data.algorithm").value("HmacSHA1"))
+                .andExpect(jsonPath("$.data.digits").value(8))
+                .andExpect(jsonPath("$.data.periodSeconds").value(30))
+                .andExpect(jsonPath("$.data.timestampEpochSeconds").value(59))
+                .andExpect(jsonPath("$.data.code").value("94287082"))
+                .andExpect(jsonPath("$.data.counter").value(1))
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        // The shared key is never echoed, in the code, the message or the raw body.
+        assertThat(response).doesNotContain(TOTP_SECRET);
+
+        // Defaults: SHA1, 6 digits, 30-second step, clock-resolved timestamp.
+        String defaults = mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "generate", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "timestampEpochSeconds": 1234567890}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.code").value("005924"))
+                .andExpect(jsonPath("$.data.digits").value(6))
+                .andExpect(jsonPath("$.data.periodSeconds").value(30))
+                .andExpect(jsonPath("$.data.counter").value(41152263))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(defaults).doesNotContain(TOTP_SECRET);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/totp - VERIFY reports the match and a well-formed mismatch")
+    void shouldVerifyTotpCodeAndReportMismatch() throws Exception {
+        String verified = mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "VERIFY", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                                 "digits": 8, "timestampEpochSeconds": 59, "code": "94287082"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.action").value("VERIFY"))
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.matchedOffsetStep").value(0))
+                .andExpect(jsonPath("$.data.matchedCounter").value(1))
+                .andExpect(jsonPath("$.data.counter").value(1))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode verifiedData = objectMapper.readTree(verified).path("data");
+        // GENERATE-only fields stay empty on a VERIFY, and the key never comes back.
+        assertThat(verifiedData.path("code").isNull()).isTrue();
+
+        String mismatch = mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "VERIFY", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                                 "digits": 8, "timestampEpochSeconds": 59, "code": "00000000"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(false))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode mismatchData = objectMapper.readTree(mismatch).path("data");
+        assertThat(mismatchData.path("matchedOffsetStep").isNull()).isTrue();
+        assertThat(mismatchData.path("matchedCounter").isNull()).isTrue();
+        assertThat(mismatchData.path("code").isNull()).isTrue();
+        assertThat(mismatchData.path("counter").asLong()).isEqualTo(1L);
+
+        // A neighbouring step verifies at offset +1 inside the default window.
+        mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "VERIFY", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                                 "digits": 8, "timestampEpochSeconds": 89, "code": "94287082"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.matchedOffsetStep").value(-1))
+                .andExpect(jsonPath("$.data.matchedCounter").value(1))
+                .andExpect(jsonPath("$.data.counter").value(2));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/totp - rejects malformed and out-of-range input")
+    void shouldRejectMalformedTotpRequests() throws Exception {
+        // Bean-validation failures: 400 VALIDATION_ERROR.
+        List<String> validationFailures = List.of(
+                """
+                {"action": "GENERATE", "secret": "   "}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "algorithm": "MD5"}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "digits": 5}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "digits": 9}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "periodSeconds": 0}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "periodSeconds": 301}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "windowSteps": 11}""",
+                """
+                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "timestampEpochSeconds": -1}""",
+                """
+                {"action": "SIGN", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}""");
+        for (String payload : validationFailures) {
+            String body = mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(payload))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            assertThat(body).doesNotContain("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        }
+
+        // Method-level faults: 400 BAD_REQUEST.
+        List<String> badRequests = List.of(
+                """
+                {"action": "GENERATE", "secret": "not-base32!!"}""",
+                """
+                {"action": "VERIFY", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "digits": 8}""",
+                """
+                {"action": "VERIFY", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "digits": 8, "code": "1234"}""",
+                """
+                {"action": "VERIFY", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "code": "1234567a"}""");
+        for (String payload : badRequests) {
+            String body = mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(payload))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            assertThat(body).doesNotContain("not-base32!!");
+            assertThat(body).doesNotContain("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/totp - journals CRYPTO_TOTP with a redacted, non-replayable secret")
+    void shouldJournalTotpAsNonReplayable() throws Exception {
+        assertThat(OperationType.CRYPTO_TOTP.isDeterministic()).isFalse();
+        Set<String> before = journal.list(200, null).stream().map(AuditEntry::id).collect(Collectors.toSet());
+
+        mockMvc.perform(post("/api/v1/utils/crypto/totp")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "GENERATE", "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                                 "digits": 8, "timestampEpochSeconds": 59}
+                                """))
+                .andExpect(status().isOk());
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_TOTP)
+                .filter(e -> !before.contains(e.id()))
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.request().path("secret").asText()).isEqualTo("***");
+        // Replay is refused on determinism, not on the size-driven replayable flag.
+        assertThat(entry.operation().isDeterministic()).isFalse();
+        assertThat(entry.result().path("code").asText()).isEqualTo("94287082");
+        assertThat(entry.result().has("secret")).isFalse();
+
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).contains("CRYPTO_TOTP");
+        assertThat(listing).contains("\"secret\":\"***\"");
+        assertThat(listing).doesNotContain(TOTP_SECRET);
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("non-deterministic")));
     }
 }

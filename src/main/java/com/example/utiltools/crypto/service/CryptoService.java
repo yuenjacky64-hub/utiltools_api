@@ -18,6 +18,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.TotpRequest;
+import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -110,6 +112,21 @@ public class CryptoService {
     // Mirrors @Size(max = 128) on HmacVerifyRequest.signature: an HMAC-SHA512 signature is 64 bytes, i.e.
     // 128 hex characters, so a longer string cannot be a signature for any supported algorithm.
     private static final int HMAC_SIGNATURE_MAX_LENGTH = 128;
+
+    // TOTP (RFC 6238) bounds. Every one mirrors the corresponding bean-validation constraint on
+    // TotpRequest, so a direct (non-HTTP) caller gets the identical rejection instead of an unbounded
+    // HMAC loop: at most 2 * 10 + 1 = 21 HMACs over a key of at most 320 decoded bytes.
+    private static final int TOTP_SECRET_MAX_LENGTH = 512;
+    private static final int TOTP_MIN_DIGITS = 6;
+    private static final int TOTP_MAX_DIGITS = 8;
+    private static final int TOTP_DEFAULT_DIGITS = 6;
+    private static final int TOTP_MIN_PERIOD_SECONDS = 1;
+    private static final int TOTP_MAX_PERIOD_SECONDS = 300;
+    private static final int TOTP_DEFAULT_PERIOD_SECONDS = 30;
+    private static final int TOTP_MIN_WINDOW_STEPS = 0;
+    private static final int TOTP_MAX_WINDOW_STEPS = 10;
+    private static final int TOTP_DEFAULT_WINDOW_STEPS = 1;
+    private static final int TOTP_COUNTER_BYTES = 8;
 
     private static final String UUID_VERSION_V4 = "V4";
     private static final String UUID_VERSION_V7 = "V7";
@@ -250,6 +267,168 @@ public class CryptoService {
         }
     }
 
+    /**
+     * RFC 6238 TOTP generation or windowed verification. The {@code counter} is
+     * {@code floor(epochSeconds / periodSeconds)}, the HMAC key is the raw bytes of the Base32
+     * {@code secret}, the message is the 8-byte big-endian counter and the dynamic truncation keeps the
+     * low 31 bits, formatted modulo {@code 10^digits} as a zero-padded decimal string.
+     *
+     * <p>{@code GENERATE} returns the code for the resolved time step. {@code VERIFY} compares the presented
+     * {@code code} against offsets {@code 0, -1, +1, -2, +2, ...} up to {@code windowSteps} using
+     * {@link MessageDigest#isEqual} on equal-length ASCII digit bytes; a well-formed mismatch answers
+     * {@code valid=false} with both matched fields null and never throws. Every input is bounded here as well
+     * as on {@link TotpRequest}; malformed input (including a {@code code} that is not exactly
+     * {@code digits} digits) is an {@link IllegalArgumentException}. The {@code secret} is never echoed.
+     *
+     * @param request action, Base32 secret, optional algorithm/digits/period/window/timestamp and code
+     * @return the effective parameters, the current-step counter and the code or verification verdict
+     */
+    public TotpResponse totp(TotpRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        String action = request.action() == null ? "" : request.action().trim().toUpperCase(Locale.ROOT);
+        if (!"GENERATE".equals(action) && !"VERIFY".equals(action)) {
+            throw new IllegalArgumentException(
+                    "Invalid action: " + request.action() + ". Expected GENERATE or VERIFY.");
+        }
+        String secret = request.secret() == null ? "" : request.secret().trim();
+        if (secret.isEmpty()) {
+            throw new IllegalArgumentException("secret is required");
+        }
+        if (secret.length() > TOTP_SECRET_MAX_LENGTH) {
+            throw new IllegalArgumentException(
+                    "secret must be at most " + TOTP_SECRET_MAX_LENGTH + " characters");
+        }
+        // Binary-safe decode: the key is raw bytes, not a UTF-8 string like the /crypto/base32 endpoint.
+        byte[] key = decodeBase32Bytes(secret);
+        if (key.length == 0) {
+            throw new IllegalArgumentException("secret must decode to at least 1 byte");
+        }
+        String hmacAlg = resolveTotpAlgorithm(request.algorithm());
+        int digits = boundedTotpValue(request.digits(), TOTP_DEFAULT_DIGITS, TOTP_MIN_DIGITS,
+                TOTP_MAX_DIGITS, "digits");
+        int periodSeconds = boundedTotpValue(request.periodSeconds(), TOTP_DEFAULT_PERIOD_SECONDS,
+                TOTP_MIN_PERIOD_SECONDS, TOTP_MAX_PERIOD_SECONDS, "periodSeconds");
+        int windowSteps = boundedTotpValue(request.windowSteps(), TOTP_DEFAULT_WINDOW_STEPS,
+                TOTP_MIN_WINDOW_STEPS, TOTP_MAX_WINDOW_STEPS, "windowSteps");
+        long timestampEpochSeconds = request.timestampEpochSeconds() == null
+                ? clock.instant().getEpochSecond()
+                : request.timestampEpochSeconds();
+        if (timestampEpochSeconds < 0) {
+            throw new IllegalArgumentException("timestampEpochSeconds must be non-negative");
+        }
+        // floorDiv, not '/', so the RFC 6238 floor semantics are explicit (and stay correct if the
+        // non-negative guard above is ever relaxed).
+        long counter = Math.floorDiv(timestampEpochSeconds, periodSeconds);
+
+        if ("GENERATE".equals(action)) {
+            String code = totpCode(hmacAlg, key, counter, digits);
+            return new TotpResponse("GENERATE", hmacAlg, digits, periodSeconds, timestampEpochSeconds,
+                    counter, code, true, null, null);
+        }
+
+        byte[] presented = totpPresentedCode(request.code(), digits);
+        Integer matchedOffsetStep = null;
+        Long matchedCounter = null;
+        for (int step = 0; step <= windowSteps && matchedOffsetStep == null; step++) {
+            // 0, then -step/+step pairs: the current step wins, then the previous one, then the next.
+            int[] offsets = step == 0 ? new int[] {0} : new int[] {-step, step};
+            for (int offset : offsets) {
+                long candidateCounter = counter + offset;
+                if (candidateCounter < 0) {
+                    continue;
+                }
+                byte[] candidate = totpCode(hmacAlg, key, candidateCounter, digits)
+                        .getBytes(StandardCharsets.US_ASCII);
+                if (MessageDigest.isEqual(candidate, presented)) {
+                    matchedOffsetStep = offset;
+                    matchedCounter = candidateCounter;
+                    break;
+                }
+            }
+        }
+        return new TotpResponse("VERIFY", hmacAlg, digits, periodSeconds, timestampEpochSeconds, counter,
+                null, matchedOffsetStep != null, matchedOffsetStep, matchedCounter);
+    }
+
+    private static String resolveTotpAlgorithm(String rawAlgorithm) {
+        if (rawAlgorithm == null) {
+            return "HmacSHA1";
+        }
+        return switch (rawAlgorithm.trim().toUpperCase(Locale.ROOT)) {
+            case "SHA1" -> "HmacSHA1";
+            case "SHA256" -> "HmacSHA256";
+            case "SHA512" -> "HmacSHA512";
+            default -> throw new IllegalArgumentException("Unsupported TOTP algorithm: " + rawAlgorithm);
+        };
+    }
+
+    private static int boundedTotpValue(Integer value, int defaultValue, int min, int max, String field) {
+        if (value == null) {
+            return defaultValue;
+        }
+        if (value < min || value > max) {
+            throw new IllegalArgumentException(field + " must be between " + min + " and " + max);
+        }
+        return value;
+    }
+
+    /**
+     * The presented code must be exactly {@code digits} ASCII digits: a short, long or non-numeric string is a
+     * malformed request (400), not a failed verdict, and the fixed length keeps the comparison constant-time.
+     */
+    private static byte[] totpPresentedCode(String code, int digits) {
+        String trimmed = code == null ? "" : code.trim();
+        boolean wellFormed = trimmed.length() == digits;
+        for (int i = 0; wellFormed && i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            wellFormed = ch >= '0' && ch <= '9';
+        }
+        if (!wellFormed) {
+            throw new IllegalArgumentException("code must be exactly " + digits + " digits");
+        }
+        return trimmed.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    /**
+     * One RFC 6238 code: JCE HMAC over the 8-byte big-endian counter, dynamic truncation of the low 31 bits,
+     * then the value modulo {@code 10^digits} zero-padded to {@code digits} characters.
+     */
+    private static String totpCode(String hmacAlg, byte[] key, long counter, int digits) {
+        byte[] message = new byte[TOTP_COUNTER_BYTES];
+        long remaining = counter;
+        for (int i = TOTP_COUNTER_BYTES - 1; i >= 0; i--) {
+            message[i] = (byte) (remaining & 0xFF);
+            remaining >>>= 8;
+        }
+        byte[] mac;
+        try {
+            Mac hmac = Mac.getInstance(hmacAlg);
+            hmac.init(new SecretKeySpec(key, hmacAlg));
+            mac = hmac.doFinal(message);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalArgumentException(
+                    "Failed to generate TOTP with algorithm " + hmacAlg + ": " + e.getMessage(), e);
+        }
+        // RFC 4226 dynamic truncation: the low 4 bits of the last MAC byte select the 4-byte window.
+        int offset = mac[mac.length - 1] & 0x0F;
+        long binary = ((long) (mac[offset] & 0x7F) << 24)
+                | ((long) (mac[offset + 1] & 0xFF) << 16)
+                | ((long) (mac[offset + 2] & 0xFF) << 8)
+                | (long) (mac[offset + 3] & 0xFF);
+        String code = Long.toString(binary % totpModulus(digits));
+        return "0".repeat(digits - code.length()) + code;
+    }
+
+    private static long totpModulus(int digits) {
+        long modulus = 1L;
+        for (int i = 0; i < digits; i++) {
+            modulus *= 10L;
+        }
+        return modulus;
+    }
+
     public Base64Response base64(Base64Request request) {
         if (request.content() != null && request.content().length() > CRYPTO_MAX_CONTENT_LENGTH) {
             throw new IllegalArgumentException(
@@ -325,6 +504,25 @@ public class CryptoService {
      * placement, group length, non-zero trailing bits and the decoded UTF-8 sequence are all gated.
      */
     private String decodeBase32(String content) {
+        byte[] decoded = decodeBase32Bytes(content);
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return decoder.decode(ByteBuffer.wrap(decoded)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(
+                    "Invalid Base32 content: invalid UTF-8 sequence in decoded content: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Binary-safe RFC 4648 Base32 decode: the same trim, misplaced-padding, group-length, padding-count,
+     * trailing-bit and alphabet gates as {@link #decodeBase32(String)}, but the raw bytes are returned
+     * instead of being interpreted as UTF-8. TOTP secrets are HMAC keys, so a key whose bytes are not valid
+     * UTF-8 must survive decoding unchanged.
+     */
+    private byte[] decodeBase32Bytes(String content) {
         String input = content.trim();
         int end = input.length();
         while (end > 0 && input.charAt(end - 1) == '=') {
@@ -380,15 +578,7 @@ public class CryptoService {
             }
         }
 
-        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT);
-        try {
-            return decoder.decode(ByteBuffer.wrap(decoded)).toString();
-        } catch (CharacterCodingException e) {
-            throw new IllegalArgumentException(
-                    "Invalid Base32 content: invalid UTF-8 sequence in decoded content: " + e.getMessage(), e);
-        }
+        return decoded;
     }
 
     private static int expectedBase32Padding(int length) {
