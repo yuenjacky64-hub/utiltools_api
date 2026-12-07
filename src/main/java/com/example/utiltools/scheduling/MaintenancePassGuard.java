@@ -16,8 +16,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Per-pass quarantine around the eight {@code @Scheduled} maintenance passes (REQ-01 / REQ-04).
@@ -37,7 +39,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * breaker delegate, so the existing failure threshold, cooldown and probe lease quarantine the pass
  * while the lane is released immediately. A body that ignores interruption stays alive as that
  * pass's single <em>abandoned</em> attempt: further ticks are refused and counted as
- * {@code overruns} instead of spawning more threads, and the flag clears when the body exits.</p>
+ * {@code overruns} instead of spawning more threads, and the flag clears when the body exits. An
+ * abandoned attempt that never exits is released only by the operator-fenced
+ * {@link #detachAbandoned(MaintenancePass, String, String)}, which frees its attempt slot exactly
+ * once so the pass can admit a fresh body without the old thread ever touching the new one.</p>
  *
  * <p>The breaker is built here and never exposed as a bean: the application context keeps exactly
  * one {@code CircuitBreaker} bean (INV-2). The guard owns telemetry only — state,
@@ -75,6 +80,12 @@ public final class MaintenancePassGuard {
 
     /** Longest accepted {@code suspensionId} echo bound on the resume route (REQ-03). */
     public static final int MAX_SUSPENSION_ID_LENGTH = 64;
+
+    /**
+     * Longest accepted {@code attemptId}: {@code passName-sequence}, bounded by the longest
+     * {@link MaintenancePass} name plus a {@code long} suffix (52 characters documented, 64 accepted).
+     */
+    public static final int MAX_ATTEMPT_ID_LENGTH = 64;
 
     /**
      * Cap on simultaneously live attempt threads: at most one live attempt per {@link MaintenancePass}
@@ -153,7 +164,7 @@ public final class MaintenancePassGuard {
         }
 
         // Row 3: a timed-out body for this pass is still alive -> refuse the tick, do not leak threads.
-        Attempt abandoned = state.abandoned;
+        Attempt abandoned = state.abandoned.get();
         if (abandoned != null) {
             if (abandoned.isAlive()) {
                 state.overruns.incrementAndGet();
@@ -161,9 +172,7 @@ public final class MaintenancePassGuard {
                 return;
             }
             // The abandoned body has exited: normal recovery proceeds.
-            if (state.abandoned == abandoned) {
-                state.abandoned = null;
-            }
+            state.abandoned.compareAndSet(abandoned, null);
         }
 
         // Row 4: global attempt cap -> refuse the tick before admission, so the circuit stays clean.
@@ -177,9 +186,9 @@ public final class MaintenancePassGuard {
         boolean[] slotHandedOver = new boolean[1];
         try {
             breaker.execute(pass.name(), () -> {
-                Attempt attempt =
-                        new Attempt(attemptThreadPrefix + pass.name() + "-"
-                                + attemptSequence.incrementAndGet(), state, body, liveAttemptThreads);
+                String attemptId = pass.name() + "-" + attemptSequence.incrementAndGet();
+                Attempt attempt = new Attempt(attemptThreadPrefix + attemptId, attemptId, state, body,
+                        liveAttemptThreads);
                 attempt.start();
                 slotHandedOver[0] = true;
                 runWithinDeadline(pass, state, attempt);
@@ -233,10 +242,10 @@ public final class MaintenancePassGuard {
                 Thread.currentThread().interrupt();
             }
             if (attempt.isAlive()) {
-                state.abandoned = attempt;
-                if (!attempt.isAlive() && state.abandoned == attempt) {
+                state.abandoned.set(attempt);
+                if (!attempt.isAlive()) {
                     // Died inside the publication window: clear the flag so the pass recovers.
-                    state.abandoned = null;
+                    state.abandoned.compareAndSet(attempt, null);
                 }
             }
             throw new PassTimeoutException(pass, passTimeoutMs);
@@ -268,6 +277,15 @@ public final class MaintenancePassGuard {
         return breaker.auditTrail().size();
     }
 
+    /**
+     * Live <em>attached</em> attempt units across every pass, never above
+     * {@value #MAX_ATTEMPT_THREADS}. A detached attempt still holds no unit, so this read-only
+     * accessor is how slot arithmetic is asserted without counting physical threads.
+     */
+    public int liveAttemptThreads() {
+        return liveAttemptThreads.get();
+    }
+
     /** Audit trail capacity, {@value #AUDIT_CAPACITY}. */
     public int auditCapacity() {
         return breaker.auditTrail().capacity();
@@ -297,7 +315,7 @@ public final class MaintenancePassGuard {
                               int expectedConsecutiveFailures) {
         Objects.requireNonNull(pass, "pass");
         PassState state = states.get(pass);
-        if (state.abandoned != null) {
+        if (state.abandoned.get() != null) {
             throw PassResetConflictException.attemptAlive(pass.name(),
                     breaker.state(pass.name()), breaker.consecutiveFailures(pass.name()));
         }
@@ -305,6 +323,69 @@ public final class MaintenancePassGuard {
         state.resets.incrementAndGet();
         state.lastResetAt = clock.instant();
         return snapshot(pass);
+    }
+
+    /**
+     * Operator-fenced detach of this pass's abandoned attempt (REQ-02 / REQ-03): clears the
+     * abandoned slot, releases that attempt's slot unit exactly once and counts the detach.
+     *
+     * <p>The slot is compare-and-cleared only when the live abandoned attempt still carries exactly
+     * {@code expectedAttemptId}, so a replayed token can never release a newer attempt and two
+     * concurrent detaches are single-winner. A pass with no live abandoned attempt, a stale token or
+     * an attempt that already exited is refused with no mutation of any kind.</p>
+     *
+     * <p>Detach is <em>not</em> a circuit transition: the breaker state, {@code consecutiveFailures},
+     * the probe deadline, every failure counter and the guard's audit trail are untouched, so the
+     * operator's audited step stays the following {@link #reset} ({@code OPERATOR_RESET}). The
+     * {@code reason} is validated but never stored or echoed.</p>
+     *
+     * @throws PassResetConflictException when there is no live abandoned attempt
+     *         ({@code NO_ABANDONED_ATTEMPT}) or the token does not match
+     *         ({@code ATTEMPT_ID_MISMATCH}); nothing has been mutated
+     * @throws IllegalArgumentException when {@code reason} is blank, longer than
+     *         {@value #MAX_REASON_LENGTH} characters or not printable (defensive; the route
+     *         validates first)
+     */
+    public PassSnapshot detachAbandoned(MaintenancePass pass, String expectedAttemptId, String reason) {
+        Objects.requireNonNull(pass, "pass");
+        requirePrintableReason(reason);
+        PassState state = states.get(pass);
+        synchronized (state.detachLock) {
+            Attempt current = state.abandoned.get();
+            if (current == null || !current.isAlive()) {
+                throw PassResetConflictException.noAbandonedAttempt(pass.name(),
+                        breaker.state(pass.name()), breaker.consecutiveFailures(pass.name()));
+            }
+            if (expectedAttemptId == null || expectedAttemptId.isBlank()
+                    || expectedAttemptId.length() > MAX_ATTEMPT_ID_LENGTH
+                    || !current.attemptId().equals(expectedAttemptId)) {
+                throw PassResetConflictException.attemptIdMismatch(pass.name(),
+                        breaker.state(pass.name()), breaker.consecutiveFailures(pass.name()));
+            }
+            if (!state.abandoned.compareAndSet(current, null)) {
+                throw PassResetConflictException.noAbandonedAttempt(pass.name(),
+                        breaker.state(pass.name()), breaker.consecutiveFailures(pass.name()));
+            }
+            current.releaseSlot();
+            state.detaches.incrementAndGet();
+            state.lastDetachAt = clock.instant();
+            return snapshot(pass);
+        }
+    }
+
+    /** Defensive reason bound for {@link #detachAbandoned}: 1..200 printable characters. */
+    private static void requirePrintableReason(String reason) {
+        if (reason == null || reason.isBlank()
+                || reason.length() < MIN_REASON_LENGTH || reason.length() > MAX_REASON_LENGTH) {
+            throw new IllegalArgumentException("reason must be "
+                    + MIN_REASON_LENGTH + ".." + MAX_REASON_LENGTH + " printable characters");
+        }
+        for (int i = 0; i < reason.length(); i++) {
+            if (Character.isISOControl(reason.charAt(i))) {
+                throw new IllegalArgumentException("reason must be "
+                        + MIN_REASON_LENGTH + ".." + MAX_REASON_LENGTH + " printable characters");
+            }
+        }
     }
 
     /**
@@ -378,12 +459,16 @@ public final class MaintenancePassGuard {
         PassState state = states.get(pass);
         CircuitState circuitState = breaker.state(pass.name());
         Instant nextProbeAt = circuitState == CircuitState.OPEN ? breaker.resetAt(pass.name()) : null;
+        // One read of the abandoned slot, so the projection can never show an id without overrun.
+        Attempt abandoned = state.abandoned.get();
         return new PassSnapshot(pass, circuitState, breaker.consecutiveFailures(pass.name()),
                 state.lastOutcome, state.lastFailureAt, state.lastSuccessAt, nextProbeAt,
                 state.succeeded.get(), state.failed.get(), state.skipped.get(), passTimeoutMs,
-                state.timeouts.get(), state.lastTimeoutAt, state.abandoned != null,
+                state.timeouts.get(), state.lastTimeoutAt, abandoned != null,
+                abandoned == null ? null : abandoned.attemptId(),
                 state.overruns.get(), state.resets.get(), state.lastResetAt,
-                state.suspended.get(), state.lastSuspendedAt);
+                state.suspended.get(), state.lastSuspendedAt,
+                state.detaches.get(), state.lastDetachAt);
     }
 
     /** What the last admitted, refused or overrun tick did; {@code NONE} until the first tick. */
@@ -411,6 +496,11 @@ public final class MaintenancePassGuard {
             Outcome lastOutcome, Instant lastFailureAt, Instant lastSuccessAt, Instant nextProbeAt,
             long succeeded, long failed, long skipped,
             long timeoutMs, long timeouts, Instant lastTimeoutAt, boolean overrunning,
+            /**
+             * Identifier of the attempt that is currently this pass's abandoned attempt
+             * ({@code passName-sequence}); {@code null} whenever {@link #overrunning()} is false.
+             */
+            String abandonedAttemptId,
             long overruns,
             /** Successful operator resets of this pass (REQ-06); refusals never move it. */
             long resets,
@@ -419,7 +509,11 @@ public final class MaintenancePassGuard {
             /** Ticks refused by the process-wide operator gate (REQ-01); resets never move it. */
             long suspended,
             /** Guard-clock instant of the last suspended tick, {@code null} until one is refused. */
-            Instant lastSuspendedAt) {
+            Instant lastSuspendedAt,
+            /** Accepted {@code POST /passes/{pass}/detach} releases for this pass (REQ-01). */
+            long detaches,
+            /** Guard-clock instant of the last accepted detach, {@code null} until one is accepted. */
+            Instant lastDetachAt) {
     }
 
     /** Read-only view of the process-wide operator gate (REQ-05); never mutates anything. */
@@ -436,7 +530,8 @@ public final class MaintenancePassGuard {
      * fields are {@code volatile}, so eight pool lanes can tick concurrently without a guard lock.
      *
      * <p>{@code abandoned} is written by the lane that timed the tick out ({@code null -> Attempt})
-     * and cleared by the attempt thread as it dies, or by the next tick once the attempt is dead.</p>
+     * and cleared by the attempt thread as it dies, by the next tick once the attempt is dead, or by
+     * the operator-fenced detach under {@link #detachLock}.</p>
      */
     private static final class PassState {
 
@@ -447,13 +542,18 @@ public final class MaintenancePassGuard {
         private final AtomicLong overruns = new AtomicLong();
         private final AtomicLong resets = new AtomicLong();
         private final AtomicLong suspended = new AtomicLong();
+        private final AtomicLong detaches = new AtomicLong();
         private volatile Instant lastFailureAt;
         private volatile Instant lastSuccessAt;
         private volatile Instant lastTimeoutAt;
         private volatile Instant lastResetAt;
         private volatile Instant lastSuspendedAt;
+        private volatile Instant lastDetachAt;
         private volatile Outcome lastOutcome = Outcome.NONE;
-        private volatile Attempt abandoned;
+        /** Compare-and-clear slot: only the exact published attempt can be detached or cleared. */
+        private final AtomicReference<Attempt> abandoned = new AtomicReference<>();
+        /** Serialises detaches of this pass; never taken by {@link #run} on the fast path. */
+        private final Object detachLock = new Object();
     }
 
     /**
@@ -466,13 +566,18 @@ public final class MaintenancePassGuard {
      */
     private static final class Attempt extends Thread {
 
+        private final String attemptId;
         private final PassState state;
         private final Runnable body;
         private final AtomicInteger liveAttempts;
+        /** Guards the attempt slot against a double release by {@code finally} + detach (REQ-03). */
+        private final AtomicBoolean slotReleased = new AtomicBoolean();
         private volatile Throwable failure;
 
-        private Attempt(String name, PassState state, Runnable body, AtomicInteger liveAttempts) {
+        private Attempt(String name, String attemptId, PassState state, Runnable body,
+                        AtomicInteger liveAttempts) {
             super(name);
+            this.attemptId = attemptId;
             this.state = state;
             this.body = body;
             this.liveAttempts = liveAttempts;
@@ -486,9 +591,23 @@ public final class MaintenancePassGuard {
             } catch (Throwable thrown) {
                 failure = thrown;
             } finally {
-                if (state.abandoned == this) {
-                    state.abandoned = null;
-                }
+                // A no-op once the slot holds another attempt or was already detached (REQ-03).
+                state.abandoned.compareAndSet(this, null);
+                releaseSlot();
+            }
+        }
+
+        /** Stable guard-generated identity of this physical attempt ({@code passName-sequence}). */
+        private String attemptId() {
+            return attemptId;
+        }
+
+        /**
+         * Exactly one attempt-slot release per physical attempt, whichever of {@code run()}'s
+         * {@code finally} and {@code detachAbandoned} arrives first; the other call is a no-op.
+         */
+        private void releaseSlot() {
+            if (slotReleased.compareAndSet(false, true)) {
                 liveAttempts.decrementAndGet();
             }
         }

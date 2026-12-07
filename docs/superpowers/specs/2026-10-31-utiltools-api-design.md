@@ -115,6 +115,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/maintenance/scheduler` → `Map<String, Object>`, no journalled operation.
    - `GET /api/v1/utils/maintenance/passes` → `MaintenancePassesResponse`, no journalled operation.
    - `POST /api/v1/utils/maintenance/passes/{pass}/reset` → `MaintenancePassesResponse.Row`, no journalled operation.
+   - `POST /api/v1/utils/maintenance/passes/{pass}/detach` → `MaintenancePassesResponse.Row`, no journalled operation.
 
 10. **Contact Intake (`/api/v1/utils/contact/submissions`)**:
    - Idempotent submission intake with retry, redrive and quarantine release.
@@ -370,6 +371,7 @@ com.example.utiltools/
     ├── MaintenanceSchedulingConfig.java
     ├── MaintenanceSchedulingProperties.java
     ├── MaintenanceTaskScheduler.java
+    ├── PassDetachRequest.java
     ├── PassResetRequest.java
     ├── PassTimeoutException.java
     └── SchedulerStatusController.java
@@ -724,18 +726,19 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 67 | `GET /api/v1/utils/maintenance/scheduler` | `SchedulerStatusController.schedulerStatus` | `@GetMapping("/scheduler")` | `—` | `Map<String, Object>` | `—` |
 | 68 | `GET /api/v1/utils/maintenance/passes` | `SchedulerStatusController.maintenancePasses` | `@GetMapping("/passes")` | `—` | `MaintenancePassesResponse` | `—` |
 | 69 | `POST /api/v1/utils/maintenance/passes/{pass}/reset` | `SchedulerStatusController.resetPass` | `@PostMapping("/passes/{pass}/reset")` | `PassResetRequest` | `MaintenancePassesResponse.Row` | `—` |
-| 70 | `POST /api/v1/utils/text/transform` | `TextController.transform` | `@PostMapping("/transform")` | `TextTransformRequest` | `TextTransformResponse` | `TEXT_TRANSFORM` |
-| 71 | `POST /api/v1/utils/text/normalize` | `TextController.normalize` | `@PostMapping("/normalize")` | `TextNormalizeRequest` | `TextNormalizeResponse` | `TEXT_NORMALIZE` |
-| 72 | `POST /api/v1/utils/text/replace` | `TextController.replace` | `@PostMapping("/replace")` | `TextReplaceRequest` | `TextReplaceResponse` | `TEXT_REPLACE` |
-| 73 | `POST /api/v1/utils/text/html-entities` | `TextController.htmlEntities` | `@PostMapping("/html-entities")` | `TextHtmlEntitiesRequest` | `TextHtmlEntitiesResponse` | `TEXT_HTML_ENTITIES` |
-| 74 | `POST /api/v1/utils/text/stats` | `TextController.stats` | `@PostMapping("/stats")` | `TextStatsRequest` | `TextStatsResponse` | `TEXT_STATS` |
-| 75 | `POST /api/v1/utils/text/truncate` | `TextController.truncate` | `@PostMapping("/truncate")` | `TextTruncateRequest` | `TextTruncateResponse` | `TEXT_TRUNCATE` |
-| 76 | `POST /api/v1/utils/text/word-frequency` | `TextController.wordFrequency` | `@PostMapping("/word-frequency")` | `TextWordFrequencyRequest` | `TextWordFrequencyResponse` | `TEXT_WORD_FREQUENCY` |
-| 77 | `POST /api/v1/utils/text/similarity` | `TextController.similarity` | `@PostMapping("/similarity")` | `TextSimilarityRequest` | `TextSimilarityResponse` | `TEXT_SIMILARITY` |
-| 78 | `POST /api/v1/utils/text/diff` | `TextController.diff` | `@PostMapping("/diff")` | `TextDiffRequest` | `TextDiffResponse` | `TEXT_DIFF` |
-| 79 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
-| 80 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
-| 81 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
+| 70 | `POST /api/v1/utils/maintenance/passes/{pass}/detach` | `SchedulerStatusController.detachAbandonedAttempt` | `@PostMapping("/passes/{pass}/detach")` | `PassDetachRequest` | `MaintenancePassesResponse.Row` | `—` |
+| 71 | `POST /api/v1/utils/text/transform` | `TextController.transform` | `@PostMapping("/transform")` | `TextTransformRequest` | `TextTransformResponse` | `TEXT_TRANSFORM` |
+| 72 | `POST /api/v1/utils/text/normalize` | `TextController.normalize` | `@PostMapping("/normalize")` | `TextNormalizeRequest` | `TextNormalizeResponse` | `TEXT_NORMALIZE` |
+| 73 | `POST /api/v1/utils/text/replace` | `TextController.replace` | `@PostMapping("/replace")` | `TextReplaceRequest` | `TextReplaceResponse` | `TEXT_REPLACE` |
+| 74 | `POST /api/v1/utils/text/html-entities` | `TextController.htmlEntities` | `@PostMapping("/html-entities")` | `TextHtmlEntitiesRequest` | `TextHtmlEntitiesResponse` | `TEXT_HTML_ENTITIES` |
+| 75 | `POST /api/v1/utils/text/stats` | `TextController.stats` | `@PostMapping("/stats")` | `TextStatsRequest` | `TextStatsResponse` | `TEXT_STATS` |
+| 76 | `POST /api/v1/utils/text/truncate` | `TextController.truncate` | `@PostMapping("/truncate")` | `TextTruncateRequest` | `TextTruncateResponse` | `TEXT_TRUNCATE` |
+| 77 | `POST /api/v1/utils/text/word-frequency` | `TextController.wordFrequency` | `@PostMapping("/word-frequency")` | `TextWordFrequencyRequest` | `TextWordFrequencyResponse` | `TEXT_WORD_FREQUENCY` |
+| 78 | `POST /api/v1/utils/text/similarity` | `TextController.similarity` | `@PostMapping("/similarity")` | `TextSimilarityRequest` | `TextSimilarityResponse` | `TEXT_SIMILARITY` |
+| 79 | `POST /api/v1/utils/text/diff` | `TextController.diff` | `@PostMapping("/diff")` | `TextDiffRequest` | `TextDiffResponse` | `TEXT_DIFF` |
+| 80 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
+| 81 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
+| 82 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
 
 ### 4.4 Journalled operation catalogue
 Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
