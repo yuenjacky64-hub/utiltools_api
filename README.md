@@ -215,9 +215,11 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated |
 | `GET` | `/api/v1/utils/contact/submissions/{id}` | Fetch one submission snapshot: `QUEUED` / `DISPATCHING` / `DELIVERED` / `FAILED` / `DEAD_LETTERED` / `CANCELLED`; `404` `CONTACT_SUBMISSION_NOT_FOUND` |
 | `GET` | `/api/v1/utils/contact/submissions` | List submission snapshots newest first; optional `limit` (default `20`, clamped to `1..100`) |
-| `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate and the retained count; never redrives, retries, cancels or opens a `CONTACT_SUBMIT` journal entry |
+| `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate, the retained count and the `purgedCount` tombstone count of the same registry snapshot; never redrives, retries, purges, cancels or opens a `CONTACT_SUBMIT` journal entry |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`) or an exhausted attempt budget |
-| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The only exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/purge` | The operator-only removal path for a quarantined row, distinct from `/redrive` (retry) and `DELETE` (pre-dispatch cancel): body `{ "attempt": n }` (`@NotNull`, `@Min(1)`) fences the purge to one generation; `200` with the payload-free `ContactPurgeRecord` tombstone (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`); `400` `VALIDATION_ERROR` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown id and for an already-purged one (no second tombstone); `409` `CONTACT_TRANSITION_CONFLICT` for any live status (`QUEUED`/`DISPATCHING`), a retryable `FAILED`, a terminal `DELIVERED`/`CANCELLED` row or a stale generation. A legal purge releases the submission's idempotency key and quota charge while appending exactly one tombstone that keeps no name, email, message or fingerprint |
+| `GET` | `/api/v1/utils/contact/submissions/purges` | Read-only, payload-free listing of the bounded purge tombstone log newest first (capacity `utiltools.contact.purge-tombstone-capacity`, default `100`); optional `limit` (default `20`, clamped to `1..100`); returns the effective `capacity` plus the retained tombstones (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`) and never mutates the registry or appends a tombstone |
 
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, or the lease has already expired (a dead lease is never revived); journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
@@ -3461,7 +3463,8 @@ retryable terminal: the automatic scanner and `POST .../retry` can still move it
 original bounded error and `completedAt`, clearing `nextRetryAt`, and closing the attempt's
 `CONTACT_SUBMIT` journal entry **exactly once** with the `CONTACT_DEAD_LETTERED` detail. A
 dead-lettered row is *permanently* failed: `retry()` and `DELETE` are both `409`
-`CONTACT_TRANSITION_CONFLICT`, and only an explicit operator redrive leaves the state.
+`CONTACT_TRANSITION_CONFLICT`, and only an explicit operator action leaves the state - either a
+redrive (retry) or a purge (removal).
 
 Lease expiry reclaims the **worker**, not just the registry row. `ContactDispatcher.dispatch` is
 allowed to block, and the attempt's execution lease (`utiltools.contact.execution-lease-seconds`)
@@ -3496,13 +3499,35 @@ and the next submission is dispatched. The reaper never waits on the call — re
   `CONTACT_SUBMISSION_NOT_FOUND` for unknown ids.
 - `POST .../submissions/{id}/retry` requeues a `FAILED` attempt as `attempt+1`; `409`
   `CONTACT_TRANSITION_CONFLICT` for any illegal transition.
-- `POST .../submissions/{id}/redrive` is the only transition out of `DEAD_LETTERED` (`DEAD_LETTERED` →
+- `POST .../submissions/{id}/redrive` is the *retrying* transition out of `DEAD_LETTERED` (`DEAD_LETTERED` →
   `QUEUED`): it atomically extends `maxAttempts` to the prior `attempt + 1`, re-queues the row as
   `attempt+1` / `DISPATCHING` with a fresh execution lease, and opens a **new** `CONTACT_SUBMIT` journal
   entry, so the attempt that died is audited once and its redrive is audited once. Illegal from
   `FAILED` / `QUEUED` / `DELIVERED` / `CANCELLED` (`409` `CONTACT_TRANSITION_CONFLICT`). Each submission
   carries a redrive count bounded by `utiltools.contact.max-redrives` (default `3`, non-negative);
   once the budget is spent, every further redrive is `409` `CONTACT_TRANSITION_CONFLICT`.
+- `POST .../submissions/{id}/purge` is the operator-only removal path for a quarantined row: it
+  deletes the `DEAD_LETTERED` submission from the registry, releases its `idempotencyIndex` entry (only
+  while that entry still maps to this submission id, so a key re-registered by a newer submission
+  survives), withdraws its lane entry and quota charge, and appends exactly **one** payload-free
+  `ContactPurgeRecord` tombstone. The body is a generation fence - `{"attempt": n}` (`attempt`
+  `@NotNull`, `@Min(1)`) - and both gates are evaluated under the registry lock before the first
+  write: an unknown id is `404` `CONTACT_SUBMISSION_NOT_FOUND`, and a missing or non-positive attempt is
+  `400` `VALIDATION_ERROR` in the MVC layer. Every exit blocked while refused: a `QUEUED` /
+  `DISPATCHING` row (live work), a retryable `FAILED` row, a terminal `DELIVERED` / `CANCELLED` row and
+  a stale generation left behind by a redrive all answer `409` `CONTACT_TRANSITION_CONFLICT` and leave
+  the row, its idempotency mapping and the tombstone log byte-identical. Purge is not a substitute for
+  `/redrive` (which retries the delivery) or `DELETE` (which withdraws a row before dispatch), and a
+  second purge of the same id answers `404` with no second tombstone.
+- The tombstone keeps only what an operator needs to reconcile the removal - `submissionId`, `attempt`,
+  `priorStatus`, `redrives` and `purgedAt` - and holds **no** name, email, message body or payload
+  fingerprint. Tombstones live in a bounded newest-first log
+  (`utiltools.contact.purge-tombstone-capacity`, default `100`) that evicts the oldest record first, so
+  the audit trail can never grow without bound. `GET /api/v1/utils/contact/submissions/purges`
+  (`limit` default `20`, clamped to `1..100`) reads that log back - together with the effective
+  `capacity` - and is a pure read: repeated polling neither mutates the registry nor appends a
+  tombstone. `GET .../submissions/quarantine-status` reports the same snapshot's `purgedCount`, so a
+  `DEAD_LETTERED` row that was purged leaves the quarantine count and shows up in the tombstone log.
 - `POST .../submissions/{id}/heartbeat` renews the execution lease of a live attempt, so a
   legitimately long delivery is not reaped as dead. The body is the caller's generation fence -
   `{"attempt": n}` (`attempt` `@NotNull`, `@Min(1)`) - and the renewal is accepted only for an existing
@@ -3541,6 +3566,7 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.retry-scan-interval-ms` | `1000` | Delay between automatic-retry scan passes; the scanner only ever scans `FAILED` rows, never `DEAD_LETTERED` |
 | `utiltools.contact.max-redrives` | `3` | Per-submission operator redrive budget from `DEAD_LETTERED`. `0` disables redrive entirely; negative values fail startup |
 | `utiltools.contact.max-active-submissions-per-client` | `20` | Per-client ceiling on non-terminal (`QUEUED`/`DISPATCHING`) contact submissions; a caller over it gets `429` `CONTACT_QUOTA_EXCEEDED`; must be positive (startup fails otherwise) |
+| `utiltools.contact.purge-tombstone-capacity` | `100` | Capacity of the newest-first purge tombstone log written by `POST .../submissions/{id}/purge`; the oldest record is evicted first. Must be positive (startup fails otherwise) |
 
 ---
 
