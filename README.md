@@ -214,16 +214,16 @@ utiltools_api/
 | `POST` | `/api/v1/utils/audit/reaps` | Run one bounded reaper pass and report scanned, reaped and per-reason counts; dryRun mutates nothing and entryId targets one entry |
 | `GET` | `/api/v1/utils/audit/reaps` | List reaper tombstones (newest first) with optional `limit` (default `50`, clamped to `max-entries`) and `reason` filter; read-only |
 | `GET` | `/api/v1/utils/audit/quarantine-status` | Read the replay-lease quarantine threshold plus quarantined-tombstone and expired-lease counters; read-only counts only. `totalExpirationCount` sums the live per-entry exhaustion counters (an entry restored by `…/replay/reset` contributes `0`), while `quarantinedCount` keeps counting the append-only `REPLAY_LEASE_QUARANTINED` tombstones, so the two diverge after a reset |
-| `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated |
+| `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated. An optional `deadlineSeconds` (`1..3600`, else `400` `VALIDATION_ERROR`) bounds the submission's total life; the snapshot echoes the frozen `deadlineAt` (omitted when no bound applies) |
 | `GET` | `/api/v1/utils/contact/submissions/{id}` | Fetch one submission snapshot: `QUEUED` / `DISPATCHING` / `DELIVERED` / `FAILED` / `DEAD_LETTERED` / `CANCELLED`; `404` `CONTACT_SUBMISSION_NOT_FOUND` |
 | `GET` | `/api/v1/utils/contact/submissions` | List submission snapshots newest first; optional `limit` (default `20`, clamped to `1..100`) |
 | `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate, the retained count and the `purgedCount` tombstone count of the same registry snapshot; never redrives, retries, purges, cancels or opens a `CONTACT_SUBMIT` journal entry |
-| `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`) or an exhausted attempt budget |
-| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`), an exhausted attempt budget or a submission past its `deadlineAt` |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED`, the `utiltools.contact.max-redrives` budget is spent or the row is past its `deadlineAt`; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/purge` | The operator-only removal path for a quarantined row, distinct from `/redrive` (retry) and `DELETE` (pre-dispatch cancel): body `{ "attempt": n }` (`@NotNull`, `@Min(1)`) fences the purge to one generation; `200` with the payload-free `ContactPurgeRecord` tombstone (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`); `400` `VALIDATION_ERROR` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown id and for an already-purged one (no second tombstone); `409` `CONTACT_TRANSITION_CONFLICT` for any live status (`QUEUED`/`DISPATCHING`), a retryable `FAILED`, a terminal `DELIVERED`/`CANCELLED` row or a stale generation. A legal purge releases the submission's idempotency key and quota charge while appending exactly one tombstone that keeps no name, email, message or fingerprint |
 | `GET` | `/api/v1/utils/contact/submissions/purges` | Read-only, payload-free listing of the bounded purge tombstone log newest first (capacity `utiltools.contact.purge-tombstone-capacity`, default `100`); optional `limit` (default `20`, clamped to `1..100`); returns the effective `capacity` plus the retained tombstones (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`) and never mutates the registry or appends a tombstone |
 
-| `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, or the lease has already expired (a dead lease is never revived); journals one `CONTACT_HEARTBEAT` row |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
 | `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
@@ -3627,6 +3627,28 @@ and the next submission is dispatched. The reaper never waits on the call — re
   `DELIVERED` or `FAILED` when the dispatcher returns. A repeat cancel of an already-`CANCELLED` row is
   idempotent and re-answers `200` with its snapshot. `CANCELLED` is terminal and can never retry.
 
+A submission's **total life** is bounded separately from its per-attempt lease. `deadlineSeconds`
+on `POST .../submissions` (`1..3600`; omitted falls back to
+`utiltools.contact.default-deadline-seconds`, `0` = unbounded) is resolved **once**, at admission, and
+frozen on the row as `deadlineAt = admittedAt + effectiveSeconds`. Retry, redrive and heartbeat can
+never move it, and `ContactSubmissionResponse.deadlineAt` projects it (`null`-omitted when no bound
+applies), so the bound is observable on every read route. The effective seconds are part of the
+idempotency fingerprint: the same key with the same payload **and** the same effective deadline
+replays the existing snapshot with no second dispatch, while the same key with a different deadline
+is `409` `CONTACT_IDEMPOTENCY_CONFLICT` before any row or quota change.
+
+The same guarded `reapScheduled` pass that reclaims lapsed leases now sweeps deadlines **first**, so a
+row whose lease and bound have both lapsed is failed as `CONTACT_DEADLINE_EXCEEDED` rather than as a
+lease expiry. A non-terminal row at or after `deadlineAt` transitions exactly once to `FAILED` with
+that bounded code, clears `lastHeartbeatAt`, `executionLeaseExpiresAt` and any `nextRetryAt`, closes
+its `CONTACT_SUBMIT` journal entry exactly once, releases its client quota and global dispatch slot
+and interrupts the captured worker — the existing generation fence then discards that worker's late
+completion, so the snapshot keeps its `FAILED` / `CONTACT_DEADLINE_EXCEEDED` status, error,
+timestamps and accounting. Retry, redrive and heartbeat answer their existing `409`
+`CONTACT_TRANSITION_CONFLICT` at or after the bound and mutate nothing, while the automatic retry scan
+neither queues a past-deadline row nor writes a `nextRetryAt` at or after it; a `FAILED` deadline row
+therefore carries no `nextRetryAt` and is never redispatched.
+
 Both `POST .../retry` and `POST .../redrive` reserve a dispatch slot before touching the row. When the
 bounded pool rejects that reservation (`429` `CONTACT_QUEUE_FULL`), a row-preserving rollback restores
 the exact pre-admission snapshot — status, `attempt`, `maxAttempts`, `error`, `completedAt`,
@@ -3642,6 +3664,7 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.max-redrives` | `3` | Per-submission operator redrive budget from `DEAD_LETTERED`. `0` disables redrive entirely; negative values fail startup |
 | `utiltools.contact.max-active-submissions-per-client` | `20` | Per-client ceiling on non-terminal (`QUEUED`/`DISPATCHING`) contact submissions; a caller over it gets `429` `CONTACT_QUOTA_EXCEEDED`; must be positive (startup fails otherwise) |
 | `utiltools.contact.purge-tombstone-capacity` | `100` | Capacity of the newest-first purge tombstone log written by `POST .../submissions/{id}/purge`; the oldest record is evicted first. Must be positive (startup fails otherwise) |
+| `utiltools.contact.default-deadline-seconds` | `0` | Server-side total-life bound applied when a request sends no `deadlineSeconds`. `0` disables the bound; a non-terminal row at `admittedAt + N` seconds fails with `CONTACT_DEADLINE_EXCEEDED`. Values outside `0..3600` fail startup |
 
 ---
 
