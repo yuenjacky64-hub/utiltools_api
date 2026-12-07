@@ -167,11 +167,11 @@ Each block records the reproducing command, its exit code, the observed output, 
 ### GAP-04: Design spec is two feature waves behind the code
 - evidence: `printf 'spec-packages %s spec-route-mentions %s\n' "$(grep -cE '^(├──|└──) ' docs/superpowers/specs/2026-10-31-utiltools-api-design.md)" "$(grep -c 'api/v1/utils' docs/superpowers/specs/2026-10-31-utiltools-api-design.md)"`
 - exit: 0
-- output: `spec-packages 5 spec-route-mentions 21`
-- gate: F1=PASS (the described subset exists; the drift is in the doc), F2=PASS, F3=PASS (package count 4 → 10 is countable)
+- output: `spec-packages 14 spec-route-mentions 244`
+- gate: F1=PASS (the described subset exists; the drift is in the doc), F2=PASS, F3=PASS (package count 5 → 13 shipped dirs and path count 30 → 80 are countable)
 - tier: M — the spec file plus the README section that mirrors it ≈ 2 files, but 272 lines of rewrites
 - score: 9 (evidence 2, impact 1, blast 2, verifiability 1) — impact is 1 because contributors are misled, not API consumers, and verifiability is 1 because the check is audit-only
-- note: A specs-scoped task would rewrite the design spec package tree and route list to the ten shipped packages.
+- note: Closed by UTILTOOLS-165 — the design spec now mirrors the tree on disk (§3 lists all 13 package dirs with every file, §4.3 one row per shipped route), and `bash tools/check_design_spec.sh --all` fails when the two drift again.
 
 ### GAP-05: Test-count claims in README disagree with the suite
 - evidence: `printf 'badge %s prose %s counted %s\n' "$(grep -oE 'Tests-[0-9]+' README.md | head -1)" "$(grep -oE '[0-9]+ unit and integration tests' README.md | head -1)" "$(grep -rhoE '@Test' --include='*.java' src/test/java | wc -l)"`

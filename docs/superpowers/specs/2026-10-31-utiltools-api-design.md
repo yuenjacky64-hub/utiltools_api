@@ -1,31 +1,130 @@
 # Design Specification: Java 21 & Spring Boot 4 Util Tools API Server
 
+**Version:** 1.1
+**Status:** Implemented — this document is the machine-checked reference for the shipped server
+**Machine gate:** `bash tools/check_design_spec.sh --all` (spec ↔ `src/main` cross-check)
+**Last reconciled with the code:** UTILTOOLS-165
+
 ## 1. Overview
-The **Util Tools API Server** is a lightweight, high-performance RESTful utility service built from scratch using **Java 21** and **Spring Boot 4**. It provides developers, automated pipelines, and client applications with 3 of the most essential daily developer utilities via clean, predictable, and fully documented HTTP APIs.
+The **Util Tools API Server** is a lightweight, high-performance RESTful utility service built from scratch using
+**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **80 HTTP routes** under
+`/api/v1/utils`, grouped into the tool families of §2. Every state-changing utility call is journalled through
+`AuditJournalService` (§4.4), every response uses the envelope of §4.1, and every route, DTO and operation type named
+below is verified against the shipped sources by `tools/check_design_spec.sh`.
 
 ## 2. Selected Utility Tools
-We selected three distinct, high-frequency developer utilities that are ideally suited for an API service:
+The service exposes the following tool families. Each bullet names its base path and one route per line; the
+normative contract (handler, annotation, DTOs, journal operation) is §4.3.
 
 1. **DateTime & Timezone Engine (`/api/v1/utils/datetime`)**:
    - Universal developer pain point across distributed systems and microservices.
-   - Operations:
-     - `POST /api/v1/utils/datetime/convert`: Convert between epoch timestamp (seconds/millis), ISO-8601 string, and target IANA timezones.
-     - `POST /api/v1/utils/datetime/diff`: Calculate duration between two timestamps (days, hours, minutes, seconds, human-readable summary).
-     - `GET /api/v1/utils/datetime/current`: Get current timestamp in UTC and specified timezone(s).
+   - `POST /api/v1/utils/datetime/convert` → `DateTimeConvertResponse`, journal `DATETIME_CONVERT`.
+   - `POST /api/v1/utils/datetime/diff` → `DateTimeDiffResponse`, journal `DATETIME_DIFF`.
+   - `POST /api/v1/utils/datetime/shift` → `DateTimeShiftResponse`, journal `DATETIME_SHIFT`.
+   - `POST /api/v1/utils/datetime/duration` → `DateTimeDurationResponse`, journal `DATETIME_DURATION`.
+   - `POST /api/v1/utils/datetime/business-days` → `DateTimeBusinessDaysResponse`, journal `DATETIME_BUSINESS_DAYS`.
+   - `POST /api/v1/utils/datetime/business-days/between` → `DateTimeBusinessDaysBetweenResponse`, journal `DATETIME_BUSINESS_DAYS_BETWEEN`.
+   - `POST /api/v1/utils/datetime/range` → `DateTimeRangeResponse`, journal `DATETIME_RANGE`.
+   - `POST /api/v1/utils/datetime/overlap` → `DateTimeOverlapResponse`, journal `DATETIME_OVERLAP`.
+   - `POST /api/v1/utils/datetime/cron/next` → `DateTimeCronResponse`, journal `DATETIME_CRON_NEXT`.
+   - `GET /api/v1/utils/datetime/current` → `CurrentTimeResponse`, journal `DATETIME_CURRENT`.
+   - `GET /api/v1/utils/datetime/timezones` → `TimeZoneListResponse`, no journalled operation.
+   - `GET /api/v1/utils/datetime/week` → `DateTimeWeekResponse`, no journalled operation.
+   - `GET /api/v1/utils/datetime/week-date` → `DateTimeWeekResponse`, no journalled operation.
 
 2. **Crypto & Encoding Engine (`/api/v1/utils/crypto`)**:
    - Essential for security operations, signature checks, token debugging, and data transmission.
-   - Operations:
-     - `POST /api/v1/utils/crypto/hash`: Compute cryptographic digests (SHA-256, SHA-512, MD5) with optional HMAC secret key.
-     - `POST /api/v1/utils/crypto/base64`: Encode and decode Base64 and URL-safe Base64 text.
-     - `GET /api/v1/utils/crypto/uuid`: Generate random UUID v4 with customizable count and format (standard hyphenated or compact).
+   - `POST /api/v1/utils/crypto/hash` → `HashResponse`, journal `CRYPTO_HASH`.
+   - `POST /api/v1/utils/crypto/base64` → `Base64Response`, journal `CRYPTO_BASE64`.
+   - `POST /api/v1/utils/crypto/base32` → `Base32Response`, journal `CRYPTO_BASE32`.
+   - `POST /api/v1/utils/crypto/base58` → `Base58Response`, journal `CRYPTO_BASE58`.
+   - `POST /api/v1/utils/crypto/hex` → `HexResponse`, journal `CRYPTO_HEX`.
+   - `POST /api/v1/utils/crypto/checksum` → `ChecksumResponse`, journal `CRYPTO_CHECKSUM`.
+   - `POST /api/v1/utils/crypto/url` → `UrlResponse`, journal `CRYPTO_URL`.
+   - `POST /api/v1/utils/crypto/url/parse` → `UrlParseResponse`, journal `CRYPTO_URL_PARSE`.
+   - `POST /api/v1/utils/crypto/jwt/decode` → `JwtDecodeResponse`, journal `CRYPTO_JWT_DECODE`.
+   - `GET /api/v1/utils/crypto/uuid` → `UuidResponse`, journal `CRYPTO_UUID`.
+   - `GET /api/v1/utils/crypto/uuid/inspect` → `UuidInspectResponse`, no journalled operation.
 
 3. **JSON & Data Processor (`/api/v1/utils/json`)**:
    - Vital for API debugging, log processing, and webhook payload inspection.
-   - Operations:
-     - `POST /api/v1/utils/json/format`: Format (pretty-print) or minify raw JSON strings.
-     - `POST /api/v1/utils/json/validate`: Validate JSON syntax, reporting exact error line/column and diagnostic message if invalid.
-     - `POST /api/v1/utils/json/query`: Extract matching nodes using JSONPath expressions (e.g., `$.items[*].id`).
+   - `POST /api/v1/utils/json/format` → `JsonFormatResponse`, journal `JSON_FORMAT`.
+   - `POST /api/v1/utils/json/validate` → `JsonValidateResponse`, journal `JSON_VALIDATE`.
+   - `POST /api/v1/utils/json/query` → `JsonQueryResponse`, journal `JSON_QUERY`.
+   - `POST /api/v1/utils/json/flatten` → `JsonFlattenResponse`, journal `JSON_FLATTEN`.
+   - `POST /api/v1/utils/json/unflatten` → `JsonUnflattenResponse`, journal `JSON_UNFLATTEN`.
+   - `POST /api/v1/utils/json/merge-patch` → `JsonMergePatchResponse`, journal `JSON_MERGE_PATCH`.
+   - `POST /api/v1/utils/json/patch` → `JsonPatchResponse`, no journalled operation.
+   - `POST /api/v1/utils/json/pointer` → `JsonPointerResponse`, journal `JSON_POINTER`.
+   - `POST /api/v1/utils/json/to-csv` → `JsonToCsvResponse`, journal `JSON_TO_CSV`.
+   - `POST /api/v1/utils/json/from-csv` → `JsonFromCsvResponse`, journal `JSON_FROM_CSV`.
+   - `POST /api/v1/utils/json/csv-to-json` → `JsonCsvResponse`, journal `JSON_CSV_TO_JSON`.
+   - `POST /api/v1/utils/json/to-ndjson` → `JsonToNdjsonResponse`, journal `JSON_TO_NDJSON`.
+   - `POST /api/v1/utils/json/from-ndjson` → `JsonFromNdjsonResponse`, journal `JSON_FROM_NDJSON`.
+   - `POST /api/v1/utils/json/diff` → `JsonDiffResponse`, journal `JSON_DIFF`.
+
+4. **Text Processing (`/api/v1/utils/text`)**:
+   - Line, word and regex work on raw text without leaving the shell pipeline.
+   - `POST /api/v1/utils/text/transform` → `TextTransformResponse`, journal `TEXT_TRANSFORM`.
+   - `POST /api/v1/utils/text/normalize` → `TextNormalizeResponse`, journal `TEXT_NORMALIZE`.
+   - `POST /api/v1/utils/text/replace` → `TextReplaceResponse`, journal `TEXT_REPLACE`.
+   - `POST /api/v1/utils/text/html-entities` → `TextHtmlEntitiesResponse`, journal `TEXT_HTML_ENTITIES`.
+   - `POST /api/v1/utils/text/stats` → `TextStatsResponse`, journal `TEXT_STATS`.
+   - `POST /api/v1/utils/text/truncate` → `TextTruncateResponse`, journal `TEXT_TRUNCATE`.
+   - `POST /api/v1/utils/text/word-frequency` → `TextWordFrequencyResponse`, journal `TEXT_WORD_FREQUENCY`.
+   - `POST /api/v1/utils/text/similarity` → `TextSimilarityResponse`, journal `TEXT_SIMILARITY`.
+   - `POST /api/v1/utils/text/diff` → `TextDiffResponse`, journal `TEXT_DIFF`.
+   - `POST /api/v1/utils/text/matches` → `TextMatchResponse`, journal `TEXT_REGEX_MATCHES`.
+   - `POST /api/v1/utils/text/wrap` → `TextWrapResponse`, journal `TEXT_WRAP`.
+   - `POST /api/v1/utils/text/lines` → `TextLinesResponse`, journal `TEXT_LINES`.
+
+5. **Batch Hashing Jobs (`/api/v1/utils/jobs`)**:
+   - Long-running digests submitted as jobs, polled with a lease/heartbeat protocol and cancellable.
+   - `POST /api/v1/utils/jobs/hash` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - `GET /api/v1/utils/jobs` → `List<BatchHashJobResponse>`, no journalled operation.
+   - `GET /api/v1/utils/jobs/{jobId}` → `BatchHashJobResponse`, no journalled operation.
+   - `GET /api/v1/utils/jobs/quarantine-status` → `JobsQuarantineStatusResponse`, no journalled operation.
+   - `DELETE /api/v1/utils/jobs/{jobId}` → `BatchHashJobResponse`, no journalled operation.
+   - `POST /api/v1/utils/jobs/{jobId}/retry` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - `POST /api/v1/utils/jobs/{jobId}/heartbeat` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+
+6. **Audit Journal (`/api/v1/utils/audit`)**:
+   - Append-only journal of utility calls with verify, replay, reap and quarantine surfaces.
+   - `GET /api/v1/utils/audit/entries` → `List<AuditEntry>`, no journalled operation.
+   - `GET /api/v1/utils/audit/entries/{id}` → `AuditEntry`, no journalled operation.
+   - `POST /api/v1/utils/audit/entries/{id}/replay` → `AuditEntry`, no journalled operation.
+   - `POST /api/v1/utils/audit/verify` → `JournalVerifyResponse`, no journalled operation.
+   - `POST /api/v1/utils/audit/reaps` → `JournalReapResponse`, no journalled operation.
+   - `GET /api/v1/utils/audit/reaps` → `List<ReapRecord>`, no journalled operation.
+   - `POST /api/v1/utils/audit/entries/{id}/replay/abort` → `AuditEntry`, no journalled operation.
+   - `GET /api/v1/utils/audit/replay-aborts` → `List<ReplayAbortRecord>`, no journalled operation.
+   - `GET /api/v1/utils/audit/quarantine-status` → `QuarantineStatusResponse`, no journalled operation.
+
+7. **Resilience Controls (`/api/v1/utils/resilience`)**:
+   - Circuit-breaker state inspection and a probe route that drives the breaker open/closed.
+   - `GET /api/v1/utils/resilience` → `ResilienceResponse`, no journalled operation.
+   - `POST /api/v1/utils/resilience/probe` → `CircuitBreaker.ProbeResult`, no journalled operation.
+
+8. **Rate Limiting & Bulkhead (`/api/v1/utils/rate-limit`, `/api/v1/utils/bulkhead`)**:
+   - Sliding-window admission control per client key, plus the concurrency bulkhead.
+   - `GET /api/v1/utils/rate-limit/status` → `RateLimitStatusResponse`, no journalled operation.
+   - `GET /api/v1/utils/bulkhead/status` → `BulkheadStatusResponse`, no journalled operation.
+
+9. **Maintenance Scheduling (`/api/v1/utils/maintenance`)**:
+   - Scheduler passes, their per-pass reset guards and the scheduler clock.
+   - `GET /api/v1/utils/maintenance/scheduler` → `Map<String, Object>`, no journalled operation.
+   - `GET /api/v1/utils/maintenance/passes` → `MaintenancePassesResponse`, no journalled operation.
+   - `POST /api/v1/utils/maintenance/passes/{pass}/reset` → `MaintenancePassesResponse.Row`, no journalled operation.
+
+10. **Contact Intake (`/api/v1/utils/contact/submissions`)**:
+   - Idempotent submission intake with retry, redrive and quarantine release.
+   - `POST /api/v1/utils/contact/submissions` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
+   - `GET /api/v1/utils/contact/submissions` → `List<ContactSubmissionResponse>`, no journalled operation.
+   - `GET /api/v1/utils/contact/submissions/{id}` → `ContactSubmissionResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/submissions/{id}/retry` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
+   - `POST /api/v1/utils/contact/submissions/{id}/redrive` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
+   - `DELETE /api/v1/utils/contact/submissions/{id}` → `ContactSubmissionResponse`, no journalled operation.
+   - `GET /api/v1/utils/contact/submissions/quarantine-status` → `ContactQuarantineStatusResponse`, no journalled operation.
 
 ---
 
@@ -36,43 +135,242 @@ We selected three distinct, high-frequency developer utilities that are ideally 
 - **JSON & Query Processing**: Jackson (`ObjectMapper`), Jayway JsonPath
 - **Documentation**: OpenAPI 3.0 / Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
 - **Testing**: JUnit 5, MockMvc, AssertJ
+- **Cross-cutting**: servlet filters for request ids, rate limiting and the bulkhead; a custom circuit breaker
+  (`resilience`); an append-only audit journal (`audit`) with replay heartbeats.
 
 ### Package Structure
+One glyph line per shipped package directory, each expanding its real sub-paths and every `*.java` file. Verified
+against the tree on disk by `bash tools/check_design_spec.sh --packages`.
 ```
 com.example.utiltools/
-├── UtilToolsApplication.java
+├── UtiltoolsApiApplication.java
 ├── common/
 │   ├── ApiResponse.java
+│   ├── AuditEntryNotFoundException.java
 │   ├── ErrorResponse.java
-│   └── GlobalExceptionHandler.java
-├── datetime/
-│   ├── controller/DateTimeController.java
-│   ├── service/DateTimeService.java
-│   └── dto/
-│       ├── DateTimeConvertRequest.java
-│       ├── DateTimeConvertResponse.java
-│       ├── DateTimeDiffRequest.java
-│       ├── DateTimeDiffResponse.java
-│       └── CurrentTimeResponse.java
+│   ├── GlobalExceptionHandler.java
+│   ├── ReapConflictException.java
+│   ├── ReplayConflictException.java
+│   ├── RequestContext.java
+│   └── RequestIdFilter.java
+├── config/
+│   └── OpenApiConfig.java
 ├── crypto/
 │   ├── controller/CryptoController.java
-│   ├── service/CryptoService.java
-│   └── dto/
-│       ├── HashRequest.java
-│       ├── HashResponse.java
-│       ├── Base64Request.java
-│       ├── Base64Response.java
-│       └── UuidResponse.java
-└── json/
-    ├── controller/JsonController.java
-    ├── service/JsonService.java
-    └── dto/
-        ├── JsonFormatRequest.java
-        ├── JsonFormatResponse.java
-        ├── JsonValidateRequest.java
-        ├── JsonValidateResponse.java
-        ├── JsonQueryRequest.java
-        └── JsonQueryResponse.java
+│   ├── dto/
+│   │   ├── Base32Request.java
+│   │   ├── Base32Response.java
+│   │   ├── Base58Request.java
+│   │   ├── Base58Response.java
+│   │   ├── Base64Request.java
+│   │   ├── Base64Response.java
+│   │   ├── ChecksumRequest.java
+│   │   ├── ChecksumResponse.java
+│   │   ├── HashRequest.java
+│   │   ├── HashResponse.java
+│   │   ├── HexRequest.java
+│   │   ├── HexResponse.java
+│   │   ├── JwtDecodeRequest.java
+│   │   ├── JwtDecodeResponse.java
+│   │   ├── UrlParseRequest.java
+│   │   ├── UrlParseResponse.java
+│   │   ├── UrlQueryParameter.java
+│   │   ├── UrlRequest.java
+│   │   ├── UrlResponse.java
+│   │   ├── UuidInspectResponse.java
+│   │   └── UuidResponse.java
+│   └── service/CryptoService.java
+├── datetime/
+│   ├── controller/DateTimeController.java
+│   ├── dto/
+│   │   ├── CurrentTimeResponse.java
+│   │   ├── DateTimeBusinessDaysBetweenRequest.java
+│   │   ├── DateTimeBusinessDaysBetweenResponse.java
+│   │   ├── DateTimeBusinessDaysRequest.java
+│   │   ├── DateTimeBusinessDaysResponse.java
+│   │   ├── DateTimeConvertRequest.java
+│   │   ├── DateTimeConvertResponse.java
+│   │   ├── DateTimeCronRequest.java
+│   │   ├── DateTimeCronResponse.java
+│   │   ├── DateTimeDiffRequest.java
+│   │   ├── DateTimeDiffResponse.java
+│   │   ├── DateTimeDurationRequest.java
+│   │   ├── DateTimeDurationResponse.java
+│   │   ├── DateTimeOverlapRequest.java
+│   │   ├── DateTimeOverlapResponse.java
+│   │   ├── DateTimeRangeRequest.java
+│   │   ├── DateTimeRangeResponse.java
+│   │   ├── DateTimeShiftRequest.java
+│   │   ├── DateTimeShiftResponse.java
+│   │   ├── DateTimeWeekResponse.java
+│   │   ├── TimeZoneInfo.java
+│   │   └── TimeZoneListResponse.java
+│   └── service/DateTimeService.java
+├── json/
+│   ├── controller/JsonController.java
+│   ├── dto/
+│   │   ├── JsonCsvRequest.java
+│   │   ├── JsonCsvResponse.java
+│   │   ├── JsonDiffDetail.java
+│   │   ├── JsonDiffRequest.java
+│   │   ├── JsonDiffResponse.java
+│   │   ├── JsonFlattenRequest.java
+│   │   ├── JsonFlattenResponse.java
+│   │   ├── JsonFormatRequest.java
+│   │   ├── JsonFormatResponse.java
+│   │   ├── JsonFromCsvRequest.java
+│   │   ├── JsonFromCsvResponse.java
+│   │   ├── JsonFromNdjsonRequest.java
+│   │   ├── JsonFromNdjsonResponse.java
+│   │   ├── JsonMergePatchRequest.java
+│   │   ├── JsonMergePatchResponse.java
+│   │   ├── JsonPatchOperation.java
+│   │   ├── JsonPatchRequest.java
+│   │   ├── JsonPatchResponse.java
+│   │   ├── JsonPointerRequest.java
+│   │   ├── JsonPointerResponse.java
+│   │   ├── JsonQueryRequest.java
+│   │   ├── JsonQueryResponse.java
+│   │   ├── JsonToCsvRequest.java
+│   │   ├── JsonToCsvResponse.java
+│   │   ├── JsonToNdjsonRequest.java
+│   │   ├── JsonToNdjsonResponse.java
+│   │   ├── JsonUnflattenRequest.java
+│   │   ├── JsonUnflattenResponse.java
+│   │   ├── JsonValidateRequest.java
+│   │   └── JsonValidateResponse.java
+│   ├── exception/JsonPatchRollbackException.java
+│   └── service/
+│       ├── JsonQueryFallbackCache.java
+│       └── JsonService.java
+├── text/
+│   ├── controller/TextController.java
+│   ├── dto/
+│   │   ├── TextDiffDetail.java
+│   │   ├── TextDiffRequest.java
+│   │   ├── TextDiffResponse.java
+│   │   ├── TextHtmlEntitiesRequest.java
+│   │   ├── TextHtmlEntitiesResponse.java
+│   │   ├── TextLinesRequest.java
+│   │   ├── TextLinesResponse.java
+│   │   ├── TextMatchDetail.java
+│   │   ├── TextMatchRequest.java
+│   │   ├── TextMatchResponse.java
+│   │   ├── TextNormalizeRequest.java
+│   │   ├── TextNormalizeResponse.java
+│   │   ├── TextReplaceRequest.java
+│   │   ├── TextReplaceResponse.java
+│   │   ├── TextSimilarityRequest.java
+│   │   ├── TextSimilarityResponse.java
+│   │   ├── TextStatsRequest.java
+│   │   ├── TextStatsResponse.java
+│   │   ├── TextTransformRequest.java
+│   │   ├── TextTransformResponse.java
+│   │   ├── TextTruncateRequest.java
+│   │   ├── TextTruncateResponse.java
+│   │   ├── TextWordFrequencyRequest.java
+│   │   ├── TextWordFrequencyResponse.java
+│   │   ├── TextWrapRequest.java
+│   │   ├── TextWrapResponse.java
+│   │   └── TokenizerScheme.java
+│   ├── exception/RegexTimeoutException.java
+│   └── service/
+│       ├── BudgetedCharSequence.java
+│       └── TextService.java
+├── jobs/
+│   ├── BatchHashJobResponse.java
+│   ├── BatchHashJobService.java
+│   ├── BatchHashRequest.java
+│   ├── BatchJobController.java
+│   ├── IdempotencyConflictException.java
+│   ├── JobAttempt.java
+│   ├── JobCancellationConflictException.java
+│   ├── JobNotFoundException.java
+│   ├── JobQueueFullException.java
+│   ├── JobQuotaExceededException.java
+│   ├── JobRetryConflictException.java
+│   ├── JobStatus.java
+│   └── JobsQuarantineStatusResponse.java
+├── audit/
+│   ├── controller/AuditController.java
+│   ├── dto/
+│   │   ├── AuditReplayAbortRequest.java
+│   │   ├── JournalReapResponse.java
+│   │   ├── JournalVerifyResponse.java
+│   │   ├── JournalVerifyResult.java
+│   │   └── QuarantineStatusResponse.java
+│   ├── model/
+│   │   ├── AuditEntry.java
+│   │   ├── JournalState.java
+│   │   ├── OperationType.java
+│   │   ├── ReapReason.java
+│   │   ├── ReapRecord.java
+│   │   ├── ReplayAbortRecord.java
+│   │   ├── ReplayRecord.java
+│   │   └── ReplayState.java
+│   └── service/
+│       ├── AuditJournalService.java
+│       ├── AuditReplayService.java
+│       ├── AuditedOperations.java
+│       ├── ReplayClaim.java
+│       └── ReplayHeartbeatScheduler.java
+├── resilience/
+│   ├── AuditEntry.java
+│   ├── AuditTrail.java
+│   ├── CircuitBreaker.java
+│   ├── CircuitBreakerConfig.java
+│   ├── CircuitBreakerOpenException.java
+│   ├── CircuitState.java
+│   ├── CircuitTrigger.java
+│   ├── Fingerprints.java
+│   ├── PassResetConflictException.java
+│   ├── ProbeRequest.java
+│   ├── ResilienceConfig.java
+│   ├── ResilienceController.java
+│   └── ResilienceResponse.java
+├── ratelimit/
+│   ├── ClientKeyResolver.java
+│   ├── RateLimitConfig.java
+│   ├── RateLimitCostProperties.java
+│   ├── RateLimitFilter.java
+│   ├── RateLimitHeaders.java
+│   ├── RateLimitProperties.java
+│   ├── RateLimitStatusController.java
+│   ├── RateLimitStatusResponse.java
+│   ├── RouteCostResolver.java
+│   └── SlidingWindowRateLimiter.java
+├── bulkhead/
+│   ├── BulkheadConfig.java
+│   ├── BulkheadProperties.java
+│   ├── BulkheadStatusController.java
+│   ├── BulkheadStatusResponse.java
+│   ├── RequestBulkhead.java
+│   └── RequestBulkheadFilter.java
+├── contact/
+│   ├── ContactAttempt.java
+│   ├── ContactAuditDescriptor.java
+│   ├── ContactController.java
+│   ├── ContactDispatcher.java
+│   ├── ContactIdempotencyConflictException.java
+│   ├── ContactQuarantineStatusResponse.java
+│   ├── ContactQueueFullException.java
+│   ├── ContactQuotaExceededException.java
+│   ├── ContactStatus.java
+│   ├── ContactSubmissionNotFoundException.java
+│   ├── ContactSubmissionRequest.java
+│   ├── ContactSubmissionResponse.java
+│   ├── ContactSubmissionService.java
+│   └── ContactTransitionConflictException.java
+└── scheduling/
+    ├── MaintenancePass.java
+    ├── MaintenancePassGuard.java
+    ├── MaintenancePassesResponse.java
+    ├── MaintenanceSchedulingConfig.java
+    ├── MaintenanceSchedulingProperties.java
+    ├── MaintenanceTaskScheduler.java
+    ├── PassResetRequest.java
+    ├── PassTimeoutException.java
+    └── SchedulerStatusController.java
 ```
 
 ---
@@ -101,15 +399,20 @@ In case of error (4xx / 5xx):
 }
 ```
 
+Routes that return a paginated or multi-row payload keep the rows inside `data`; routes documented as `—` in the
+§4.3 `Request DTO` column take no body (path and query parameters only).
+
 ### 4.2 Endpoint Details
+
+The worked examples below are illustrative; §4.3 is the normative, machine-checked contract.
 
 #### DateTime Utility
 1. `POST /api/v1/utils/datetime/convert`
    - Request:
      ```json
      {
-       "input": "1730335200000", 
-       "inputFormat": "EPOCH_MILLIS", 
+       "input": "1730335200000",
+       "inputFormat": "EPOCH_MILLIS",
        "targetTimeZone": "Asia/Tokyo"
      }
      ```
@@ -141,7 +444,7 @@ In case of error (4xx / 5xx):
        "humanReadable": "2 days 12 hours 30 minutes 0 seconds"
      }
      ```
-3. `GET /api/v1/utils/datetime/current?timeZone=America/New_York`
+3. `GET /api/v1/utils/datetime/current`
    - Response:
      ```json
      {
@@ -152,14 +455,27 @@ In case of error (4xx / 5xx):
        "timeZone": "America/New_York"
      }
      ```
+4. `POST /api/v1/utils/datetime/business-days`
+   - Request:
+     ```json
+     {
+       "start": "2026-01-01",
+       "end": "2026-01-31",
+       "holidays": ["2026-01-01"]
+     }
+     ```
+   - Response:
+     ```json
+     { "businessDays": 21, "calendarDays": 30 }
+     ```
 
 #### Crypto & Encoding Utility
 1. `POST /api/v1/utils/crypto/hash`
    - Request:
      ```json
      {
-       "algorithm": "SHA-256", 
-       "content": "Hello World", 
+       "algorithm": "SHA-256",
+       "content": "Hello World",
        "secretKey": null
      }
      ```
@@ -174,8 +490,8 @@ In case of error (4xx / 5xx):
    - Request:
      ```json
      {
-       "action": "ENCODE", 
-       "content": "Hello World", 
+       "action": "ENCODE",
+       "content": "Hello World",
        "urlSafe": false
      }
      ```
@@ -186,7 +502,7 @@ In case of error (4xx / 5xx):
        "result": "SGVsbG8gV29ybGQ="
      }
      ```
-3. `GET /api/v1/utils/crypto/uuid?count=3&compact=false`
+3. `GET /api/v1/utils/crypto/uuid`
    - Response:
      ```json
      {
@@ -204,8 +520,8 @@ In case of error (4xx / 5xx):
    - Request:
      ```json
      {
-       "json": "{\"name\":\"Alice\",\"age\":30}", 
-       "minify": false, 
+       "json": "{\"name\":\"Alice\",\"age\":30}",
+       "minify": false,
        "indent": 2
      }
      ```
@@ -235,7 +551,7 @@ In case of error (4xx / 5xx):
    - Request:
      ```json
      {
-       "json": "{\"store\":{\"book\":[{\"title\":\"Sayings of the Century\",\"price\":8.95},{\"title\":\"Sword of Honour\",\"price\":12.99}]}}",
+       "json": "{\"store\":{\"book\":[{\"title\":\"Sayings of the Century\",\"price\":8.95}]}}",
        "jsonPath": "$.store.book[*].title"
      }
      ```
@@ -243,19 +559,253 @@ In case of error (4xx / 5xx):
      ```json
      {
        "jsonPath": "$.store.book[*].title",
-       "result": [
-         "Sayings of the Century",
-         "Sword of Honour"
-       ]
+       "result": ["Sayings of the Century"]
      }
      ```
+
+#### Text Processing Utility
+1. `POST /api/v1/utils/text/transform`
+   - Request:
+     ```json
+     { "text": "Hello World", "operation": "UPPER" }
+     ```
+   - Response:
+     ```json
+     { "result": "HELLO WORLD" }
+     ```
+2. `POST /api/v1/utils/text/matches`
+   - Request:
+     ```json
+     { "text": "a1 b22 c333", "pattern": "\\d+" }
+     ```
+   - Response:
+     ```json
+     { "matchCount": 3, "matches": ["1", "22", "333"] }
+     ```
+
+#### Batch Hashing Jobs Utility
+1. `POST /api/v1/utils/jobs/hash`
+   - Request:
+     ```json
+     { "items": ["alpha", "beta"], "algorithm": "SHA-256" }
+     ```
+   - Response:
+     ```json
+     { "jobId": "0f1c…9a", "status": "QUEUED", "attempt": 0 }
+     ```
+2. `GET /api/v1/utils/jobs/{jobId}`
+   - Response:
+     ```json
+     { "jobId": "0f1c…9a", "status": "RUNNING", "attempt": 1, "leaseExpiresAt": "2026-10-31T00:41:00Z" }
+     ```
+
+#### Audit Journal Utility
+1. `GET /api/v1/utils/audit/entries`
+   - Response:
+     ```json
+     [{ "id": "e-1", "operationType": "DATETIME_CONVERT", "status": "SUCCEEDED" }]
+     ```
+2. `POST /api/v1/utils/audit/verify`
+   - Response:
+     ```json
+     { "intact": true, "checked": 128, "firstBrokenId": null }
+     ```
+
+#### Resilience, Rate Limit & Bulkhead Surfaces
+1. `GET /api/v1/utils/resilience`
+   - Response:
+     ```json
+     { "state": "CLOSED", "failureRate": 0.0, "consecutiveFailures": 0 }
+     ```
+2. `GET /api/v1/utils/rate-limit/status`
+   - Response:
+     ```json
+     { "limit": 120, "remaining": 118, "windowSeconds": 60 }
+     ```
+3. `GET /api/v1/utils/bulkhead/status`
+   - Response:
+     ```json
+     { "maxConcurrent": 32, "inFlight": 1, "queueDepth": 0 }
+     ```
+
+#### Maintenance Scheduling Utility
+1. `GET /api/v1/utils/maintenance/passes`
+   - Response:
+     ```json
+     { "passes": [{ "pass": "JOURNAL_REAP", "lastRunAt": "2026-10-31T00:00:00Z", "nextRunAt": "2026-10-31T01:00:00Z" }] }
+     ```
+
+#### Contact Intake Utility
+1. `POST /api/v1/utils/contact/submissions`
+   - Request:
+     ```json
+     { "name": "Ada", "email": "ada@example.com", "message": "Hello", "idempotencyKey": "k-1" }
+     ```
+   - Response:
+     ```json
+     { "submissionId": "s-1", "status": "QUEUED", "attempt": 0, "maxAttempts": 3 }
+     ```
+
+### 4.3 Route × DTO × journal contract
+One row per shipped route, derived from the controller annotations and the `auditedOperations` seam — no hand-written
+route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens no journal entry". Verified by
+`bash tools/check_design_spec.sh --routes --dto`.
+
+| # | Route | Handler | Mapping | Request DTO | Response payload | Operation |
+| :-- | :---- | :------ | :------ | :---------- | :--------------- | :-------- |
+| 1 | `GET /api/v1/utils/audit/entries` | `AuditController.list` | `@GetMapping("/entries")` | `—` | `List<AuditEntry>` | `—` |
+| 2 | `GET /api/v1/utils/audit/entries/{id}` | `AuditController.find` | `@GetMapping("/entries/{id}")` | `—` | `AuditEntry` | `—` |
+| 3 | `POST /api/v1/utils/audit/entries/{id}/replay` | `AuditController.replay` | `@PostMapping("/entries/{id}/replay")` | `—` | `AuditEntry` | `—` |
+| 4 | `POST /api/v1/utils/audit/verify` | `AuditController.verify` | `@PostMapping("/verify")` | `—` | `JournalVerifyResponse` | `—` |
+| 5 | `POST /api/v1/utils/audit/reaps` | `AuditController.reap` | `@PostMapping("/reaps")` | `—` | `JournalReapResponse` | `—` |
+| 6 | `GET /api/v1/utils/audit/reaps` | `AuditController.reaps` | `@GetMapping("/reaps")` | `—` | `List<ReapRecord>` | `—` |
+| 7 | `POST /api/v1/utils/audit/entries/{id}/replay/abort` | `AuditController.abortReplay` | `@PostMapping("/entries/{id}/replay/abort")` | `AuditReplayAbortRequest` | `AuditEntry` | `—` |
+| 8 | `GET /api/v1/utils/audit/replay-aborts` | `AuditController.replayAborts` | `@GetMapping("/replay-aborts")` | `—` | `List<ReplayAbortRecord>` | `—` |
+| 9 | `GET /api/v1/utils/audit/quarantine-status` | `AuditController.quarantineStatus` | `@GetMapping("/quarantine-status")` | `—` | `QuarantineStatusResponse` | `—` |
+| 10 | `GET /api/v1/utils/bulkhead/status` | `BulkheadStatusController.status` | `@GetMapping("/bulkhead/status")` | `—` | `BulkheadStatusResponse` | `—` |
+| 11 | `POST /api/v1/utils/contact/submissions` | `ContactController.submit` | `@PostMapping` | `ContactSubmissionRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
+| 12 | `GET /api/v1/utils/contact/submissions` | `ContactController.list` | `@GetMapping` | `—` | `List<ContactSubmissionResponse>` | `—` |
+| 13 | `GET /api/v1/utils/contact/submissions/{id}` | `ContactController.get` | `@GetMapping("/{id}")` | `—` | `ContactSubmissionResponse` | `—` |
+| 14 | `POST /api/v1/utils/contact/submissions/{id}/retry` | `ContactController.retry` | `@PostMapping("/{id}/retry")` | `—` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
+| 15 | `POST /api/v1/utils/contact/submissions/{id}/redrive` | `ContactController.redrive` | `@PostMapping("/{id}/redrive")` | `—` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
+| 16 | `DELETE /api/v1/utils/contact/submissions/{id}` | `ContactController.cancel` | `@DeleteMapping("/{id}")` | `—` | `ContactSubmissionResponse` | `—` |
+| 17 | `GET /api/v1/utils/contact/submissions/quarantine-status` | `ContactController.quarantineStatus` | `@GetMapping("/quarantine-status")` | `—` | `ContactQuarantineStatusResponse` | `—` |
+| 18 | `POST /api/v1/utils/crypto/hash` | `CryptoController.hash` | `@PostMapping("/hash")` | `HashRequest` | `HashResponse` | `CRYPTO_HASH` |
+| 19 | `POST /api/v1/utils/crypto/base64` | `CryptoController.base64` | `@PostMapping("/base64")` | `Base64Request` | `Base64Response` | `CRYPTO_BASE64` |
+| 20 | `POST /api/v1/utils/crypto/base32` | `CryptoController.base32` | `@PostMapping("/base32")` | `Base32Request` | `Base32Response` | `CRYPTO_BASE32` |
+| 21 | `POST /api/v1/utils/crypto/base58` | `CryptoController.base58` | `@PostMapping("/base58")` | `Base58Request` | `Base58Response` | `CRYPTO_BASE58` |
+| 22 | `POST /api/v1/utils/crypto/hex` | `CryptoController.hex` | `@PostMapping("/hex")` | `HexRequest` | `HexResponse` | `CRYPTO_HEX` |
+| 23 | `POST /api/v1/utils/crypto/checksum` | `CryptoController.checksum` | `@PostMapping("/checksum")` | `ChecksumRequest` | `ChecksumResponse` | `CRYPTO_CHECKSUM` |
+| 24 | `POST /api/v1/utils/crypto/url` | `CryptoController.url` | `@PostMapping("/url")` | `UrlRequest` | `UrlResponse` | `CRYPTO_URL` |
+| 25 | `POST /api/v1/utils/crypto/url/parse` | `CryptoController.parseUrl` | `@PostMapping("/url/parse")` | `UrlParseRequest` | `UrlParseResponse` | `CRYPTO_URL_PARSE` |
+| 26 | `POST /api/v1/utils/crypto/jwt/decode` | `CryptoController.jwtDecode` | `@PostMapping("/jwt/decode")` | `JwtDecodeRequest` | `JwtDecodeResponse` | `CRYPTO_JWT_DECODE` |
+| 27 | `GET /api/v1/utils/crypto/uuid` | `CryptoController.uuid` | `@GetMapping("/uuid")` | `—` | `UuidResponse` | `CRYPTO_UUID` |
+| 28 | `GET /api/v1/utils/crypto/uuid/inspect` | `CryptoController.uuidInspect` | `@GetMapping("/uuid/inspect")` | `—` | `UuidInspectResponse` | `—` |
+| 29 | `POST /api/v1/utils/datetime/convert` | `DateTimeController.convert` | `@PostMapping("/convert")` | `DateTimeConvertRequest` | `DateTimeConvertResponse` | `DATETIME_CONVERT` |
+| 30 | `POST /api/v1/utils/datetime/diff` | `DateTimeController.diff` | `@PostMapping("/diff")` | `DateTimeDiffRequest` | `DateTimeDiffResponse` | `DATETIME_DIFF` |
+| 31 | `POST /api/v1/utils/datetime/shift` | `DateTimeController.shift` | `@PostMapping("/shift")` | `DateTimeShiftRequest` | `DateTimeShiftResponse` | `DATETIME_SHIFT` |
+| 32 | `POST /api/v1/utils/datetime/duration` | `DateTimeController.duration` | `@PostMapping("/duration")` | `DateTimeDurationRequest` | `DateTimeDurationResponse` | `DATETIME_DURATION` |
+| 33 | `POST /api/v1/utils/datetime/business-days` | `DateTimeController.businessDays` | `@PostMapping("/business-days")` | `DateTimeBusinessDaysRequest` | `DateTimeBusinessDaysResponse` | `DATETIME_BUSINESS_DAYS` |
+| 34 | `POST /api/v1/utils/datetime/business-days/between` | `DateTimeController.businessDaysBetween` | `@PostMapping("/business-days/between")` | `DateTimeBusinessDaysBetweenRequest` | `DateTimeBusinessDaysBetweenResponse` | `DATETIME_BUSINESS_DAYS_BETWEEN` |
+| 35 | `POST /api/v1/utils/datetime/range` | `DateTimeController.range` | `@PostMapping("/range")` | `DateTimeRangeRequest` | `DateTimeRangeResponse` | `DATETIME_RANGE` |
+| 36 | `POST /api/v1/utils/datetime/overlap` | `DateTimeController.overlap` | `@PostMapping("/overlap")` | `DateTimeOverlapRequest` | `DateTimeOverlapResponse` | `DATETIME_OVERLAP` |
+| 37 | `POST /api/v1/utils/datetime/cron/next` | `DateTimeController.cronNext` | `@PostMapping("/cron/next")` | `DateTimeCronRequest` | `DateTimeCronResponse` | `DATETIME_CRON_NEXT` |
+| 38 | `GET /api/v1/utils/datetime/current` | `DateTimeController.current` | `@GetMapping("/current")` | `—` | `CurrentTimeResponse` | `DATETIME_CURRENT` |
+| 39 | `GET /api/v1/utils/datetime/timezones` | `DateTimeController.timezones` | `@GetMapping("/timezones")` | `—` | `TimeZoneListResponse` | `—` |
+| 40 | `GET /api/v1/utils/datetime/week` | `DateTimeController.week` | `@GetMapping("/week")` | `—` | `DateTimeWeekResponse` | `—` |
+| 41 | `GET /api/v1/utils/datetime/week-date` | `DateTimeController.weekDate` | `@GetMapping("/week-date")` | `—` | `DateTimeWeekResponse` | `—` |
+| 42 | `POST /api/v1/utils/jobs/hash` | `BatchJobController.submit` | `@PostMapping("/hash")` | `BatchHashRequest` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 43 | `GET /api/v1/utils/jobs` | `BatchJobController.list` | `@GetMapping` | `—` | `List<BatchHashJobResponse>` | `—` |
+| 44 | `GET /api/v1/utils/jobs/{jobId}` | `BatchJobController.status` | `@GetMapping("/{jobId}")` | `—` | `BatchHashJobResponse` | `—` |
+| 45 | `GET /api/v1/utils/jobs/quarantine-status` | `BatchJobController.quarantineStatus` | `@GetMapping("/quarantine-status")` | `—` | `JobsQuarantineStatusResponse` | `—` |
+| 46 | `DELETE /api/v1/utils/jobs/{jobId}` | `BatchJobController.cancel` | `@DeleteMapping("/{jobId}")` | `—` | `BatchHashJobResponse` | `—` |
+| 47 | `POST /api/v1/utils/jobs/{jobId}/retry` | `BatchJobController.retry` | `@PostMapping("/{jobId}/retry")` | `—` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 48 | `POST /api/v1/utils/jobs/{jobId}/heartbeat` | `BatchJobController.heartbeat` | `@PostMapping("/{jobId}/heartbeat")` | `—` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 49 | `POST /api/v1/utils/json/format` | `JsonController.format` | `@PostMapping("/format")` | `JsonFormatRequest` | `JsonFormatResponse` | `JSON_FORMAT` |
+| 50 | `POST /api/v1/utils/json/validate` | `JsonController.validate` | `@PostMapping("/validate")` | `JsonValidateRequest` | `JsonValidateResponse` | `JSON_VALIDATE` |
+| 51 | `POST /api/v1/utils/json/query` | `JsonController.query` | `@PostMapping("/query")` | `JsonQueryRequest` | `JsonQueryResponse` | `JSON_QUERY` |
+| 52 | `POST /api/v1/utils/json/flatten` | `JsonController.flatten` | `@PostMapping("/flatten")` | `JsonFlattenRequest` | `JsonFlattenResponse` | `JSON_FLATTEN` |
+| 53 | `POST /api/v1/utils/json/unflatten` | `JsonController.unflatten` | `@PostMapping("/unflatten")` | `JsonUnflattenRequest` | `JsonUnflattenResponse` | `JSON_UNFLATTEN` |
+| 54 | `POST /api/v1/utils/json/merge-patch` | `JsonController.mergePatch` | `@PostMapping("/merge-patch")` | `JsonMergePatchRequest` | `JsonMergePatchResponse` | `JSON_MERGE_PATCH` |
+| 55 | `POST /api/v1/utils/json/patch` | `JsonController.patch` | `@PostMapping("/patch")` | `JsonPatchRequest` | `JsonPatchResponse` | `—` |
+| 56 | `POST /api/v1/utils/json/pointer` | `JsonController.pointer` | `@PostMapping("/pointer")` | `JsonPointerRequest` | `JsonPointerResponse` | `JSON_POINTER` |
+| 57 | `POST /api/v1/utils/json/to-csv` | `JsonController.toCsv` | `@PostMapping("/to-csv")` | `JsonToCsvRequest` | `JsonToCsvResponse` | `JSON_TO_CSV` |
+| 58 | `POST /api/v1/utils/json/from-csv` | `JsonController.fromCsv` | `@PostMapping("/from-csv")` | `JsonFromCsvRequest` | `JsonFromCsvResponse` | `JSON_FROM_CSV` |
+| 59 | `POST /api/v1/utils/json/csv-to-json` | `JsonController.csvToJson` | `@PostMapping("/csv-to-json")` | `JsonCsvRequest` | `JsonCsvResponse` | `JSON_CSV_TO_JSON` |
+| 60 | `POST /api/v1/utils/json/to-ndjson` | `JsonController.toNdjson` | `@PostMapping("/to-ndjson")` | `JsonToNdjsonRequest` | `JsonToNdjsonResponse` | `JSON_TO_NDJSON` |
+| 61 | `POST /api/v1/utils/json/from-ndjson` | `JsonController.fromNdjson` | `@PostMapping("/from-ndjson")` | `JsonFromNdjsonRequest` | `JsonFromNdjsonResponse` | `JSON_FROM_NDJSON` |
+| 62 | `POST /api/v1/utils/json/diff` | `JsonController.diff` | `@PostMapping("/diff")` | `JsonDiffRequest` | `JsonDiffResponse` | `JSON_DIFF` |
+| 63 | `GET /api/v1/utils/rate-limit/status` | `RateLimitStatusController.status` | `@GetMapping("/rate-limit/status")` | `—` | `RateLimitStatusResponse` | `—` |
+| 64 | `GET /api/v1/utils/resilience` | `ResilienceController.state` | `@GetMapping` | `—` | `ResilienceResponse` | `—` |
+| 65 | `POST /api/v1/utils/resilience/probe` | `ResilienceController.probe` | `@PostMapping("/probe")` | `—` | `CircuitBreaker.ProbeResult` | `—` |
+| 66 | `GET /api/v1/utils/maintenance/scheduler` | `SchedulerStatusController.schedulerStatus` | `@GetMapping("/scheduler")` | `—` | `Map<String, Object>` | `—` |
+| 67 | `GET /api/v1/utils/maintenance/passes` | `SchedulerStatusController.maintenancePasses` | `@GetMapping("/passes")` | `—` | `MaintenancePassesResponse` | `—` |
+| 68 | `POST /api/v1/utils/maintenance/passes/{pass}/reset` | `SchedulerStatusController.resetPass` | `@PostMapping("/passes/{pass}/reset")` | `PassResetRequest` | `MaintenancePassesResponse.Row` | `—` |
+| 69 | `POST /api/v1/utils/text/transform` | `TextController.transform` | `@PostMapping("/transform")` | `TextTransformRequest` | `TextTransformResponse` | `TEXT_TRANSFORM` |
+| 70 | `POST /api/v1/utils/text/normalize` | `TextController.normalize` | `@PostMapping("/normalize")` | `TextNormalizeRequest` | `TextNormalizeResponse` | `TEXT_NORMALIZE` |
+| 71 | `POST /api/v1/utils/text/replace` | `TextController.replace` | `@PostMapping("/replace")` | `TextReplaceRequest` | `TextReplaceResponse` | `TEXT_REPLACE` |
+| 72 | `POST /api/v1/utils/text/html-entities` | `TextController.htmlEntities` | `@PostMapping("/html-entities")` | `TextHtmlEntitiesRequest` | `TextHtmlEntitiesResponse` | `TEXT_HTML_ENTITIES` |
+| 73 | `POST /api/v1/utils/text/stats` | `TextController.stats` | `@PostMapping("/stats")` | `TextStatsRequest` | `TextStatsResponse` | `TEXT_STATS` |
+| 74 | `POST /api/v1/utils/text/truncate` | `TextController.truncate` | `@PostMapping("/truncate")` | `TextTruncateRequest` | `TextTruncateResponse` | `TEXT_TRUNCATE` |
+| 75 | `POST /api/v1/utils/text/word-frequency` | `TextController.wordFrequency` | `@PostMapping("/word-frequency")` | `TextWordFrequencyRequest` | `TextWordFrequencyResponse` | `TEXT_WORD_FREQUENCY` |
+| 76 | `POST /api/v1/utils/text/similarity` | `TextController.similarity` | `@PostMapping("/similarity")` | `TextSimilarityRequest` | `TextSimilarityResponse` | `TEXT_SIMILARITY` |
+| 77 | `POST /api/v1/utils/text/diff` | `TextController.diff` | `@PostMapping("/diff")` | `TextDiffRequest` | `TextDiffResponse` | `TEXT_DIFF` |
+| 78 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
+| 79 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
+| 80 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
+
+### 4.4 Journalled operation catalogue
+Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
+explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --ops`.
+
+| OperationType | Deterministic | Emitting route(s) |
+| :------------ | :------------ | :---------------- |
+| `DATETIME_CONVERT` | true | `POST /api/v1/utils/datetime/convert` |
+| `DATETIME_DIFF` | true | `POST /api/v1/utils/datetime/diff` |
+| `DATETIME_SHIFT` | true | `POST /api/v1/utils/datetime/shift` |
+| `DATETIME_DURATION` | true | `POST /api/v1/utils/datetime/duration` |
+| `DATETIME_BUSINESS_DAYS` | true | `POST /api/v1/utils/datetime/business-days` |
+| `DATETIME_BUSINESS_DAYS_BETWEEN` | true | `POST /api/v1/utils/datetime/business-days/between` |
+| `DATETIME_RANGE` | true | `POST /api/v1/utils/datetime/range` |
+| `DATETIME_OVERLAP` | true | `POST /api/v1/utils/datetime/overlap` |
+| `DATETIME_CRON_NEXT` | true | `POST /api/v1/utils/datetime/cron/next` |
+| `DATETIME_CURRENT` | false | `GET /api/v1/utils/datetime/current` |
+| `CRYPTO_HASH` | true | `POST /api/v1/utils/crypto/hash` |
+| `CRYPTO_BASE64` | true | `POST /api/v1/utils/crypto/base64` |
+| `CRYPTO_BASE32` | true | `POST /api/v1/utils/crypto/base32` |
+| `CRYPTO_BASE58` | true | `POST /api/v1/utils/crypto/base58` |
+| `CRYPTO_HEX` | true | `POST /api/v1/utils/crypto/hex` |
+| `CRYPTO_CHECKSUM` | true | `POST /api/v1/utils/crypto/checksum` |
+| `CRYPTO_URL` | true | `POST /api/v1/utils/crypto/url` |
+| `CRYPTO_URL_PARSE` | true | `POST /api/v1/utils/crypto/url/parse` |
+| `CRYPTO_JWT_DECODE` | true | `POST /api/v1/utils/crypto/jwt/decode` |
+| `CRYPTO_UUID` | false | `GET /api/v1/utils/crypto/uuid` |
+| `JSON_FORMAT` | true | `POST /api/v1/utils/json/format` |
+| `JSON_VALIDATE` | true | `POST /api/v1/utils/json/validate` |
+| `JSON_QUERY` | true | `POST /api/v1/utils/json/query` |
+| `JSON_QUERY_FALLBACK` | false | same route as `JSON_QUERY` (stale-answer branch of `POST /api/v1/utils/json/query`) |
+| `JSON_FLATTEN` | true | `POST /api/v1/utils/json/flatten` |
+| `JSON_UNFLATTEN` | true | `POST /api/v1/utils/json/unflatten` |
+| `JSON_MERGE_PATCH` | true | `POST /api/v1/utils/json/merge-patch` |
+| `JSON_TO_CSV` | true | `POST /api/v1/utils/json/to-csv` |
+| `JSON_FROM_CSV` | true | `POST /api/v1/utils/json/from-csv` |
+| `JSON_CSV_TO_JSON` | true | `POST /api/v1/utils/json/csv-to-json` |
+| `JSON_TO_NDJSON` | true | `POST /api/v1/utils/json/to-ndjson` |
+| `JSON_FROM_NDJSON` | true | `POST /api/v1/utils/json/from-ndjson` |
+| `JSON_DIFF` | true | `POST /api/v1/utils/json/diff` |
+| `JSON_POINTER` | true | `POST /api/v1/utils/json/pointer` |
+| `TEXT_TRANSFORM` | true | `POST /api/v1/utils/text/transform` |
+| `TEXT_STATS` | true | `POST /api/v1/utils/text/stats` |
+| `TEXT_REPLACE` | true | `POST /api/v1/utils/text/replace` |
+| `TEXT_NORMALIZE` | true | `POST /api/v1/utils/text/normalize` |
+| `TEXT_HTML_ENTITIES` | true | `POST /api/v1/utils/text/html-entities` |
+| `TEXT_TRUNCATE` | true | `POST /api/v1/utils/text/truncate` |
+| `TEXT_WORD_FREQUENCY` | true | `POST /api/v1/utils/text/word-frequency` |
+| `TEXT_SIMILARITY` | true | `POST /api/v1/utils/text/similarity` |
+| `TEXT_DIFF` | true | `POST /api/v1/utils/text/diff` |
+| `TEXT_REGEX_MATCHES` | true | `POST /api/v1/utils/text/matches` |
+| `TEXT_WRAP` | true | `POST /api/v1/utils/text/wrap` |
+| `TEXT_LINES` | true | `POST /api/v1/utils/text/lines` |
+| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/hash` |
+| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/retry` |
+| `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/heartbeat` |
+| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions` |
+| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions/{id}/retry` |
+| `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions/{id}/redrive` |
 
 ---
 
 ## 5. Error Handling & Validation
 - Jakarta Validation annotations (`@NotBlank`, `@NotNull`, `@Min`, `@Max`, `@Pattern`).
 - MethodArgumentNotValidException caught by `@RestControllerAdvice` returning field errors.
-- Business exception handling for invalid timezones (`ZoneRulesException`), unsupported algorithms (`NoSuchAlgorithmException`), corrupted Base64 (`IllegalArgumentException`), and JSON syntax errors (`JsonProcessingException`).
+- Business exception handling for invalid timezones (`ZoneRulesException`), unsupported algorithms (`NoSuchAlgorithmException`), corrupted Base64/PEM input (`IllegalArgumentException`), and JSON syntax errors (`JsonProcessingException`).
+- Journal and job/contact conflicts surface as `409` (`ReapConflictException`, `ReplayConflictException`,
+  `PassResetConflictException`, `IdempotencyConflictException`, `JobRetryConflictException`,
+  `ContactTransitionConflictException`); `404` for `AuditEntryNotFoundException`, `JobNotFoundException`,
+  `ContactSubmissionNotFoundException`.
+- `429` carries the rate-limit envelope (`RateLimitHeaders`, `ContactQuotaExceededException`,
+  `JobQuotaExceededException`); `503` is returned by an open circuit (`CircuitBreakerOpenException`) and by a full
+  jobs/contact queue (`JobQueueFullException`, `ContactQueueFullException`).
 
 ---
 
@@ -268,5 +818,8 @@ In case of error (4xx / 5xx):
   - `DateTimeControllerTest`: HTTP endpoint testing with JSON payloads and error cases.
   - `CryptoControllerTest`: HTTP endpoint testing for hashing and UUID generation.
   - `JsonControllerTest`: HTTP endpoint testing for formatting, validation, and JSONPath extraction.
+- Cross-checks:
+  - `tools/check_design_spec.sh --all`: this document against `src/main` (packages, files, routes, DTOs, operations).
+  - `tools/check_discovery_report.sh`: the discovery report's evidence blocks.
 - End-to-end verification:
   - Application startup check and curl tests against running server.
