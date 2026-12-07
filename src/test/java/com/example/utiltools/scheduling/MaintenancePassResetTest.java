@@ -314,6 +314,96 @@ final class MaintenancePassResetTest {
     }
 
     @Test
+    @DisplayName("detaching the wedged attempt of an OPEN pass lets the fenced reset and the next tick through")
+    void shouldResetQuarantinedPassAfterDetach() throws Exception {
+        MaintenanceSchedulingProperties timing =
+                new MaintenanceSchedulingProperties(8, "maintenance-", 5, 3, 1, 60_000L, 10_000L, 120L);
+        MaintenancePassGuard timedGuard = new MaintenancePassGuard(timing, clock);
+        MockMvc timed = buildMockMvc(new SchedulerStatusController(taskScheduler, timing, timedGuard));
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            failOnce(timedGuard, PASS);
+            failOnce(timedGuard, PASS);
+            try {
+                timedGuard.run(PASS, () -> {
+                    while (true) {
+                        try {
+                            release.await();
+                            return;
+                        } catch (InterruptedException ignored) {
+                            // a body that ignores interruption stays alive past the deadline
+                        }
+                    }
+                });
+            } catch (PassTimeoutException expected) {
+                // the deadline fired and the attempt was recorded as abandoned
+            }
+
+            MaintenancePassGuard.PassSnapshot abandoned = row(timedGuard, PASS);
+            assertThat(abandoned.state()).isEqualTo(CircuitState.OPEN);
+            assertThat(abandoned.consecutiveFailures()).isEqualTo(3);
+            assertThat(abandoned.overrunning()).isTrue();
+            String token = abandoned.abandonedAttemptId();
+            assertThat(token).isNotNull();
+
+            // the operator fences off the wedged attempt: only the guard telemetry moves
+            timed.perform(post("/api/v1/utils/maintenance/passes/" + PASS.name() + "/detach")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttemptId\":\"" + token + "\","
+                                    + "\"reason\":\"wedged reaper body\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.pass").value(PASS.name()))
+                    .andExpect(jsonPath("$.data.abandonedAttemptId").doesNotExist())
+                    .andExpect(jsonPath("$.data.overrunning").value(false))
+                    .andExpect(jsonPath("$.data.detaches").value(1))
+                    .andExpect(jsonPath("$.data.state").value(CircuitState.OPEN.name()))
+                    .andExpect(jsonPath("$.data.failed").value(3));
+
+            MaintenancePassGuard.PassSnapshot detached = row(timedGuard, PASS);
+            assertThat(detached.state()).isEqualTo(CircuitState.OPEN);
+            assertThat(detached.consecutiveFailures()).isEqualTo(3);
+            assertThat(detached.failed()).isEqualTo(3L);
+            assertThat(detached.lastDetachAt()).isEqualTo(START);
+            assertThat(timedGuard.liveAttemptThreads())
+                    .as("detach released the wedged attempt's slot exactly once")
+                    .isZero();
+            int auditBefore = timedGuard.auditSize();
+
+            // the OPEN pass now accepts the fenced reset even though the detached thread is alive
+            timed.perform(post("/api/v1/utils/maintenance/passes/" + PASS.name() + "/reset")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedState\":\"OPEN\",\"expectedConsecutiveFailures\":3}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.state").value(CircuitState.CLOSED.name()))
+                    .andExpect(jsonPath("$.data.consecutiveFailures").value(0))
+                    .andExpect(jsonPath("$.data.resets").value(1))
+                    .andExpect(jsonPath("$.data.failed").value(3))
+                    .andExpect(jsonPath("$.data.detaches").value(1));
+            assertThat(timedGuard.auditSize()).isEqualTo(auditBefore + 1);
+            assertThat(timedGuard.recentTransitions(1).get(0).trigger())
+                    .isEqualTo(CircuitTrigger.OPERATOR_RESET);
+
+            // and the next tick executes its body
+            AtomicBoolean bodyRan = new AtomicBoolean();
+            timedGuard.run(PASS, () -> bodyRan.set(true));
+            assertThat(bodyRan).isTrue();
+            assertThat(row(timedGuard, PASS).succeeded()).isEqualTo(1L);
+        } finally {
+            release.countDown();
+        }
+
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (timedGuard.liveAttemptThreads() > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(20L);
+        }
+        // the detached thread's exit neither double-decrements nor disturbs the new attempt
+        assertThat(timedGuard.liveAttemptThreads()).isZero();
+        assertThat(row(timedGuard, PASS).succeeded()).isEqualTo(1L);
+        assertThat(row(timedGuard, PASS).abandonedAttemptId()).isNull();
+        assertThat(row(timedGuard, PASS).state()).isEqualTo(CircuitState.CLOSED);
+    }
+
+    @Test
     @DisplayName("POST /passes/{pass}/reset returns 200 and the updated pass row on success")
     void shouldReturnUpdatedPassRowOnReset() throws Exception {
         quarantineThreeTimes(guard, PASS);
