@@ -2,6 +2,7 @@ package com.example.utiltools.contact;
 
 import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.service.AuditJournalService;
+import com.example.utiltools.common.RequestContext;
 import com.example.utiltools.ratelimit.ClientKeyResolver;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -75,6 +76,12 @@ import java.util.HexFormat;
  *   <li>INV-C6: the registry is bounded: terminal rows older than {@code retentionSeconds} are
  *       evicted by the periodic cleanup sweep and {@code maxRetainedSubmissions} caps the live
  *       rows, so a form flood cannot grow memory without bound.</li>
+ *   <li>INV-C10: every {@code CONTACT_SUBMIT} entry carries the request id captured on the
+ *       caller thread when its attempt was admitted ({@link RequestContext#get()} under the
+ *       registry lock), or {@link #AUTO_RETRY_REQUEST_ID} for a scanner-admitted attempt; the id
+ *       is installed on the worker thread around {@code dispatch} and cleared afterwards, so a
+ *       reused pool thread never carries another attempt's id, and a closed entry never changes
+ *       the id it was opened with (REQ-01..REQ-04 of UTILTOOLS-170).</li>
  * </ul>
  */
 @Service
@@ -101,6 +108,14 @@ public class ContactSubmissionService {
      *  {@code DEAD_LETTERED}: it closes the attempt's {@code CONTACT_SUBMIT} entry exactly
      *  once (INV-C2), distinct from the bounded row error the attempt already carries. */
     public static final String CONTACT_DEAD_LETTERED = "CONTACT_DEAD_LETTERED";
+
+    /**
+     * REQ-03 (this task): the one fixed, bounded request id every scanner-admitted attempt and
+     * every scanner-side rejection is journaled under. The automatic-retry scanner runs on a
+     * scheduling thread that carries no caller request, so it must never inherit whatever
+     * ambient {@link RequestContext} that thread happens to hold.
+     */
+    public static final String AUTO_RETRY_REQUEST_ID = "contact-auto-retry";
 
     static final int MAX_ERROR_TEXT = 200;
     public static final int DEFAULT_LIST_LIMIT = 20;
@@ -404,6 +419,9 @@ public class ContactSubmissionService {
             try {
                 // REQ-02 / REQ-04: the row is charged before it can be dispatched, so the release
                 // on its terminal transition is exactly one slot.
+                // REQ-01 (this task): the caller's request id is captured with the row, before the
+                // attempt is handed to the executor, so a pooled worker can never mislabel it.
+                submission.attemptRequestIds.put(1, RequestContext.get());
                 submission.charged = true;
                 admitAttemptLocked(submission, 1);
                 enqueueLocked(submission.submissionId, 1, resolvedClient);
@@ -531,6 +549,9 @@ public class ContactSubmissionService {
                         "has exhausted its " + submission.maxAttempts + " attempts");
             }
             int nextAttempt = submission.attempt + 1;
+            // REQ-01 (this task): the retrying caller's request id is captured here, under the
+            // lock, before the attempt is handed to the executor.
+            String requestId = RequestContext.get();
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;
             Instant previousStartedAt = submission.startedAt;
@@ -555,13 +576,14 @@ public class ContactSubmissionService {
                 // REQ-05: clear the pending automatic-retry schedule before admission so a due scan
                 // cannot double-admit the same generation.
                 submission.nextRetryAt = null;
+                submission.attemptRequestIds.put(nextAttempt, requestId);
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
             } catch (RuntimeException e) {
                 if (!reserved) {
                     // A gate-refused retry mutates no row and no counter (INV-CQ1); the attempt is
                     // still audited and closed once with the code its gate carries (REQ-04).
-                    journalRejectedAdmission(submission, nextAttempt, e);
+                    journalRejectedAdmission(submission, nextAttempt, requestId, e);
                     throw e;
                 }
                 // REQ-05: roll the re-queue back to the exact pre-admission snapshot — the row,
@@ -631,6 +653,9 @@ public class ContactSubmissionService {
             Instant previousNextRetryAt = submission.nextRetryAt;
             int previousRedrives = submission.redrives;
             int nextAttempt = previousAttempt + 1;
+            // REQ-01 (this task): the redriving caller's request id is captured here, under the
+            // lock, before the attempt is handed to the executor.
+            String requestId = RequestContext.get();
             boolean reserved = false;
             try {
                 // REQ-02 / REQ-04: the gate runs inside the try, so a refused redrive is journaled
@@ -651,6 +676,7 @@ public class ContactSubmissionService {
                 submission.lastHeartbeatAt = null;
                 submission.executionLeaseExpiresAt = null;
                 submission.nextRetryAt = null;
+                submission.attemptRequestIds.put(nextAttempt, requestId);
                 admitAttemptLocked(submission, nextAttempt);
                 submission.redrives = previousRedrives + 1;
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
@@ -658,7 +684,7 @@ public class ContactSubmissionService {
                 if (!reserved) {
                     // A gate-refused redrive mutates no row and no counter (INV-CQ1); the attempt
                     // is still audited and closed once with the code its gate carries (REQ-04).
-                    journalRejectedAdmission(submission, nextAttempt, e);
+                    journalRejectedAdmission(submission, nextAttempt, requestId, e);
                     throw e;
                 }
                 // REQ-05: close the entry this redrive just opened, then restore the exact
@@ -982,12 +1008,15 @@ public class ContactSubmissionService {
                 submission.lastHeartbeatAt = null;
                 submission.executionLeaseExpiresAt = null;
                 submission.nextRetryAt = null;
+                // REQ-03 (this task): a scanner-admitted attempt is journaled under the fixed
+                // auto-retry marker — the scanner thread's ambient context is never inherited.
+                submission.attemptRequestIds.put(nextAttempt, AUTO_RETRY_REQUEST_ID);
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
             } catch (RuntimeException e) {
                 if (!reserved) {
                     // REQ-04: nothing was mutated, so only the refused attempt itself is recorded.
-                    journalRejectedAdmission(submission, nextAttempt, e);
+                    journalRejectedAdmission(submission, nextAttempt, AUTO_RETRY_REQUEST_ID, e);
                     throw e;
                 }
                 // REQ-04: roll the re-queue back to the exact pre-admission FAILED shape and
@@ -1077,6 +1106,7 @@ public class ContactSubmissionService {
      */
     private void runAttempt(String submissionId, int generation) {
         Thread self = Thread.currentThread();
+        String attemptRequestId;
         synchronized (registryLock) {
             MutableSubmission submission = submissions.get(submissionId);
             if (submission == null || submission.attempt != generation
@@ -1089,6 +1119,16 @@ public class ContactSubmissionService {
             submission.dispatchStarted = true;
             // REQ-01: the reaper addresses exactly this generation's worker through this handle.
             submission.dispatchWorker = new DispatchWorker(self, generation);
+            // REQ-02 (this task): the request id is read from the row, never from whatever the
+            // pooled thread happens to carry, so no attempt can inherit another request's id.
+            attemptRequestId = submission.attemptRequestIds.get(generation);
+        }
+        // REQ-02 (this task): install this attempt's id on the executing thread for the whole
+        // dispatch, then remove it in the finally so a reused pool thread starts clean.
+        if (attemptRequestId == null) {
+            RequestContext.clear();
+        } else {
+            RequestContext.set(attemptRequestId);
         }
         boolean success;
         String boundedError;
@@ -1115,6 +1155,8 @@ public class ContactSubmissionService {
                 boundedError = CONTACT_DISPATCH_FAILED;
             }
         } finally {
+            // REQ-02 (this task): the request id never outlives the attempt on a pooled thread.
+            RequestContext.clear();
             // INV-C7: only clear a handle that still names this thread *and* this generation.
             synchronized (registryLock) {
                 MutableSubmission submission = submissions.get(submissionId);
@@ -1496,11 +1538,14 @@ public class ContactSubmissionService {
         if (audit == null) {
             return null;
         }
+        // REQ-02 (this task): the attempt's request id is the one captured on the caller thread
+        // when the attempt was admitted; the synthetic id is a fallback for rows admitted with no
+        // caller request id at all.
+        String attemptRequestId = submission.attemptRequestIds.get(generation);
+        String requestId = attemptRequestId != null ? attemptRequestId
+                : submission.submissionId + ":attempt-" + generation;
         try {
-            return audit.begin(OperationType.CONTACT_SUBMIT,
-                    ContactAuditDescriptor.of(submission.submissionId, generation, submission.name,
-                            submission.messageLength, submission.idempotencyKey),
-                    submission.submissionId + ":attempt-" + generation).id();
+            return openQuietly(audit, submission, generation, requestId);
         } catch (RuntimeException e) {
             log.debug("CONTACT_SUBMIT audit begin failed for submission {} attempt {}: {}",
                     submission.submissionId, generation, e.toString());
@@ -1508,10 +1553,26 @@ public class ContactSubmissionService {
         }
     }
 
+    /**
+     * The single {@code audit.begin} seam every {@code CONTACT_SUBMIT} row goes through: both
+     * admission ({@link #beginQuietly}) and a gate-refused attempt ({@link
+     * #journalRejectedAdmission}) open their entry here, so one attempt can never be journaled
+     * under two different request ids. Runs best effort; the caller supplies the request id.
+     */
+    private String openQuietly(AuditJournalService audit, MutableSubmission submission,
+            int generation, String requestId) {
+        return audit.begin(OperationType.CONTACT_SUBMIT,
+                ContactAuditDescriptor.of(submission.submissionId, generation, submission.name,
+                        submission.messageLength, submission.idempotencyKey),
+                requestId).id();
+    }
+
     /** Closes the attempt's entry as SUCCEEDED; a missing or already-terminal entry is ignored. */
     private void succeedQuietly(MutableSubmission submission, int generation) {
         AuditJournalService audit = this.journal;
         String entryId = submission.auditEntryIds.remove(generation);
+        // REQ-04 (this task): the captured request id has the same lifetime as the entry id.
+        submission.attemptRequestIds.remove(generation);
         if (audit == null || entryId == null) {
             return;
         }
@@ -1530,6 +1591,8 @@ public class ContactSubmissionService {
     private void failQuietly(MutableSubmission submission, int generation, String error) {
         AuditJournalService audit = this.journal;
         String entryId = submission.auditEntryIds.remove(generation);
+        // REQ-04 (this task): the captured request id has the same lifetime as the entry id.
+        submission.attemptRequestIds.remove(generation);
         if (audit == null || entryId == null) {
             return;
         }
@@ -1547,13 +1610,22 @@ public class ContactSubmissionService {
      * its gate carries. No {@code PENDING} entry is ever left behind (INV-C2).
      */
     private void journalRejectedAdmission(MutableSubmission submission, int generation,
-            RuntimeException cause) {
-        String entryId = beginQuietly(submission, generation);
-        if (entryId == null) {
+            String requestId, RuntimeException cause) {
+        AuditJournalService audit = this.journal;
+        if (audit == null) {
+            return;
+        }
+        String entryId;
+        try {
+            entryId = openQuietly(audit, submission, generation, requestId != null ? requestId
+                    : submission.submissionId + ":attempt-" + generation);
+        } catch (RuntimeException e) {
+            log.debug("CONTACT_SUBMIT audit begin failed for submission {} attempt {}: {}",
+                    submission.submissionId, generation, e.toString());
             return;
         }
         try {
-            journal.fail(entryId, admissionErrorCode(cause, CONTACT_DISPATCH_FAILED));
+            audit.fail(entryId, admissionErrorCode(cause, CONTACT_DISPATCH_FAILED));
         } catch (RuntimeException e) {
             log.debug("CONTACT_SUBMIT audit fail failed for submission {} attempt {}: {}",
                     submission.submissionId, generation, e.toString());
@@ -1663,6 +1735,13 @@ public class ContactSubmissionService {
          *  redrive is *admitted*, under {@link #registryLock}. */
         int redrives;
         final Map<Integer, String> auditEntryIds = new HashMap<>();
+        /**
+         * REQ-01 (this task): generation -> the request id captured on the caller thread when
+         * that attempt was admitted. Same bounded, per-row lifetime as {@link #auditEntryIds}
+         * (one entry per live attempt, removed when the attempt's journal entry closes), so a
+         * reused pool thread can never stamp a stale id and nothing grows across attempts.
+         */
+        final Map<Integer, String> attemptRequestIds = new HashMap<>();
         // Per-attempt execution-start fence (REQ-03): read and written only under
         // registryLock — set by the worker immediately before ContactDispatcher.dispatch
         // and checked by cancel, so cancellation and worker start race to exactly one
