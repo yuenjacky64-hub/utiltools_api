@@ -18,6 +18,7 @@ import com.example.utiltools.crypto.controller.CryptoController;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -1968,5 +1969,127 @@ class CryptoControllerTest {
                 .toList();
         assertThat(after).hasSize(before.size() + 1);
         assertThat(after).extracting(AuditEntry::id).contains(entry.id());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v5 - should answer 200 with the RFC 9562 vector")
+    void uuidV5ShouldReturnRfc9562Vector() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"www.example.com"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value("2ed6657d-e927-568b-95e1-2665a8aea6a2"))
+                .andExpect(jsonPath("$.data.compact").value("2ed6657de927568b95e12665a8aea6a2"))
+                .andExpect(jsonPath("$.data.version").value("V5"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v5 - should derive the RFC 9562 vector, journal and replay VERIFIED")
+    void uuidV5ShouldJournalAndReplayVerified() throws Exception {
+        int before = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .count();
+
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"www.example.com"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value("2ed6657d-e927-568b-95e1-2665a8aea6a2"))
+                .andExpect(jsonPath("$.data.compact").value("2ed6657de927568b95e12665a8aea6a2"))
+                .andExpect(jsonPath("$.data.version").value("V5"));
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .toList();
+        assertThat(entries).hasSize(before + 1);
+
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.request().path("namespace").asText())
+                .isEqualTo("6ba7b810-9dad-11d1-80b4-00c04fd430c8");
+        assertThat(entry.request().path("name").asText()).isEqualTo("www.example.com");
+
+        assertThat(OperationType.CRYPTO_UUID_V5.isDeterministic()).isTrue();
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> storedRequest = objectMapper.convertValue(entry.request(), Map.class);
+        UuidV5Response replayed = (UuidV5Response) auditedOperations.replayInvoke(
+                OperationType.CRYPTO_UUID_V5, storedRequest);
+
+        // replay re-derives from the journalled request, so the pair is byte-identical to the live answer
+        assertThat(replayed.canonical()).isEqualTo("2ed6657d-e927-568b-95e1-2665a8aea6a2");
+        assertThat(replayed.compact()).isEqualTo("2ed6657de927568b95e12665a8aea6a2");
+        assertThat(replayed.version()).isEqualTo("V5");
+
+        // the audit endpoint replay must answer VERIFIED with the identical pair
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        JsonNode replayedResult = objectMapper.readTree(replayBody).path("data").path("result");
+        assertThat(replayedResult.path("canonical").asText())
+                .isEqualTo("2ed6657d-e927-568b-95e1-2665a8aea6a2");
+        assertThat(replayedResult.path("compact").asText())
+                .isEqualTo("2ed6657de927568b95e12665a8aea6a2");
+        assertThat(replayedResult.path("version").asText()).isEqualTo("V5");
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v5 - should answer 400 for malformed namespace and blank or oversized name")
+    void uuidV5ShouldRejectInvalidInputWith400() throws Exception {
+        int beforeSucceeded = (int) journal.list(200, JournalState.SUCCEEDED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .count();
+
+        // malformed namespace -> service guard, BAD_REQUEST
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"not-a-uuid","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        // blank namespace and blank name -> Bean Validation, VALIDATION_ERROR
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"   ","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"  "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // name over the 8192-character bound -> VALIDATION_ERROR
+        String oversized = "{\"namespace\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"name\":\""
+                + "a".repeat(8193) + "\"}";
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversized))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // none of the rejected calls may leave a SUCCEEDED CRYPTO_UUID_V5 entry behind
+        int afterSucceeded = (int) journal.list(200, JournalState.SUCCEEDED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .count();
+        assertThat(afterSucceeded).isEqualTo(beforeSucceeded);
     }
 }

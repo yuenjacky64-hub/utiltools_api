@@ -25,6 +25,8 @@ import com.example.utiltools.crypto.dto.UrlRequest;
 import com.example.utiltools.crypto.dto.UrlResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV5Request;
+import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -1676,5 +1678,84 @@ class CryptoServiceTest {
                 new HmacVerifyRequest("SHA-256", HMAC_RFC4231_CONTENT, HMAC_RFC4231_SECRET, "   ")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("signature");
+    }
+
+    private static final String UUID_V5_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+
+    @Test
+    @DisplayName("generateUuidV5 - should match the RFC 9562 DNS-namespace vector")
+    void uuidV5ShouldMatchRfc9562DnsVector() {
+        UuidV5Response result = cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "www.example.com"));
+
+        assertThat(result.canonical()).isEqualTo("2ed6657d-e927-568b-95e1-2665a8aea6a2");
+        assertThat(result.compact()).isEqualTo("2ed6657de927568b95e12665a8aea6a2");
+        assertThat(result.version()).isEqualTo("V5");
+    }
+
+    @Test
+    @DisplayName("generateUuidV5 - should be deterministic and carry version 5 plus RFC 4122 variant bits")
+    void uuidV5ShouldBeDeterministicAndSensitiveToNameAndNamespace() {
+        UuidV5Request request = new UuidV5Request(UUID_V5_NAMESPACE_DNS, "www.example.com");
+        UuidV5Response first = cryptoService.generateUuidV5(request);
+        UuidV5Response second = cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "www.example.com"));
+
+        assertThat(second).isEqualTo(first);
+        assertThat(first.canonical()).hasSize(36);
+        assertThat(first.compact()).hasSize(32).isEqualTo(first.canonical().replace("-", ""));
+        // version nibble and variant nibble read straight out of the canonical form
+        assertThat(first.canonical().charAt(14)).isEqualTo('5');
+        assertThat(first.canonical().charAt(19)).isIn('8', '9', 'a', 'b');
+    }
+
+    @Test
+    @DisplayName("generateUuidV5 - should accept compact and upper-case namespaces but change on new name")
+    void uuidV5ShouldAcceptCompactAndUpperCaseNamespace() {
+        UuidV5Response canonical = cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "www.example.com"));
+        UuidV5Response compactNamespace = cryptoService.generateUuidV5(
+                new UuidV5Request("6ba7b8109dad11d180b400c04fd430c8", "www.example.com"));
+        UuidV5Response upperNamespace = cryptoService.generateUuidV5(
+                new UuidV5Request("6BA7B810-9DAD-11D1-80B4-00C04FD430C8", "www.example.com"));
+        UuidV5Response trimmedNamespace = cryptoService.generateUuidV5(
+                new UuidV5Request("  " + UUID_V5_NAMESPACE_DNS + "  ", "www.example.com"));
+        UuidV5Response changedName = cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "www.example.org"));
+        UuidV5Response changedNamespace = cryptoService.generateUuidV5(
+                new UuidV5Request("6ba7b811-9dad-11d1-80b4-00c04fd430c8", "www.example.com"));
+
+        assertThat(compactNamespace).isEqualTo(canonical);
+        assertThat(upperNamespace).isEqualTo(canonical);
+        assertThat(trimmedNamespace).isEqualTo(canonical);
+        assertThat(changedName.canonical()).isNotEqualTo(canonical.canonical());
+        assertThat(changedNamespace.canonical()).isNotEqualTo(canonical.canonical());
+        // the name bytes are hashed as received: whitespace is significant, not trimmed
+        assertThat(cryptoService.generateUuidV5(new UuidV5Request(UUID_V5_NAMESPACE_DNS, " www.example.com"))
+                .canonical()).isNotEqualTo(canonical.canonical());
+    }
+
+    @Test
+    @DisplayName("generateUuidV5 - should reject malformed namespace, blank name and overlong name")
+    void uuidV5ShouldRejectMalformedNamespaceBlankAndOverlongName() {
+        assertThatThrownBy(() -> cryptoService.generateUuidV5(
+                new UuidV5Request("not-a-uuid", "www.example.com")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("namespace");
+        assertThatThrownBy(() -> cryptoService.generateUuidV5(
+                new UuidV5Request("6ba7b810-9dad-11d1-80b4-00c04fd430c", "www.example.com")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("namespace");
+        assertThatThrownBy(() -> cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "   ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("name");
+        assertThatThrownBy(() -> cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "a".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("8192");
+        // exactly 8192 characters is inside the bound
+        assertThat(cryptoService.generateUuidV5(
+                new UuidV5Request(UUID_V5_NAMESPACE_DNS, "a".repeat(8192))).version()).isEqualTo("V5");
     }
 }
