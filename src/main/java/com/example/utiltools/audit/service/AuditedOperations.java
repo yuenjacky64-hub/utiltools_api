@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.Pbkdf2Request;
+import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlRequest;
@@ -200,6 +202,16 @@ public class AuditedOperations {
     // result: the entry stores both so a replay can re-run the same verification and compare the verdict.
     public HmacVerifyResponse hmacVerify(HmacVerifyRequest request) {
         return record(OperationType.CRYPTO_HMAC_VERIFY, request, () -> cryptoService.hmacVerify(request));
+    }
+
+    /**
+     * PBKDF2 key derivation. The request object is journalled as-is, so the existing {@code password}
+     * redaction in {@code AuditJournalService.SENSITIVE_FIELDS} hides the password from the served entry
+     * while the retained original request still lets replay re-derive the key (see
+     * {@link #replayInvoke(OperationType, Object)}).
+     */
+    public Pbkdf2Response pbkdf2(Pbkdf2Request request) {
+        return record(OperationType.CRYPTO_PBKDF2, request, () -> cryptoService.pbkdf2(request));
     }
 
     public Base64Response base64(Base64Request request) {
@@ -395,6 +407,9 @@ public class AuditedOperations {
             case DATETIME_CURRENT -> dateTimeService.getCurrentTime(timeZoneOf(request));
             case CRYPTO_HASH -> cryptoService.hash((HashRequest) request);
             case CRYPTO_HMAC_VERIFY -> cryptoService.hmacVerify((HmacVerifyRequest) request);
+            // PBKDF2 is deterministic: replay re-derives the key from the retained request instead of
+            // trusting the stored result, so a successful entry replays as VERIFIED.
+            case CRYPTO_PBKDF2 -> cryptoService.pbkdf2((Pbkdf2Request) request);
             case CRYPTO_BASE64 -> cryptoService.base64((Base64Request) request);
             case CRYPTO_BASE32 -> cryptoService.base32((Base32Request) request);
             case CRYPTO_BASE58 -> cryptoService.base58((Base58Request) request);

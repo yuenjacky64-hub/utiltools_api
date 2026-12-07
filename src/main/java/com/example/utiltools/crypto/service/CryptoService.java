@@ -18,6 +18,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.Pbkdf2Request;
+import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.dto.UuidV5Request;
@@ -34,6 +36,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.Mac;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
@@ -112,6 +116,15 @@ public class CryptoService {
     // Mirrors @Size(max = 128) on HmacVerifyRequest.signature: an HMAC-SHA512 signature is 64 bytes, i.e.
     // 128 hex characters, so a longer string cannot be a signature for any supported algorithm.
     private static final int HMAC_SIGNATURE_MAX_LENGTH = 128;
+
+    /** PBKDF2 bounds, mirrored by {@code Pbkdf2Request}: password/salt chars, iterations and key bytes. */
+    private static final int PBKDF2_MAX_SECRET_LENGTH = CRYPTO_MAX_CONTENT_LENGTH;
+    private static final int PBKDF2_MIN_ITERATIONS = 1;
+    private static final int PBKDF2_MAX_ITERATIONS = 1000000;
+    private static final int PBKDF2_MIN_KEY_LENGTH = 16;
+    private static final int PBKDF2_MAX_KEY_LENGTH = 128;
+    private static final String PBKDF2_SHA256 = "SHA-256";
+    private static final String PBKDF2_SHA512 = "SHA-512";
 
     private static final String UUID_VERSION_V4 = "V4";
     private static final String UUID_VERSION_V7 = "V7";
@@ -254,6 +267,75 @@ public class CryptoService {
             return HEX_FORMAT.parseHex(trimmed);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid signature: must be an even-length hexadecimal string", e);
+        }
+    }
+
+    /**
+     * Derives a key from a password with PBKDF2-HMAC-SHA256 or PBKDF2-HMAC-SHA512.
+     *
+     * <p>Every bound the HTTP layer enforces is re-checked here — in the same order and with the same
+     * messages — so a direct (non-HTTP) caller cannot bypass validation, and all of them run before a
+     * {@link SecretKeyFactory} or a {@link PBEKeySpec} exists. {@code algorithm} is optional and
+     * case-insensitive: absent or blank means {@code SHA-256}. The salt contributes its UTF-8 bytes, which
+     * keeps Unicode salts stable; the password is copied into a {@code char[]} that is zeroed (and the
+     * spec's own copy cleared) once the derivation finishes, so the password does not linger on the heap.
+     * The result is the lowercase hex key plus the effective JCE transform, so a caller that omitted the
+     * PRF still sees which one was used.
+     *
+     * @param request password, salt, iterations, key length in bytes and the optional PRF
+     * @return the lowercase hex derived key, the effective {@code PBKDF2WithHmacSHA*} name and the echoes
+     */
+    public Pbkdf2Response pbkdf2(Pbkdf2Request request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        if (request.password() == null || request.password().isBlank()) {
+            throw new IllegalArgumentException("password is required");
+        }
+        if (request.salt() == null || request.salt().isBlank()) {
+            throw new IllegalArgumentException("salt is required");
+        }
+        if (request.password().length() > PBKDF2_MAX_SECRET_LENGTH) {
+            throw new IllegalArgumentException(
+                    "password must be at most " + PBKDF2_MAX_SECRET_LENGTH + " characters");
+        }
+        if (request.salt().length() > PBKDF2_MAX_SECRET_LENGTH) {
+            throw new IllegalArgumentException(
+                    "salt must be at most " + PBKDF2_MAX_SECRET_LENGTH + " characters");
+        }
+        Integer iterations = request.iterations();
+        if (iterations == null || iterations < PBKDF2_MIN_ITERATIONS || iterations > PBKDF2_MAX_ITERATIONS) {
+            throw new IllegalArgumentException(
+                    "iterations must be between " + PBKDF2_MIN_ITERATIONS + " and " + PBKDF2_MAX_ITERATIONS);
+        }
+        Integer keyLength = request.keyLengthBytes();
+        if (keyLength == null || keyLength < PBKDF2_MIN_KEY_LENGTH || keyLength > PBKDF2_MAX_KEY_LENGTH) {
+            throw new IllegalArgumentException(
+                    "keyLengthBytes must be between " + PBKDF2_MIN_KEY_LENGTH + " and " + PBKDF2_MAX_KEY_LENGTH);
+        }
+        // Algorithm resolution runs before any KeySpec allocation, so an unsupported PRF never derives.
+        String algorithm = request.algorithm() == null ? "" : request.algorithm().trim().toUpperCase(Locale.ROOT);
+        String jceAlgorithm;
+        if (algorithm.isEmpty() || PBKDF2_SHA256.equals(algorithm)) {
+            jceAlgorithm = "PBKDF2WithHmacSHA256";
+        } else if (PBKDF2_SHA512.equals(algorithm)) {
+            jceAlgorithm = "PBKDF2WithHmacSHA512";
+        } else {
+            throw new IllegalArgumentException("algorithm must be SHA-256 or SHA-512");
+        }
+        char[] passwordChars = request.password().toCharArray();
+        PBEKeySpec spec = new PBEKeySpec(passwordChars, request.salt().getBytes(StandardCharsets.UTF_8),
+                iterations, keyLength * 8);
+        try {
+            byte[] derived = SecretKeyFactory.getInstance(jceAlgorithm).generateSecret(spec).getEncoded();
+            return new Pbkdf2Response(HEX_FORMAT.formatHex(derived), jceAlgorithm, iterations, keyLength);
+        } catch (GeneralSecurityException e) {
+            // Unreachable for the two whitelisted names on any supported JDK: a broken JCE is an
+            // internal error, not a caller fault, so it must not surface as a 400.
+            throw new IllegalStateException("PBKDF2 algorithm unavailable: " + jceAlgorithm, e);
+        } finally {
+            spec.clearPassword();
+            Arrays.fill(passwordChars, '\0');
         }
     }
 

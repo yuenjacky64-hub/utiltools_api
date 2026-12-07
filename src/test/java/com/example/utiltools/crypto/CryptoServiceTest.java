@@ -18,6 +18,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.Pbkdf2Request;
+import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlQueryParameter;
@@ -1757,5 +1759,125 @@ class CryptoServiceTest {
         // exactly 8192 characters is inside the bound
         assertThat(cryptoService.generateUuidV5(
                 new UuidV5Request(UUID_V5_NAMESPACE_DNS, "a".repeat(8192))).version()).isEqualTo("V5");
+    }
+
+    // --- pbkdf2 --------------------------------------------------------------------------------
+
+    /**
+     * RFC 7914 / RFC 6070-style published vectors: SHA-256 `password`/`salt` at 1, 2 and 4096 iterations
+     * plus the SHA-512 vector at 64 bytes. Cross-checked against an independent PBKDF2 implementation.
+     */
+    @Test
+    @DisplayName("pbkdf2 - should match the published PBKDF2-HMAC-SHA256 vectors")
+    void pbkdf2ShouldMatchRfcSha256Vector() {
+        Pbkdf2Response oneIteration = cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, null));
+        assertThat(oneIteration.derivedKeyHex())
+                .isEqualTo("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assertThat(oneIteration.algorithm()).isEqualTo("PBKDF2WithHmacSHA256");
+        assertThat(oneIteration.iterations()).isEqualTo(1);
+        assertThat(oneIteration.keyLengthBytes()).isEqualTo(32);
+        assertThat(oneIteration.derivedKeyHex()).hasSize(64);
+
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 2, 32, "SHA-256")).derivedKeyHex())
+                .isEqualTo("ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 4096, 32, "sha-256")).derivedKeyHex())
+                .isEqualTo("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    }
+
+    @Test
+    @DisplayName("pbkdf2 - should match the SHA-512 vector, echo the JCE algorithm and be deterministic")
+    void pbkdf2ShouldMatchSha512VectorAndBeDeterministic() {
+        Pbkdf2Response sha512 = cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 64, "SHA-512"));
+        assertThat(sha512.derivedKeyHex()).isEqualTo("867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252"
+                + "c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce");
+        assertThat(sha512.algorithm()).isEqualTo("PBKDF2WithHmacSHA512");
+        assertThat(sha512.keyLengthBytes()).isEqualTo(64);
+        assertThat(sha512.derivedKeyHex()).hasSize(128);
+
+        // same algorithm reached through a differently-cased / padded alias
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 64, " sha-512 ")).derivedKeyHex())
+                .isEqualTo(sha512.derivedKeyHex());
+        // identical requests reproduce identical output
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 64, "SHA-512")))
+                .isEqualTo(sha512);
+        // PBKDF2 truncation: a 32-byte key is the first half of the 64-byte key, while the PRF still matters
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "SHA-512")).derivedKeyHex())
+                .isEqualTo(sha512.derivedKeyHex().substring(0, 64));
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, null)).derivedKeyHex())
+                .isNotEqualTo(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "SHA-512"))
+                        .derivedKeyHex());
+    }
+
+    @Test
+    @DisplayName("pbkdf2 - should derive Unicode password and salt as UTF-8 bytes")
+    void pbkdf2ShouldHandleUnicodePasswordAndSalt() {
+        // unicode written with escapes so the vector does not depend on the source-file encoding
+        Pbkdf2Request request = new Pbkdf2Request("p\u00e4ssw\u00f6rd", "s\u00e4lt-\uD83E\uDDF9", 1000, 32, "SHA-256");
+        Pbkdf2Response first = cryptoService.pbkdf2(request);
+        assertThat(first.derivedKeyHex()).isEqualTo("fd7b1fdd4c9787ad19467df2f1020729ddaf944401be59fd0904413d6f53d628");
+        assertThat(first.derivedKeyHex()).isEqualTo(cryptoService.pbkdf2(request).derivedKeyHex());
+        // a one-character salt change changes the whole key
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("p\u00e4ssw\u00f6rd", "salt-\uD83E\uDDF9", 1000, 32, "SHA-256"))
+                .derivedKeyHex()).isNotEqualTo(first.derivedKeyHex());
+    }
+
+    @Test
+    @DisplayName("pbkdf2 - should reject out-of-bounds input before any derivation runs")
+    void pbkdf2ShouldRejectOutOfBoundsWithoutDeriving() {
+        // Every guard throws IllegalArgumentException from the validation block, before a
+        // SecretKeyFactory/PBEKeySpec exists; a derived key here would be an IllegalStateException
+        // ("PBKDF2 algorithm unavailable") or a bogus hex result instead.
+        assertThatThrownBy(() -> cryptoService.pbkdf2(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request is required");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request(null, "salt", 1, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("password is required");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("  ", "salt", 1, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("password is required");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "", 1, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("salt is required");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("a".repeat(8193), "salt", 1, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("password must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "a".repeat(8193), 1, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("salt must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", null, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("iterations must be between 1 and 1000000");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 0, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("iterations must be between 1 and 1000000");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1000001, 32, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("iterations must be between 1 and 1000000");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("keyLengthBytes must be between 16 and 128");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 15, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("keyLengthBytes must be between 16 and 128");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 129, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("keyLengthBytes must be between 16 and 128");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "MD5")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("algorithm must be SHA-256 or SHA-512");
+        assertThatThrownBy(() -> cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "PBKDF2WithHmacSHA1")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("algorithm must be SHA-256 or SHA-512");
+        // a blank-but-present algorithm is not a whitelist entry, so the service falls back to SHA-256 exactly
+        // like an omitted one (the HTTP boundary already rejects "" through @Pattern)
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 32, "   ")).algorithm())
+                .isEqualTo("PBKDF2WithHmacSHA256");
+
+        // the boundary values themselves are inside the contract
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("a".repeat(8192), "a".repeat(8192), 1, 16, "SHA-256"))
+                .derivedKeyHex()).hasSize(32);
+        assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 128, "SHA-256"))
+                .derivedKeyHex()).hasSize(256);
     }
 }
