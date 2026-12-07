@@ -965,4 +965,234 @@ class AuditControllerTest {
         }
         assertThat(journal.abortLog(1)).hasSize(1);
     }
+    // ---- UTILTOOLS-167: POST /api/v1/utils/audit/entries/{id}/replay/reset ----
+
+    private String resetBody(Integer expectedExhaustionCount, String reason) {
+        StringBuilder body = new StringBuilder("{\"expectedExhaustionCount\":");
+        body.append(expectedExhaustionCount == null ? "null" : expectedExhaustionCount);
+        if (reason != null) {
+            body.append(",\"reason\":\"").append(reason).append('"');
+        }
+        return body.append('}').toString();
+    }
+
+    /** Drives one entry through the configured quarantine threshold with lapsed leases. */
+    private AuditEntry quarantinedEntry(String requestId) {
+        AuditEntry done = liveClaimedSucceeded(requestId);
+        int threshold = journal.replayLeaseQuarantineThreshold();
+        for (int attempt = 1; attempt <= threshold; attempt++) {
+            journal.claimReplay(done.id());
+            CLOCK.advanceSeconds(journal.replayLeaseSeconds() + 1L);
+            journal.reap();
+            CLOCK.advanceSeconds(2L);
+        }
+        AuditEntry quarantined = journal.find(done.id()).orElseThrow();
+        assertThat(quarantined.state()).isEqualTo(JournalState.FAILED);
+        assertThat(quarantined.errorCode()).isEqualTo("REPLAY_LEASE_QUARANTINED");
+        return quarantined;
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/reset - 200 ApiResponse<AuditEntry> with the restored entry")
+    void shouldResetQuarantinedEntry() throws Exception {
+        try {
+            AuditEntry quarantined = quarantinedEntry("audit-reset0001");
+            int threshold = journal.replayLeaseQuarantineThreshold();
+            int expirationsBefore = journal.quarantineStatus().totalExpirationCount();
+
+            MvcResult result = mockMvc.perform(
+                            post("/api/v1/utils/audit/entries/{id}/replay/reset", quarantined.id())
+                                    .header("X-Request-Id", "audit-reset0001")
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content(resetBody(threshold, "operator retired the worker")))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("X-Request-Id", "audit-reset0001"))
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message").value("Replay quarantine reset"))
+                    .andExpect(jsonPath("$.data.id").value(quarantined.id()))
+                    .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                    .andExpect(jsonPath("$.data.result").isNotEmpty())
+                    .andExpect(jsonPath("$.data.completedAt").isNotEmpty())
+                    .andExpect(jsonPath("$.data.errorCode").doesNotExist())
+                    .andExpect(jsonPath("$.data.replayable").value(true))
+                    // the terminal FAILED replay record is untouched: a fresh claim is admitted
+                    .andExpect(jsonPath("$.data.replay.state").value("FAILED"))
+                    .andExpect(jsonPath("$.data.replay.claimId").doesNotExist())
+                    .andExpect(jsonPath("$.data.replay.leaseExpiresAt").doesNotExist())
+                    .andExpect(jsonPath("$.data.replay.nextRetryAt").doesNotExist())
+                    .andReturn();
+
+            String body = result.getResponse().getContentAsString();
+            assertThat(body).doesNotContain("ownerToken").doesNotContain("super-secret-key");
+            assertThat(journal.claimReplay(quarantined.id())).isNotNull();
+
+            // the counters stay truthful: the reset entry contributes 0 expirations
+            assertThat(journal.quarantineStatus().totalExpirationCount())
+                    .isEqualTo(expirationsBefore - threshold);
+
+            mockMvc.perform(get("/api/v1/utils/audit/replay-resets"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message")
+                            .value("Replay reset rows retrieved successfully"))
+                    .andExpect(jsonPath("$.data.length()").value(1))
+                    .andExpect(jsonPath("$.data[0].status").value("RESET"))
+                    .andExpect(jsonPath("$.data[0].entryId").value(quarantined.id()))
+                    .andExpect(jsonPath("$.data[0].operation").value("CRYPTO_HASH"))
+                    .andExpect(jsonPath("$.data[0].previousExhaustionCount").value(threshold))
+                    .andExpect(jsonPath("$.data[0].threshold").value(threshold))
+                    .andExpect(jsonPath("$.data[0].reason").value("operator retired the worker"))
+                    .andExpect(jsonPath("$.data[0].resetAt").isNotEmpty());
+
+            mockMvc.perform(get("/api/v1/utils/audit/quarantine-status"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.totalExpirationCount")
+                            .value(journal.quarantineStatus().totalExpirationCount()))
+                    .andExpect(jsonPath("$.data.quarantinedCount")
+                            .value(journal.quarantineStatus().quarantinedCount()));
+        } finally {
+            CLOCK.reset(AUDIT_START);
+        }
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/reset - missing, non-positive or oversized body is 400 VALIDATION_ERROR")
+    void shouldRejectInvalidResetBodies() throws Exception {
+        AuditEntry quarantined = quarantinedEntry("audit-reset0002");
+        int threshold = journal.replayLeaseQuarantineThreshold();
+        String fingerprint = String.valueOf(journal.find(quarantined.id()).orElseThrow())
+                + journal.resetLog(200) + journal.reapLog(200);
+
+        for (String body : List.of("{}", resetBody(null, null), resetBody(0, null),
+                resetBody(-2, null), resetBody(threshold, "x".repeat(201)))) {
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", quarantined.id())
+                            .header("X-Request-Id", "audit-reset0002")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.requestId").value("audit-reset0002"));
+        }
+
+        assertThat(String.valueOf(journal.find(quarantined.id()).orElseThrow())
+                + journal.resetLog(200) + journal.reapLog(200)).isEqualTo(fingerprint);
+        CLOCK.reset(AUDIT_START);
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/reset - unknown entry is 404 NOT_FOUND")
+    void shouldReturn404ForUnknownResetTarget() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", "missing-entry")
+                        .header("X-Request-Id", "audit-reset0003")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody(1, null)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.requestId").value("audit-reset0003"));
+        assertThat(journal.resetLog(200)).noneMatch(row -> "missing-entry".equals(row.entryId()));
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/reset - stale fence, non-quarantined entry and repeat are 409")
+    void shouldReturn409ForStaleFenceAndRepeatedReset() throws Exception {
+        int resetsBefore = journal.resetLog(200).size();
+        AuditEntry quarantined = quarantinedEntry("audit-reset0004");
+        int threshold = journal.replayLeaseQuarantineThreshold();
+        String quarantinedPrint = String.valueOf(journal.find(quarantined.id()).orElseThrow())
+                + journal.resetLog(200);
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", quarantined.id())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody(threshold - 1, "stale")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+        assertThat(String.valueOf(journal.find(quarantined.id()).orElseThrow())
+                + journal.resetLog(200)).isEqualTo(quarantinedPrint);
+
+        AuditEntry healthy = liveClaimedSucceeded("audit-reset0005");
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", healthy.id())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody(1, "not quarantined")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", quarantined.id())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody(threshold, "first reset")))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", quarantined.id())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody(threshold, "second reset")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+
+        // exactly one reset row was appended; the repeated reset added nothing
+        assertThat(journal.resetLog(200)).hasSize(resetsBefore + 1);
+        assertThat(journal.find(quarantined.id()).orElseThrow().state())
+                .isEqualTo(JournalState.SUCCEEDED);
+        CLOCK.reset(AUDIT_START);
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/audit/replay-resets - empty, payload-free reset log")
+    @DirtiesContext(methodMode = DirtiesContext.MethodMode.BEFORE_METHOD)
+    void shouldReturnEmptyReplayResetLog() throws Exception {
+        mockMvc.perform(get("/api/v1/utils/audit/replay-resets"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Replay reset rows retrieved successfully"))
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data.length()").value(0));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/audit/replay-resets - newest first, clamped limit, no payloads")
+    @DirtiesContext(methodMode = DirtiesContext.MethodMode.BEFORE_METHOD)
+    void shouldListReplayResetsNewestFirstClamped() throws Exception {
+        try {
+            AuditEntry first = quarantinedEntry("audit-reset0006");
+            CLOCK.advanceSeconds(5);
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", first.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(resetBody(journal.replayLeaseQuarantineThreshold(), "first")))
+                    .andExpect(status().isOk());
+
+            AuditEntry second = quarantinedEntry("audit-reset0007");
+            CLOCK.advanceSeconds(5);
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/reset", second.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(resetBody(journal.replayLeaseQuarantineThreshold(), "second")))
+                    .andExpect(status().isOk());
+
+            MvcResult result = mockMvc.perform(get("/api/v1/utils/audit/replay-resets")
+                            .param("limit", "10"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.length()").value(2))
+                    .andExpect(jsonPath("$.data[0].entryId").value(second.id()))
+                    .andExpect(jsonPath("$.data[0].reason").value("second"))
+                    .andExpect(jsonPath("$.data[0].status").value("RESET"))
+                    .andExpect(jsonPath("$.data[1].entryId").value(first.id()))
+                    .andExpect(jsonPath("$.data[1].reason").value("first"))
+                    .andReturn();
+
+            String body = result.getResponse().getContentAsString();
+            assertThat(body).doesNotContain("Hello World").doesNotContain("super-secret-key");
+            assertThat(body).doesNotContain("\"request\"").doesNotContain("\"result\"");
+            assertThat(body).doesNotContain("ownerToken").doesNotContain("leaseExpiresAt")
+                    .doesNotContain("nextRetryAt");
+
+            for (String limit : List.of("0", "-3", "100000")) {
+                mockMvc.perform(get("/api/v1/utils/audit/replay-resets").param("limit", limit))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.data").isArray());
+            }
+            assertThat(journal.resetLog(1)).hasSize(1);
+        } finally {
+            CLOCK.reset(AUDIT_START);
+        }
+    }
 }

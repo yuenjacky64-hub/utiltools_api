@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1170%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1179%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -68,7 +68,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1170 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1179 unit and integration tests)
 
 ---
 
@@ -200,11 +200,13 @@ utiltools_api/
 | `GET` | `/api/v1/utils/audit/entries/{id}` | Fetch a single journal entry (redacted request/result) |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay` | Replay a deterministic SUCCEEDED entry and verify the outcome |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/abort` | Operator abort of a live `IN_PROGRESS` replay claim: `200` with the untouched entry and `replay.state` `ABORTED`; `400` `VALIDATION_ERROR` for a blank/oversized `claimId` or an oversized `reason`, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live claim, a stale `claimId`, an expired lease or a terminal replay; idempotent for the current `claimId` |
+| `POST` | `/api/v1/utils/audit/entries/{id}/replay/reset` | Operator-fenced exit from replay-lease quarantine: `200` with the entry restored to `SUCCEEDED` (pre-quarantine `completedAt`, `result` and `replayable`, `errorCode` cleared) and `replay.state` left `FAILED` so a fresh claim is admitted; `400` `VALIDATION_ERROR` for a missing, non-positive or oversized `expectedExhaustionCount` or an oversized `reason`; `404` `NOT_FOUND` for an unknown or evicted entry; `409` `REPLAY_CONFLICT` for an entry that is not quarantined, is not `FAILED` with `REPLAY_LEASE_QUARANTINED`, carries a stale `expectedExhaustionCount` or holds a live claim; every refusal leaves the journal byte-identical |
 | `GET` | `/api/v1/utils/audit/replay-aborts` | List operator replay-abort rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
+| `GET` | `/api/v1/utils/audit/replay-resets` | List operator replay-reset rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
 | `POST` | `/api/v1/utils/audit/verify` | Sweep-verify up to `limit` (default `20`, clamped to `max-entries`) SUCCEEDED entries in one pass and report per-entry `VERIFIED` / `MISMATCH` / `FAILED` / `SKIPPED` |
 | `POST` | `/api/v1/utils/audit/reaps` | Run one bounded reaper pass and report scanned, reaped and per-reason counts; dryRun mutates nothing and entryId targets one entry |
 | `GET` | `/api/v1/utils/audit/reaps` | List reaper tombstones (newest first) with optional `limit` (default `50`, clamped to `max-entries`) and `reason` filter; read-only |
-| `GET` | `/api/v1/utils/audit/quarantine-status` | Read the replay-lease quarantine threshold plus quarantined-tombstone and expired-lease counters; read-only counts only |
+| `GET` | `/api/v1/utils/audit/quarantine-status` | Read the replay-lease quarantine threshold plus quarantined-tombstone and expired-lease counters; read-only counts only. `totalExpirationCount` sums the live per-entry exhaustion counters (an entry restored by `…/replay/reset` contributes `0`), while `quarantinedCount` keeps counting the append-only `REPLAY_LEASE_QUARANTINED` tombstones, so the two diverge after a reset |
 | `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated |
 | `GET` | `/api/v1/utils/contact/submissions/{id}` | Fetch one submission snapshot: `QUEUED` / `DISPATCHING` / `DELIVERED` / `FAILED` / `DEAD_LETTERED` / `CANCELLED`; `404` `CONTACT_SUBMISSION_NOT_FOUND` |
 | `GET` | `/api/v1/utils/contact/submissions` | List submission snapshots newest first; optional `limit` (default `20`, clamped to `1..100`) |
@@ -2160,6 +2162,64 @@ curl "http://localhost:8080/api/v1/utils/audit/replay-aborts?limit=1"
 
 An aborted entry is not dead: once the abort wins, a later `POST …/replay` claims it again with a
 fresh `claimId` and can still end `VERIFIED` or `MISMATCH`.
+
+#### Operator reset: `POST /api/v1/utils/audit/entries/{id}/replay/reset`
+
+Replay-lease quarantine used to be an absorbing state: once the reaper recorded the
+`utiltools.audit.replay-lease-quarantine-threshold`-th expired claim the entry became `FAILED` with
+`errorCode` `REPLAY_LEASE_QUARANTINED`, its `result` was dropped and every later replay claim answered
+`409 REPLAY_CONFLICT` — with no way back. The fenced reset is that way back. It is an operator control
+on the same trust footing as `…/replay/abort` and `POST /reaps`.
+
+The request carries the fence the operator observed, plus an optional bounded reason:
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/utils/audit/entries/3b7d9f2a1c5e4a60/replay/reset" \
+  -H "Content-Type: application/json" \
+  -d '{"expectedExhaustionCount":3,"reason":"stuck worker retired"}'
+```
+
+```json
+{
+  "success": true,
+  "message": "Replay quarantine reset",
+  "data": {
+    "id": "3b7d9f2a1c5e4a60",
+    "operation": "CRYPTO_HASH",
+    "state": "SUCCEEDED",
+    "completedAt": "2026-10-31T00:51:02.119Z",
+    "result": { "algorithm": "SHA-256", "digest": "a591a6d4…f146e", "isHmac": false },
+    "replayable": true,
+    "replay": { "state": "FAILED", "detail": "replay rejected: output mismatch" }
+  },
+  "requestId": "corr-audit12345",
+  "timestamp": "2026-10-31T00:54:11.004Z"
+}
+```
+
+Guards, evaluated in this order inside one journal-lock critical section: unknown or evicted id →
+`404 NOT_FOUND`; an entry that is not `replayLeaseQuarantined`, or is not `FAILED` with `errorCode`
+`REPLAY_LEASE_QUARANTINED` → `409 REPLAY_CONFLICT`; a stale `expectedExhaustionCount` (it must equal
+the entry's live counter) → `409`; a live `IN_PROGRESS` claim → `409`. A `POST /reaps` pass that is
+quarantining the same entry concurrently cannot interleave either: exactly one transition wins.
+Every refusal leaves the entry, the reap log and the reset log byte-identical.
+
+A successful reset restores the `SUCCEEDED` snapshot captured at quarantine time (`state`,
+`completedAt`, `result`, `errorCode`, `replayable`), clears `replayLeaseQuarantined`, zeroes the live
+exhaustion counter and drops the owner token. The terminal `FAILED` replay record
+(`claimId`/`leaseExpiresAt`/`nextRetryAt` all `null`) is left alone, so a fresh `POST …/replay` is
+admitted immediately and can end `VERIFIED` again.
+
+Audit honesty is preserved: the `REAPED` `REPLAY_LEASE_QUARANTINED` tombstone is never removed or
+rewritten, and exactly one payload-free reset row (`status` `RESET`, `entryId`, `operation`,
+`previousExhaustionCount`, `threshold`, bounded `reason`, `resetAt`) is appended to
+`GET /api/v1/utils/audit/replay-resets` (newest first, `limit` defaults to `50` and is clamped to
+`[1, max-entries]`, oldest evicted first). No request, result, owner token, lease deadline or retry
+deadline is ever carried by a reset row.
+
+Because the reap log is append-only, `GET /api/v1/utils/audit/quarantine-status` keeps counting the
+reset entry's tombstone in `quarantinedCount` while `totalExpirationCount` — the sum of the live
+per-entry exhaustion counters — drops it to `0`.
 
 ---
 

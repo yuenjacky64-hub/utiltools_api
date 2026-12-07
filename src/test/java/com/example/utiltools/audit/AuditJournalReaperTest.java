@@ -868,4 +868,63 @@ class AuditJournalReaperTest {
         assertThat(fresh.entry().replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
         assertThat(journal.abortLog(10)).hasSize(1);
     }
+    // ---- UTILTOOLS-167: the operator-fenced reset keeps the quarantine trail honest ----
+
+    /** Drives one entry through the quarantine threshold with expired leases. */
+    private AuditEntry quarantinedEntry(String requestId) {
+        AuditEntry done = succeeded(requestId);
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            journal.claimReplay(done.id());
+            clock.advanceSeconds(LEASE_SECONDS + 1L);
+            assertThat(journal.reap()).isEqualTo(1);
+            clock.advanceSeconds(RETRY_BACKOFF_WAIT_SECONDS);
+        }
+        AuditEntry quarantined = journal.find(done.id()).orElseThrow();
+        assertThat(quarantined.state()).isEqualTo(JournalState.FAILED);
+        assertThat(quarantined.errorCode()).isEqualTo(ReapReason.REPLAY_LEASE_QUARANTINED.name());
+        return quarantined;
+    }
+
+    @Test
+    @DisplayName("the pre-quarantine snapshot stays private and a reset leaves the REAPED tombstone intact")
+    void resetKeepsQuarantineTombstoneAndCountersTruthful() {
+        AuditEntry original = succeeded("req-00000001");
+        Object originalResult = original.result();
+        Instant originalCompletedAt = original.completedAt();
+
+        AuditEntry quarantined = quarantinedEntry("req-00000002");
+        assertThat(quarantined.result()).isNull();
+
+        // the snapshot the reset restores is private to the journal: AuditEntry exposes nothing
+        assertThat(java.util.Arrays.stream(AuditEntry.class.getRecordComponents())
+                .map(java.lang.reflect.RecordComponent::getName))
+                .noneMatch(name -> name.toLowerCase().contains("snapshot"))
+                .noneMatch(name -> name.toLowerCase().contains("quarantin"));
+        assertThat(java.util.Arrays.stream(AuditEntry.class.getMethods())
+                .map(java.lang.reflect.Method::getName))
+                .noneMatch(name -> name.toLowerCase().contains("snapshot"))
+                .noneMatch(name -> name.toLowerCase().contains("quarantin"));
+
+        List<ReapRecord> before = journal.reapLog(MAX_ENTRIES);
+        assertThat(before).hasSize(3);
+
+        AuditEntry restored = journal.resetReplayQuarantine(quarantined.id(), 3, "worker retired");
+        assertThat(restored.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(restored.completedAt()).isNotNull();
+        assertThat(restored.result()).isNotNull();
+        assertThat(restored.errorCode()).isNull();
+        assertThat(restored.replayable()).isTrue();
+
+        // the append-only reap log is byte-identical: no rewrite, no removal
+        assertThat(journal.reapLog(MAX_ENTRIES)).isEqualTo(before);
+        assertThat(journal.quarantineStatus().quarantinedCount()).isEqualTo(1);
+        assertThat(journal.quarantineStatus().totalExpirationCount()).isZero();
+        assertThat(journal.resetLog(MAX_ENTRIES)).hasSize(1);
+
+        // a later reap pass neither re-quarantines the reset entry nor adds a tombstone
+        clock.advanceSeconds(STALE_SECONDS + 1L);
+        assertThat(journal.reap()).isZero();
+        assertThat(journal.reapLog(MAX_ENTRIES)).isEqualTo(before);
+        assertThat(journal.find(restored.id()).orElseThrow().state()).isEqualTo(JournalState.SUCCEEDED);
+    }
 }
