@@ -390,7 +390,9 @@ class ContactControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
 
-        verify(service, never()).heartbeat(anyString(), anyInt());
+        // Only the one well-formed renewal reached the service: the malformed bodies were
+        // rejected by bean validation before the route body ran.
+        verify(service, times(1)).heartbeat(anyString(), anyInt());
     }
 
     @Test
