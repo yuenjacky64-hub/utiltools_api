@@ -160,6 +160,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/checksum` | Compute a fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksum over UTF-8 content (algorithm case-insensitive), returning eight uppercase zero-padded hex digits plus the unsigned 32-bit decimal value (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/url` | Percent-encode or decode a URL component, path segment list or form value (`COMPONENT`, `PATH`, `FORM`); content capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/url/parse` | Decompose a URL into `scheme`, `userInfo`, `host`, `port`, `path`, raw `query`, `fragment` and an ordered, duplicate-preserving list of decoded query `parameters` (absent components are `null`) |
+| `POST` | `/api/v1/utils/crypto/idn` | Convert an internationalized domain name between its Unicode and ASCII/Punycode (`xn--`) form (`ENCODE` / `DECODE`); the response always carries both `ascii` and `unicode` plus `changed` (domain capped at 1024 characters, ASCII form at 253) |
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and, for UUIDv7 only, `unixTimestampMillis` (48-bit millisecond prefix); read-only — no journal entry |
@@ -1201,6 +1202,71 @@ allowed values.
 replayable: `POST /api/v1/utils/audit/entries/{id}/replay` re-runs the same computation and answers
 `replay.state = VERIFIED` with an identical `checksum` / `value`, without rewriting the stored entry and
 without appending a second journal entry.
+
+#### J. IDN Unicode <-> Punycode conversion
+`POST /api/v1/utils/crypto/idn` converts an internationalized domain name with the JDK's `java.net.IDN`, so a
+hostname arrives as `münchen.de` and leaves as the DNS-safe `xn--mnchen-3ya.de` (and back). Use it to normalise
+names before DNS lookups, certificate checks or URL building.
+
+| field | meaning |
+| :--- | :--- |
+| `action` | `ENCODE` (Unicode -> Punycode) or `DECODE` (Punycode -> Unicode), case-insensitive, echoed uppercase |
+| `input` | the domain as supplied, after whitespace trimming |
+| `result` | the form the action selected: `ascii` for `ENCODE`, `unicode` for `DECODE` |
+| `ascii` | always `IDN.toASCII(domain, IDN.USE_STD3_ASCII_RULES)` |
+| `unicode` | always `IDN.toUnicode(domain)` |
+| `changed` | `true` when `input` differs from `result` |
+
+Both representations are returned on every call, so a round trip never needs a second request: an `ENCODE`
+response already shows what `DECODE` would return in its `unicode` field, and vice versa.
+`domain` is required, non-blank and capped at **1024 characters**; the ASCII form is capped at **253**.
+
+```bash
+# ENCODE — Unicode hostname to its Punycode form
+curl -X POST http://localhost:8080/api/v1/utils/crypto/idn \
+  -H "Content-Type: application/json" \
+  -d '{"action": "ENCODE", "domain": "münchen.de"}'
+
+# DECODE — Punycode back to Unicode (action is case-insensitive)
+curl -X POST http://localhost:8080/api/v1/utils/crypto/idn \
+  -H "Content-Type: application/json" \
+  -d '{"action": "decode", "domain": "xn--mnchen-3ya.de"}'
+```
+
+**Response** (`ENCODE` request above):
+```json
+{
+  "success": true,
+  "message": "IDN conversion completed successfully",
+  "data": {
+    "action": "ENCODE",
+    "input": "münchen.de",
+    "result": "xn--mnchen-3ya.de",
+    "ascii": "xn--mnchen-3ya.de",
+    "unicode": "münchen.de",
+    "changed": true
+  },
+  "timestamp": "2026-12-07T00:00:00Z"
+}
+```
+
+The `DECODE` request answers the mirror image: `action` is `DECODE`, `input` stays `xn--mnchen-3ya.de`,
+`result` and `unicode` become `münchen.de`, `ascii` stays `xn--mnchen-3ya.de` and `changed` is `true`.
+An already-ASCII name (`example.com`) is reported unchanged — `ascii`, `unicode` and `result` all equal the
+input and `changed` is `false`. Only the label that becomes an A-label is case-folded by `IDN.toASCII`, so
+`MÜNCHEN.DE` encodes to `xn--mnchen-3ya.DE`: the Punycode label is lowercase while the ASCII labels keep the
+case the caller sent (and `DECODE` normalises the case of the decoded labels).
+
+**Validation & limits:** a whitespace-only or missing `domain`, a `domain` over 1024 characters and an `action`
+other than `ENCODE`/`DECODE` are rejected with HTTP `400` and error `VALIDATION_ERROR` **before** the service
+runs. A domain the JDK cannot convert — an empty label (`a..b`), a label over 63 octets, an empty name, a name
+whose ASCII form exceeds 253 characters, or a non-LDH ASCII name such as `a_b.example` — returns HTTP `400`
+with error `BAD_REQUEST`.
+
+**Journal & replay:** each call is recorded as a `CRYPTO_IDN` entry marked deterministic that moves `PENDING`
+-> `SUCCEEDED`/`FAILED`. `POST /api/v1/utils/audit/entries/{id}/replay` re-runs the conversion and answers
+`replay.state = VERIFIED` with an identical `result` / `ascii` / `unicode`, without rewriting the stored entry
+and without appending a second journal entry.
 
 ---
 

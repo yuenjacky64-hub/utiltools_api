@@ -12,6 +12,8 @@ import com.example.utiltools.crypto.dto.HashRequest;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.HexRequest;
 import com.example.utiltools.crypto.dto.HexResponse;
+import com.example.utiltools.crypto.dto.IdnRequest;
+import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
@@ -31,6 +33,7 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
+import java.net.IDN;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
@@ -702,6 +705,47 @@ public class CryptoService {
                 emptyToNull(rawQuery),
                 emptyToNull(rawFragment),
                 parameters);
+    }
+
+    /**
+     * Converts an internationalized domain name between its Unicode and ASCII/Punycode ({@code xn--}) form
+     * with {@link IDN}. {@code ascii} is always {@code IDN.toASCII(domain, IDN.USE_STD3_ASCII_RULES)} and
+     * {@code unicode} is always {@code IDN.toUnicode(domain)}, so both representations are reported
+     * regardless of {@code action}; {@code result} is the one {@code action} selected.
+     *
+     * <p>Known JDK asymmetry: {@code IDN.toUnicode} returns an input that contains no {@code xn--} label
+     * unchanged, so {@code DECODE} of an already-Unicode name reports {@code changed = false} instead of
+     * failing. Because the journal replay path deserializes a stored payload and calls this method directly,
+     * every guard is enforced here as well as on {@link IdnRequest}.
+     */
+    public IdnResponse idn(IdnRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        if (request.action() == null || request.action().isBlank()) {
+            throw new IllegalArgumentException("action must not be blank");
+        }
+        if (request.domain() == null || request.domain().isBlank()) {
+            throw new IllegalArgumentException("domain must not be blank");
+        }
+        String action = request.action().trim().toUpperCase(Locale.ROOT);
+        if (!action.equals("ENCODE") && !action.equals("DECODE")) {
+            throw new IllegalArgumentException("Invalid action: " + request.action() + ". Expected ENCODE or DECODE.");
+        }
+        String input = request.domain().trim();
+        String ascii;
+        String unicode;
+        try {
+            ascii = IDN.toASCII(input, IDN.USE_STD3_ASCII_RULES);
+            unicode = IDN.toUnicode(input);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid domain: " + e.getMessage(), e);
+        }
+        if (ascii.length() > 253) {
+            throw new IllegalArgumentException("domain must be at most 253 characters in ASCII form");
+        }
+        String result = "ENCODE".equals(action) ? ascii : unicode;
+        return new IdnResponse(action, input, result, ascii, unicode, !input.equals(result));
     }
 
     private List<UrlQueryParameter> parseQueryParameters(String rawQuery) {
