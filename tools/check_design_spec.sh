@@ -12,14 +12,16 @@
 #                     `spec-packages=<n> pkg-dirs=<m>` (n must equal m + 1: the app file)
 #   --require LIST    every comma-separated package name is a §3 top-level tree entry
 #   --routes          every shipped `METHOD /api/v1/utils/...` route is named in the spec, no
-#                     documented route is unserved, and every §4.3 `Handler`/`Mapping` cell quotes the
-#                     real controller method and annotation
+#                     documented route is unserved, §4.3 carries exactly one contract row per shipped
+#                     route, and every §4.3 `Handler`/`Mapping` cell quotes the real controller
+#                     method and annotation
 #   --dto             §4.3 Request/Response DTO tokens resolve to `<Token>.java` under src/main, and
 #                     every @RequestBody / ApiResponse<T> payload used by a controller is named
 #   --ops             every OperationType constant is catalogued in §4.4 with its real determinism
 #                     flag, no invented token appears, and a constant with no emitting route is
 #                     labelled `defined, not routed`
-#   --counts          one route path per line, then `spec-route-mentions=<n> spec-route-paths=<m>
+#   --counts          one route path per line, `spec-route-rows=<r>` (§4.3 row count, must equal
+#                     shipped-routes exactly), then `spec-route-mentions=<n> spec-route-paths=<m>
 #                     shipped-routes=<k>` (m must equal k exactly)
 #   --report-block ID reproduce the `- output:` tail of GAP block ID in the discovery report from that
 #                     block's own (unchanged) `- evidence:` command
@@ -35,8 +37,10 @@
 #   FAIL: required package                    FAIL: determinism mismatch
 #   FAIL: tree line                           FAIL: multiple routes on one line
 #   FAIL: missing route                       FAIL: route-mentions
-#   FAIL: unknown handler                     FAIL: GAP-04 '- output:' not reproduced
-#   FAIL: mapping mismatch                    FAIL: self-test <case>
+#   FAIL: missing row                         FAIL: route-rows
+#   FAIL: duplicate row                       FAIL: GAP-04 '- output:' not reproduced
+#   FAIL: unknown handler                     FAIL: self-test <case>
+#   FAIL: mapping mismatch
 #
 # Exit code 0 = every requested check passed, 1 = at least one check failed, 2 = usage error.
 # Env overrides (used by --self-test only): DESIGN_SPEC_FILE, DESIGN_SPEC_REPORT.
@@ -55,6 +59,8 @@ case "$SPEC" in "$TOP"/*) SPEC_REL="${SPEC#"$TOP"/}" ;; *) SPEC_REL="$SPEC" ;; e
 case "$REPORT" in "$TOP"/*) REPORT_REL="${REPORT#"$TOP"/}" ;; *) REPORT_REL="$REPORT" ;; esac
 
 fail=0
+ROUTE_ROWS=0
+ROW_CHECK_DONE=0
 ok()  { printf 'PASS %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*"; fail=$((fail + 1)); }
 err() { printf 'error %s\n' "$*" >&2; exit 2; }
@@ -92,7 +98,17 @@ shipped_routes() {
                     else if (line[i] ~ /@DeleteMapping/) verb = "DELETE"
                     if (verb == "") continue
                     sp = ""
-                    if (match(line[i], /"[^"]*"/)) sp = substr(line[i], RSTART + 1, RLENGTH - 2)
+                    txt = line[i]
+                    if (!match(txt, /"[^"]*"/) && txt ~ /Mapping[ \t]*\([ \t]*$/) {
+                        # `@GetMapping(` split across lines: keep scanning the continuation
+                        # lines of this same annotation so no earlier path is reused
+                        for (j = i + 1; j <= NR && j <= i + 4; j++) {
+                            txt = txt " " line[j]
+                            if (match(line[j], /"[^"]*"/)) break
+                            if (line[j] ~ /\)/) break
+                        }
+                    }
+                    if (match(txt, /"[^"]*"/)) sp = substr(txt, RSTART + 1, RLENGTH - 2)
                     path = prefix sp
                     gsub(/\/+/, "/", path)
                     print verb " " path "\t" file ":" i
@@ -123,10 +139,19 @@ controller_methods() { # $1 = class file
                 else if (line[i] ~ /@PatchMapping/)  verb = "PATCH"
                 else if (line[i] ~ /@DeleteMapping/) verb = "DELETE"
                 if (verb == "") continue
-                ann = line[i]
-                gsub(/^[ \t]+/, "", ann); sub(/[ \t]+$/, "", ann)
+                txt = line[i]
+                if (!match(txt, /"[^"]*"/) && txt ~ /Mapping[ \t]*\([ \t]*$/) {
+                    # same multi-line `@GetMapping(` tolerance as in shipped_routes()
+                    for (j = i + 1; j <= NR && j <= i + 4; j++) {
+                        txt = txt " " line[j]
+                        if (match(line[j], /"[^"]*"/)) break
+                        if (line[j] ~ /\)/) break
+                    }
+                }
+                ann = txt
+                gsub(/^[ \t]+/, "", ann); sub(/[ \t]+$/, "", ann); gsub(/[ \t]+/, " ", ann)
                 sp = ""
-                if (match(line[i], /"[^"]*"/)) sp = substr(line[i], RSTART + 1, RLENGTH - 2)
+                if (match(txt, /"[^"]*"/)) sp = substr(txt, RSTART + 1, RLENGTH - 2)
                 path = prefix sp
                 gsub(/\/+/, "/", path)
                 j = i + 1
@@ -314,6 +339,34 @@ mode_require() {
     [ "$missing" -eq 0 ] && ok "required-packages all-present"
 }
 
+# DOD-03: §4.3 must carry exactly one contract row per shipped route. A bare row count cannot
+# enforce that (a phantom row plus a missing row keeps the sum), so each shipped route must appear
+# in exactly one row. Runs at most once per process; both --routes and --counts ask for it.
+check_contract_rows() {
+    [ "$ROW_CHECK_DONE" -eq 0 ] || return 0
+    ROW_CHECK_DONE=1
+    local line body route n=0 c
+    local -A row_count=()
+    while IFS=$'\t' read -r line body; do
+        [ -n "${line:-}" ] || continue
+        n=$((n + 1))
+        route="$(norm_route "$(untick "$(cell "$body" 2)")")"
+        row_count["$route"]=$((${row_count[$route]:-0} + 1))
+    done < <(contract_rows)
+    ROUTE_ROWS="$n"
+    [ "$n" -eq "$SHIPPED_N" ] ||
+        bad "route-rows — §4.3 carries $n contract row(s) but $SHIPPED_N route(s) are shipped ($(cite "$tree_head_line"))"
+    while IFS=$'\t' read -r route where; do
+        [ -n "$route" ] || continue
+        c="${row_count[$route]:-0}"
+        if [ "$c" -eq 0 ]; then
+            bad "missing row — '$route' (shipped by $where) has no §4.3 contract row ($(cite "$tree_head_line"))"
+        elif [ "$c" -gt 1 ]; then
+            bad "duplicate row — '$route' has $c §4.3 contract rows ($(cite "$tree_head_line"))"
+        fi
+    done <<< "$SHIPPED"
+}
+
 mode_routes() {
     local line route where missing=0 extra=0 body handler mapping ann derived rline
     local cls meth mfile sig ann_name cell_name cell_arg
@@ -392,6 +445,7 @@ mode_routes() {
         fi
     done < <(contract_rows)
 
+    check_contract_rows
     [ "$missing" -eq 0 ] && [ "$extra" -eq 0 ] && ok "routes shipped=$SHIPPED_N all-named-and-quoted"
 }
 
@@ -489,14 +543,17 @@ mode_counts() {
         fi
     done < <(spec_routes | awk -F'\t' '{c[$1]++} END {for (l in c) print l "\t" c[l]}' | LC_ALL=C sort)
 
+    check_contract_rows
     m="$(spec_routes | grep -c .)"
     u="$(spec_routes | cut -f2 | LC_ALL=C sort -u | grep -c .)"
+    printf 'spec-route-rows=%s\n' "$ROUTE_ROWS"
     printf 'spec-route-mentions=%s spec-route-paths=%s shipped-routes=%s\n' "$m" "$u" "$SHIPPED_N"
     if [ "$u" -ne "$SHIPPED_N" ]; then
         bad "route-mentions — spec-route-paths=$u != shipped-routes=$SHIPPED_N ($(cite "$tree_head_line"))"
         badlines=$((badlines + 1))
     fi
-    [ "$badlines" -eq 0 ] && ok "counts mentions=$m paths=$u one-route-per-line"
+    [ "$badlines" -eq 0 ] && [ "$ROUTE_ROWS" -eq "$SHIPPED_N" ] &&
+        ok "counts mentions=$m paths=$u rows=$ROUTE_ROWS one-route-per-line"
 }
 
 mode_report_block() {
@@ -604,6 +661,25 @@ mode_self_test() {
     sed -E '0,/^\| `DATETIME_CONVERT` \| true \|/s//| `DATETIME_CONVERT` | false |/' "$SPEC" > "$tmp/spec.md"
     assert "determinism-flag-flipped" "determinism mismatch"
 
+    # 13. a whole §4.3 contract row deleted — the route is still named elsewhere in the document,
+    #     so the "every route is mentioned" test stays green; only the row count catches this.
+    grep -vF '| `POST /api/v1/utils/audit/verify` | `AuditController.verify` |' "$SPEC" > "$tmp/spec.md"
+    assert "route-row-deleted" "missing row"
+
+    # 14. the same contract row emitted twice — "exactly one row per shipped route". The duplicate is
+    #     inserted next to the original (inside §4.3), which is how a copy/paste duplicate lands; a row
+    #     pasted at the end of the document would be outside the section and is not a §4.3 row at all.
+    awk '/^\| [0-9]+ \| `POST \/api\/v1\/utils\/audit\/verify` \| `AuditController\.verify` \|/ && !done {
+             print; done = 1
+         }
+         { print }' "$SPEC" > "$tmp/spec.md"
+    # the guard reads table rows only (the same route is also named in §4.1/§4.2 prose)
+    if [ "$(grep -cE '^\| [0-9]+ \| `POST /api/v1/utils/audit/verify`' "$tmp/spec.md")" -ge 2 ]; then
+        assert "route-row-duplicated" "duplicate row"
+    else
+        bad "self-test route-row-duplicated — fixture could not duplicate the §4.3 row"
+    fi
+
     rm -f "$tmp/spec.md" "$tmp/out"
     rmdir "$tmp" 2>/dev/null
 }
@@ -618,7 +694,7 @@ while [ $# -gt 0 ]; do
         --require)      require_list="${2:-}"; [ -n "$require_list" ] || err "--require needs a comma list"; shift ;;
         --report-block) report_id="${2:-}"; [ -n "$report_id" ] || err "--report-block needs a GAP id"; shift ;;
         --all)          modes=(--packages --routes --dto --ops --counts) ;;
-        -h|--help)      sed -n '2,42p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        -h|--help)      sed -n '2,/^$/p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *)              err "unknown-mode $1" ;;
     esac
     shift
