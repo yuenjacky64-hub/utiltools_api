@@ -23,9 +23,12 @@ import org.springframework.web.bind.annotation.RestController;
  * queue counters from the underlying {@link java.util.concurrent.ThreadPoolExecutor}, and the
  * per-pass quarantine state held by {@link MaintenancePassGuard}.</p>
  *
- * <p>The only mutating route is {@code POST /passes/{pass}/reset}: one audited, operator-fenced
- * {@code OPEN -> CLOSED} transition of a quarantined pass (REQ-04). It refuses every other state, a
- * stale failure count, a live probe lease and a pass whose timed-out attempt is still alive.</p>
+ * <p>The mutating routes are the operator-fenced pass reset ({@code POST /passes/{pass}/reset}) and
+ * the process-wide suspension gate ({@code POST /suspend} / {@code POST /resume}). The reset applies
+ * one audited {@code OPEN -> CLOSED} transition (REQ-04) and refuses every other state, a stale
+ * failure count, a live probe lease and a pass whose timed-out attempt is still alive. The gate
+ * (REQ-02 / REQ-03) is token-fenced: only the exact active {@code suspensionId} reopens the pool,
+ * and neither route touches a breaker, a counter or the audit trail.</p>
  */
 @Tag(name = "Maintenance Scheduling",
         description = "Status of the shared maintenance scheduler pool plus the operator pass reset")
@@ -81,8 +84,10 @@ public class SchedulerStatusController {
                 .map(e -> new MaintenancePassesResponse.Transition(e.timestamp(), e.fingerprint(),
                         e.from(), e.to(), e.trigger()))
                 .toList();
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.suspension();
         return ApiResponse.success(new MaintenancePassesResponse(rows, guard.auditSize(),
-                guard.auditCapacity(), recent));
+                guard.auditCapacity(), recent, new MaintenancePassesResponse.Suspension(
+                        gate.suspended(), gate.suspensionId(), gate.suspendedAt(), gate.reason())));
     }
 
     @Operation(summary = "Reset one quarantined maintenance pass from OPEN to CLOSED",
@@ -109,6 +114,48 @@ public class SchedulerStatusController {
         return ApiResponse.success(row(snapshot));
     }
 
+    @Operation(summary = "Suspend every scheduled maintenance pass process-wide",
+            description = "Closes the operator gate: every tick arriving afterwards records "
+                    + "Outcome.SUSPENDED without invoking its body and without touching the breaker, "
+                    + "the counters or the audit trail. A body already running is not interrupted. A "
+                    + "second suspend while a gate is active is 409 PASS_SUSPENSION_CONFLICT with no "
+                    + "state change.")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                description = "The gate is active; suspensionId, suspendedAt and reason are returned"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                description = "VALIDATION_ERROR for a blank, oversized or non-printable reason"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                description = "PASS_SUSPENSION_CONFLICT: a gate is already active")
+    })
+    @PostMapping("/suspend")
+    public ApiResponse<MaintenanceSuspensionResponse> suspend(
+            @Valid @RequestBody SuspendRequest request) {
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.suspend(request.reason());
+        return ApiResponse.success(toResponse(gate), "maintenance passes suspended");
+    }
+
+    @Operation(summary = "Resume maintenance passes with the active suspension token",
+            description = "Releases the operator gate only when the exact active suspensionId is "
+                    + "echoed. No circuit, cooldown, probe lease or counter is reset, so a pass that "
+                    + "was OPEN before the suspension is still OPEN afterwards. A missing or stale "
+                    + "token, or a resume with no gate active, is 409 PASS_SUSPENSION_CONFLICT and "
+                    + "leaves the gate and every pass row byte-identical.")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                description = "The gate is released; the released interval is echoed"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                description = "VALIDATION_ERROR for a blank, oversized or non-printable token"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                description = "PASS_SUSPENSION_CONFLICT: stale token, or no gate active")
+    })
+    @PostMapping("/resume")
+    public ApiResponse<MaintenanceSuspensionResponse> resume(
+            @Valid @RequestBody ResumeRequest request) {
+        MaintenancePassGuard.SuspensionSnapshot gate = guard.resume(request.suspensionId());
+        return ApiResponse.success(toResponse(gate), "maintenance passes resumed");
+    }
+
     /** Enum-name lookup that never echoes the raw path value (REQ-04). */
     private MaintenancePass resolvePass(String pass) {
         try {
@@ -131,12 +178,19 @@ public class SchedulerStatusController {
         return printable.toString();
     }
 
+    /** Projection shared by {@code POST /suspend} and {@code POST /resume}. */
+    private static MaintenanceSuspensionResponse toResponse(
+            MaintenancePassGuard.SuspensionSnapshot gate) {
+        return new MaintenanceSuspensionResponse(gate.suspended(), gate.suspensionId(),
+                gate.suspendedAt(), gate.reason());
+    }
+
     /** Projection shared by {@code GET /passes} and the reset response. */
     private static MaintenancePassesResponse.Row row(MaintenancePassGuard.PassSnapshot p) {
         return new MaintenancePassesResponse.Row(p.pass().name(), p.state(),
                 p.consecutiveFailures(), p.lastOutcome().name(), p.lastFailureAt(),
                 p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped(),
                 p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(), p.overruns(),
-                p.resets(), p.lastResetAt());
+                p.resets(), p.lastResetAt(), p.suspended(), p.lastSuspendedAt());
     }
 }

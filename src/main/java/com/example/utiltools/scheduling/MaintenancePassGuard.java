@@ -15,6 +15,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -66,6 +67,15 @@ public final class MaintenancePassGuard {
     /** Grace given to an interrupted attempt body before it is treated as abandoned (REQ-04). */
     public static final long INTERRUPT_GRACE_MS = 100L;
 
+    /** Shortest operator suspension reason, in characters (REQ-02). */
+    public static final int MIN_REASON_LENGTH = 1;
+
+    /** Longest operator suspension reason, in characters (REQ-02). */
+    public static final int MAX_REASON_LENGTH = 200;
+
+    /** Longest accepted {@code suspensionId} echo bound on the resume route (REQ-03). */
+    public static final int MAX_SUSPENSION_ID_LENGTH = 64;
+
     /**
      * Cap on simultaneously live attempt threads: at most one live attempt per {@link MaintenancePass}
      * for the eight documented passes, so the ninth concurrent attempt is refused, not spawned (REQ-04).
@@ -81,6 +91,11 @@ public final class MaintenancePassGuard {
     private final AtomicLong attemptSequence = new AtomicLong();
     /** Fixed shape after construction, so concurrent ticks never restructure it (INV-3). */
     private final Map<MaintenancePass, PassState> states = new EnumMap<>(MaintenancePass.class);
+
+    /** Held only by {@link #suspend(String)} / {@link #resume(String)}; never by {@link #run}. */
+    private final Object gateLock = new Object();
+    /** The process-wide operator gate; {@code null} means "no gate", read once per tick (REQ-01). */
+    private volatile Suspension suspension;
 
     public MaintenancePassGuard(MaintenanceSchedulingProperties properties, Clock clock) {
         Objects.requireNonNull(properties, "properties");
@@ -126,6 +141,16 @@ public final class MaintenancePassGuard {
         Objects.requireNonNull(pass, "pass");
         Objects.requireNonNull(body, "body");
         PassState state = states.get(pass);
+
+        // Row 0 (REQ-01): process-wide operator gate. One volatile read; no lock, no breaker, no
+        // counter other than this pass's suspended telemetry.
+        Suspension gate = suspension;
+        if (gate != null) {
+            state.suspended.incrementAndGet();
+            state.lastSuspendedAt = clock.instant();
+            state.lastOutcome = Outcome.SUSPENDED;
+            return;
+        }
 
         // Row 3: a timed-out body for this pass is still alive -> refuse the tick, do not leak threads.
         Attempt abandoned = state.abandoned;
@@ -282,6 +307,73 @@ public final class MaintenancePassGuard {
         return snapshot(pass);
     }
 
+    /**
+     * Read-only projection of the operator gate (REQ-05): the last three components are {@code null}
+     * while no gate is active. Pure projection of a {@code volatile} field — it never locks, never
+     * refreshes tick metadata and never moves a counter, so polling stays strictly read-only.
+     */
+    public SuspensionSnapshot suspension() {
+        Suspension active = suspension;
+        if (active == null) {
+            return new SuspensionSnapshot(false, null, null, null);
+        }
+        return new SuspensionSnapshot(true, active.suspensionId(), active.suspendedAt(), active.reason());
+    }
+
+    /**
+     * Closes the process-wide gate (REQ-02): after this returns every arriving tick records
+     * {@link Outcome#SUSPENDED} instead of invoking its body or entering the breaker.
+     *
+     * <p>In-flight work is untouched — no attempt is signalled, interrupted or joined. The call
+     * writes only the gate; the breaker, the counters and the audit trail are unchanged.</p>
+     *
+     * @throws PassSuspensionConflictException when a gate is already active; nothing has been written
+     * @throws IllegalArgumentException when {@code reason} is blank or longer than
+     *         {@value #MAX_REASON_LENGTH} characters (defensive; the route validates first)
+     */
+    public SuspensionSnapshot suspend(String reason) {
+        if (reason == null || reason.isBlank()
+                || reason.length() < MIN_REASON_LENGTH || reason.length() > MAX_REASON_LENGTH) {
+            throw new IllegalArgumentException("reason must be "
+                    + MIN_REASON_LENGTH + ".." + MAX_REASON_LENGTH + " printable characters");
+        }
+        synchronized (gateLock) {
+            Suspension active = suspension;
+            if (active != null) {
+                throw PassSuspensionConflictException.alreadySuspended(active.suspendedAt());
+            }
+            Suspension published = new Suspension(UUID.randomUUID().toString(), clock.instant(), reason);
+            suspension = published;
+            return new SuspensionSnapshot(true, published.suspensionId(), published.suspendedAt(),
+                    published.reason());
+        }
+    }
+
+    /**
+     * Releases the gate (REQ-03): only the exact active {@code suspensionId} is accepted.
+     *
+     * <p>The success path writes only {@code suspension = null} — no breaker call, no reset, no
+     * counter, no audit row — so a pass that was {@code OPEN} before the suspension is still
+     * {@code OPEN} with the same {@code consecutiveFailures} and probe timing afterwards.</p>
+     *
+     * @throws PassSuspensionConflictException when no gate is active or the token does not match
+     *         exactly; the gate and every pass row are left byte-identical
+     */
+    public SuspensionSnapshot resume(String suspensionId) {
+        synchronized (gateLock) {
+            Suspension active = suspension;
+            if (active == null) {
+                throw PassSuspensionConflictException.notSuspended();
+            }
+            if (!active.suspensionId().equals(suspensionId)) {
+                throw PassSuspensionConflictException.tokenMismatch(active.suspendedAt());
+            }
+            suspension = null;
+            return new SuspensionSnapshot(false, active.suspensionId(), active.suspendedAt(),
+                    active.reason());
+        }
+    }
+
     private PassSnapshot snapshot(MaintenancePass pass) {
         PassState state = states.get(pass);
         CircuitState circuitState = breaker.state(pass.name());
@@ -290,7 +382,8 @@ public final class MaintenancePassGuard {
                 state.lastOutcome, state.lastFailureAt, state.lastSuccessAt, nextProbeAt,
                 state.succeeded.get(), state.failed.get(), state.skipped.get(), passTimeoutMs,
                 state.timeouts.get(), state.lastTimeoutAt, state.abandoned != null,
-                state.overruns.get(), state.resets.get(), state.lastResetAt);
+                state.overruns.get(), state.resets.get(), state.lastResetAt,
+                state.suspended.get(), state.lastSuspendedAt);
     }
 
     /** What the last admitted, refused or overrun tick did; {@code NONE} until the first tick. */
@@ -305,7 +398,12 @@ public final class MaintenancePassGuard {
          * The tick was refused before admission: either an earlier attempt for this pass is still
          * alive (it ignored interruption) or the {@value #MAX_ATTEMPT_THREADS} attempt cap is reached.
          */
-        OVERRUN
+        OVERRUN,
+        /**
+         * The tick arrived while the process-wide operator gate was active (REQ-01): the body was
+         * never invoked, the breaker was never called and only this pass's suspended telemetry moved.
+         */
+        SUSPENDED
     }
 
     /** Read-only view of one pass: circuit state plus the guard's telemetry counters. */
@@ -317,7 +415,20 @@ public final class MaintenancePassGuard {
             /** Successful operator resets of this pass (REQ-06); refusals never move it. */
             long resets,
             /** Guard-clock instant of the last accepted reset, {@code null} until one is accepted. */
-            Instant lastResetAt) {
+            Instant lastResetAt,
+            /** Ticks refused by the process-wide operator gate (REQ-01); resets never move it. */
+            long suspended,
+            /** Guard-clock instant of the last suspended tick, {@code null} until one is refused. */
+            Instant lastSuspendedAt) {
+    }
+
+    /** Read-only view of the process-wide operator gate (REQ-05); never mutates anything. */
+    public record SuspensionSnapshot(boolean suspended, String suspensionId, Instant suspendedAt,
+            String reason) {
+    }
+
+    /** Immutable published gate; replace-by-assignment under {@link #gateLock} (REQ-01). */
+    private record Suspension(String suspensionId, Instant suspendedAt, String reason) {
     }
 
     /**
@@ -335,10 +446,12 @@ public final class MaintenancePassGuard {
         private final AtomicLong timeouts = new AtomicLong();
         private final AtomicLong overruns = new AtomicLong();
         private final AtomicLong resets = new AtomicLong();
+        private final AtomicLong suspended = new AtomicLong();
         private volatile Instant lastFailureAt;
         private volatile Instant lastSuccessAt;
         private volatile Instant lastTimeoutAt;
         private volatile Instant lastResetAt;
+        private volatile Instant lastSuspendedAt;
         private volatile Outcome lastOutcome = Outcome.NONE;
         private volatile Attempt abandoned;
     }

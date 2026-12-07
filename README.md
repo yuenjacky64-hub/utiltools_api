@@ -219,8 +219,10 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The only exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
-| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, plus `auditSize`, `auditCapacity` and a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`; never schedules, cancels, resets or mutates a maintenance pass |
+| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
+| `POST` | `/api/v1/utils/maintenance/suspend` | Operator fence around **all eight** passes: requires a `reason` of `1..200` printable characters (ISO control characters and blank values are `400` `VALIDATION_ERROR`) and returns the generated `suspensionId`, `suspendedAt` and `reason`; from then on every arriving tick is recorded as `SUSPENDED` without invoking a body or touching circuit state, failure counts, probe leases or success/failure counters; a second suspend while a gate is active is `409` `PASS_SUSPENSION_CONFLICT` and changes nothing |
+| `POST` | `/api/v1/utils/maintenance/resume` | The token-fenced release of the gate: requires the exact active `suspensionId`; a missing, blank, oversized or stale token, or a resume with no gate active, is `409` `PASS_SUSPENSION_CONFLICT` and leaves the gate and every pass row byte-identical; resume resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN` stays `OPEN` |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
@@ -3705,6 +3707,8 @@ termination; maintenance threads are daemons, so a zero grace period never block
         "succeeded": 12,
         "failed": 3,
         "skipped": 1,
+        "suspended": 0,
+        "lastSuspendedAt": null,
         "timeoutMs": 30000,
         "timeouts": 1,
         "lastTimeoutAt": "2026-01-01T00:00:00Z",
@@ -3716,6 +3720,12 @@ termination; maintenance threads are daemons, so a zero grace period never block
     ],
     "auditSize": 1,
     "auditCapacity": 128,
+    "suspension": {
+      "suspended": false,
+      "suspensionId": null,
+      "suspendedAt": null,
+      "reason": null
+    },
     "recentTransitions": [
       {
         "at": "2026-01-01T00:00:00Z",
@@ -3737,6 +3747,7 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | `passes[].lastFailureAt` / `lastSuccessAt` | Timestamps of the last failure / success (`null` until first observed) |
 | `passes[].nextProbeAt` | When the next `HALF_OPEN` probe may be admitted (only while `OPEN`) |
 | `passes[].succeeded` / `failed` / `skipped` | Lifetime tick counters for this pass; a timed-out tick counts as both `failed` and `timeouts`, an `OVERRUN` tick counts only as `overruns` |
+| `passes[].suspended` / `lastSuspendedAt` | Ticks refused by the process-wide operator gate, and when the last one was refused (`null` until one happens); a reset never moves them |
 | `passes[].timeoutMs` | Configured per-tick execution deadline (`utiltools.scheduling.pass-timeout-ms`, `30000`) |
 | `passes[].timeouts` | Ticks of this pass that outlived `timeoutMs` and were recorded as failures |
 | `passes[].lastTimeoutAt` | When this pass was last timed out (`null` until it happens) |
@@ -3745,13 +3756,14 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | `passes[].resets` | Accepted operator resets of this pass (`POST .../reset`); refused resets never move it |
 | `passes[].lastResetAt` | When this pass was last reset by an operator (`null` until one is accepted) |
 | `auditSize` / `auditCapacity` | Rows currently held in the guard's bounded audit trail, and its cap (`128`) |
+| `suspension` | Process-wide operator gate: `suspended`, plus `suspensionId` / `suspendedAt` / `reason` while a gate is active (`null` otherwise) |
 | `recentTransitions` | Bounded (`<= 20`) newest-first list of state transitions |
 
 The route is a pure projection of read-only guard accessors: polling it never advances a cooldown,
-claims a probe lease or moves a counter, and it cannot quarantine or reset a pass.
+claims a probe lease or moves a counter, and it cannot quarantine, reset or suspend a pass.
 
 Both `GET` routes are strictly read-only: they schedule, cancel, and mutate no maintenance pass.
-The only mutating maintenance route is the operator reset below.
+The only mutating maintenance routes are the operator reset and the suspension gate pair below.
 
 ### Pass reset endpoint (operator)
 
@@ -3795,6 +3807,59 @@ the normalised pass name, `CircuitState` enum names and integer counters — nev
 body's exception text or any other caller-supplied text. Concurrent or retried resets are
 single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no extra audit row.
 
+### Suspension gate endpoint pair (operator)
+
+Quarantine and reset operate on one pass at a time. To stop **all eight** background mutation passes
+atomically — during incident recovery or a rolling deploy — the guard carries one process-wide
+operator gate that is checked *before* circuit admission:
+
+```http
+POST /api/v1/utils/maintenance/suspend
+Content-Type: application/json
+
+{ "reason": "incident: reaper runaway" }
+```
+
+| Component | Rule |
+| :--- | :--- |
+| `reason` | Required; `1..200` printable characters. A blank, oversized, missing or ISO-control-bearing value is `400 VALIDATION_ERROR` (control characters are rejected outright — this is a free-text operator field, not a log line) |
+| `suspensionId` (resume) | Required; must be the *exact* active token — no trimming, no case folding; a blank, oversized or stale value is `400 VALIDATION_ERROR` / `409 PASS_SUSPENSION_CONFLICT` respectively |
+
+**Success (`200`).** `suspend` opens the gate and returns the generated `suspensionId`, the
+`suspendedAt` instant and the accepted `reason`; `resume` closes it and echoes the released
+`suspensionId` with `suspended: false`.
+
+**The invariant.** While the gate is active no pass body starts and no circuit state,
+`consecutiveFailures`, probe lease, `nextProbeAt` or `succeeded` / `failed` / `skipped` counter
+changes. An arriving tick becomes a new `Outcome.SUSPENDED`: the guard increments only that pass's
+`suspended` counter and stamps `lastSuspendedAt` / `lastOutcome`, and it never calls
+`breaker.execute`, so the tick is *reported*, not silently dropped. `GET /passes` keeps showing the
+truth: `suspension.suspended` is `true`, the per-pass `suspended` counters climb, and everything else
+stays byte-identical.
+
+**In-flight attempts are preserved (REQ-04).** A pass body that is already running when `suspend` is
+called is not interrupted: it completes, or it times out under `pass-timeout-ms` with the existing
+quarantine rules, and it is counted exactly once. Only ticks arriving after the gate is active are
+refused. `resume` resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN`
+before the suspension is still `OPEN` (same `consecutiveFailures`, same `nextProbeAt`) afterwards and
+must still cool down normally.
+
+**Refusal (`409 PASS_SUSPENSION_CONFLICT`).** Both routes are fenced, and a refusal happens *before*
+any mutation: the gate and every pass row — including the bounded `AUDIT_CAPACITY` audit trail and
+all counters — are left byte-identical. `details.kind` carries the stable token, and `details.suspendedAt`
+echoes the still-active gate instant:
+
+| `details.kind` | Route | Meaning |
+| :--- | :--- | :--- |
+| `ALREADY_SUSPENDED` | `suspend` | A gate is already active; resume it before suspending again |
+| `TOKEN_MISMATCH` | `resume` | The supplied `suspensionId` is not the active one (stale token, after another operator already resumed) |
+| `NOT_SUSPENDED` | `resume` | No gate is active, so there is nothing to resume |
+
+Scope is deliberate: one JVM, one gate — no persistence, no cluster-wide lease, no TTL or
+auto-resume, and no history log beyond the existing bounded audit trail. The gate fences scheduled
+ticks only: `GET /passes`, the operator reset and the two suspension routes themselves stay
+available while suspended.
+
 ---
 
 ## 🛡 Unified Response & Error Handling
@@ -3821,6 +3886,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `400 BAD_REQUEST` | `BAD_REQUEST` | Malformed HTTP request body |
 | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Unknown or evicted batch job id |
 | `404 NOT_FOUND` | `NOT_FOUND` | Unknown audit journal entry id |
+| `409 CONFLICT` | `PASS_SUSPENSION_CONFLICT` | Duplicate suspend while a gate is active, resume with a stale token, or resume with no gate active; `details.kind` is `ALREADY_SUSPENDED` / `TOKEN_MISMATCH` / `NOT_SUSPENDED`, and the gate plus every pass row stay byte-identical |
 | `409 CONFLICT` | `REPLAY_CONFLICT` | Replay of a FAILED, non-deterministic, oversized, or still-PENDING entry, or a replay of an entry whose claim is already `IN_PROGRESS` (live lease) or was lost to a lease takeover |
 | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Retry of a `QUEUED`/`RUNNING`/`CANCELLING`/`COMPLETED`/`CANCELLED` batch job, or of a `FAILED` job whose `attempt` already equals `maxAttempts` |
 | `409 CONFLICT` | `IDEMPOTENCY_CONFLICT` | Batch job idempotency key reused with a different request payload |
