@@ -5,6 +5,8 @@ import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffDetail;
 import com.example.utiltools.json.dto.JsonDiffRequest;
 import com.example.utiltools.json.dto.JsonDiffResponse;
+import com.example.utiltools.json.dto.JsonEscapeRequest;
+import com.example.utiltools.json.dto.JsonEscapeResponse;
 import com.example.utiltools.json.dto.JsonFlattenRequest;
 import com.example.utiltools.json.dto.JsonFlattenResponse;
 import com.example.utiltools.json.dto.JsonFormatRequest;
@@ -26,6 +28,8 @@ import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
 import com.example.utiltools.json.dto.JsonToNdjsonRequest;
 import com.example.utiltools.json.dto.JsonToNdjsonResponse;
+import com.example.utiltools.json.dto.JsonUnescapeRequest;
+import com.example.utiltools.json.dto.JsonUnescapeResponse;
 import com.example.utiltools.json.dto.JsonUnflattenRequest;
 import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonValidateRequest;
@@ -40,6 +44,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.PrettyPrinter;
 import com.fasterxml.jackson.core.util.DefaultIndenter;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -59,6 +64,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -799,6 +805,59 @@ public class JsonService {
             traversed.append('/').append(token.replace("~", "~0").replace("/", "~1"));
         }
         return new JsonPointerResponse(pointer, true, current, current.getNodeType().name());
+    }
+
+    /**
+     * Encodes arbitrary text as one complete, quoted JSON string literal.
+     *
+     * <p>The literal is produced by the shared {@link ObjectMapper}, so quotes, backslashes and
+     * control characters are escaped exactly the way every other {@code json/*} route escapes them
+     * and a hand-rolled escaper can never drift from that output. Non-ASCII characters are left
+     * verbatim, because {@code ESCAPE_NON_ASCII} is not enabled on the shared bean. {@code length}
+     * counts code points, so a surrogate pair counts once. The result is a pure function of the
+     * request, which is why {@code JSON_ESCAPE} is a deterministic operation type.</p>
+     *
+     * @throws IllegalArgumentException if the text cannot be encoded (mapped to 400 BAD_REQUEST)
+     */
+    public JsonEscapeResponse escape(JsonEscapeRequest request) {
+        String text = request.text();
+        String escaped;
+        try {
+            escaped = objectMapper.writeValueAsString(text);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("text could not be encoded as a JSON string literal: "
+                    + e.getOriginalMessage(), e);
+        }
+        return new JsonEscapeResponse(escaped, escaped.codePointCount(0, escaped.length()));
+    }
+
+    /**
+     * Decodes exactly one JSON string token back into its raw text.
+     *
+     * <p>The token is read as a tree so a non-string node can be rejected instead of coerced:
+     * {@code readerFor(String.class)} would silently turn {@code 123} or {@code true} into text.
+     * {@link DeserializationFeature#FAIL_ON_TRAILING_TOKENS} is enabled on the reader, never on the
+     * shared mapper, so {@code "a" "b"} is rejected without changing the behaviour of
+     * {@code format}, {@code validate}, {@code diff} or {@code to-csv}. Every rejection is an
+     * {@link IllegalArgumentException}, which {@code GlobalExceptionHandler} answers with 400
+     * {@code BAD_REQUEST}. {@code length} counts code points of the decoded value.</p>
+     */
+    public JsonUnescapeResponse unescape(JsonUnescapeRequest request) {
+        JsonNode node;
+        try {
+            node = objectMapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(request.json());
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("json must be exactly one JSON string literal: "
+                    + e.getOriginalMessage(), e);
+        }
+        if (node == null || !node.isTextual()) {
+            throw new IllegalArgumentException("json must contain a JSON string value, not a "
+                    + (node == null ? "null token" : node.getNodeType().name().toLowerCase(Locale.ROOT)));
+        }
+        String text = node.textValue();
+        return new JsonUnescapeResponse(text, text.codePointCount(0, text.length()));
     }
 
     /**

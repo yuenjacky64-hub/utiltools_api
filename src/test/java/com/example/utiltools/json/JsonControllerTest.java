@@ -1420,6 +1420,168 @@ class JsonControllerTest {
         }
     }
 
+    @Test
+    @DisplayName("POST /api/v1/utils/json/escape - returns a quoted JSON literal and its code-point length")
+    void shouldEscapeTextIntoQuotedJsonLiteral() throws Exception {
+        String text = "line1\n\"quoted\"";
+
+        String response = mockMvc.perform(post("/api/v1/utils/json/escape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("text", text)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value(containsString("escaped")))
+                .andExpect(jsonPath("$.data.length").value(19))
+                .andReturn().getResponse().getContentAsString();
+
+        JsonNode data = new ObjectMapper().readTree(response).path("data");
+        String escaped = data.path("escaped").asText();
+        assertThat(escaped).isEqualTo("\"line1\\n\\\"quoted\\\"\"");
+        assertThat(data.path("length").asInt()).isEqualTo(escaped.codePointCount(0, escaped.length()));
+        assertThat(new ObjectMapper().readTree(escaped).textValue()).isEqualTo(text);
+
+        String nonAscii = "héllo 🙂";
+        String nonAsciiResponse = mockMvc.perform(post("/api/v1/utils/json/escape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("text", nonAscii)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        JsonNode nonAsciiData = new ObjectMapper().readTree(nonAsciiResponse).path("data");
+        assertThat(nonAsciiData.path("escaped").asText()).contains(nonAscii);
+        assertThat(nonAsciiData.path("length").asInt()).isEqualTo(9);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/unescape - round-trips an escaped literal back to the original text")
+    void shouldRoundTripEscapedTextThroughUnescape() throws Exception {
+        String text = "line1\n\"quoted\"\ttab\\backslash";
+
+        String escapeResponse = mockMvc.perform(post("/api/v1/utils/json/escape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("text", text)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String escaped = new ObjectMapper().readTree(escapeResponse).path("data").path("escaped").asText();
+
+        String unescapeResponse = mockMvc.perform(post("/api/v1/utils/json/unescape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", escaped)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value(containsString("unescaped")))
+                .andExpect(jsonPath("$.data.text").value(text))
+                .andExpect(jsonPath("$.data.length").value(text.codePointCount(0, text.length())))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(unescapeResponse).contains("line1");
+
+        mockMvc.perform(post("/api/v1/utils/json/unescape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "\"héllo 🙂\"")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.text").value("héllo 🙂"))
+                .andExpect(jsonPath("$.data.length").value(7));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/unescape - rejects non-string, malformed and trailing input with 400 BAD_REQUEST")
+    void shouldRejectNonStringOrTrailingJsonOnUnescape() throws Exception {
+        for (String invalid : new String[] {"abc", "123", "true", "{\"a\":1}", "[1,2]", "null",
+                "\"bad\\q\"", "\"ok\" \"trailing\"", "\"unterminated"}) {
+            mockMvc.perform(post("/api/v1/utils/json/unescape")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(requestBody("json", invalid)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false));
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/escape|unescape - blank and oversized input fails with 400 VALIDATION_ERROR")
+    void shouldRejectBlankAndOversizedEscapeAndUnescape() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/escape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("text", "  ")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("must not be blank")));
+
+        mockMvc.perform(post("/api/v1/utils/json/unescape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("must not be blank")));
+
+        String overLong = "a".repeat(1000000 + 1);
+        mockMvc.perform(post("/api/v1/utils/json/escape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("text", overLong)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("size must be between 0 and 1000000")));
+
+        mockMvc.perform(post("/api/v1/utils/json/unescape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", overLong)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("size must be between 0 and 1000000")));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/escape|unescape - journalled as JSON_ESCAPE / JSON_UNESCAPE and replay VERIFIED")
+    void shouldJournalEscapeAndUnescapeAndReplayVerified() throws Exception {
+        String text = "line1\n\"quoted\"";
+
+        String escapeResponse = mockMvc.perform(post("/api/v1/utils/json/escape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("text", text)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String escaped = new ObjectMapper().readTree(escapeResponse).path("data").path("escaped").asText();
+
+        mockMvc.perform(post("/api/v1/utils/json/unescape")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", escaped)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.text").value(text));
+
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String escapeId = entryIdOf(entries, "JSON_ESCAPE");
+        String unescapeId = entryIdOf(entries, "JSON_UNESCAPE");
+        int entryCount = new ObjectMapper().readTree(entries).path("data").size();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", escapeId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.result.escaped").value(escaped))
+                .andExpect(jsonPath("$.data.result.length").value(19));
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", unescapeId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.result.text").value(text))
+                .andExpect(jsonPath("$.data.result.length").value(14));
+
+        JsonNode afterEntries = new ObjectMapper()
+                .readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString())
+                .path("data");
+        assertThat(afterEntries.size()).isEqualTo(entryCount);
+        for (JsonNode entry : afterEntries) {
+            if (escapeId.equals(entry.path("id").asText())) {
+                assertThat(entry.path("operation").asText()).isEqualTo("JSON_ESCAPE");
+                assertThat(entry.path("state").asText()).isEqualTo("SUCCEEDED");
+            }
+            if (unescapeId.equals(entry.path("id").asText())) {
+                assertThat(entry.path("operation").asText()).isEqualTo("JSON_UNESCAPE");
+                assertThat(entry.path("state").asText()).isEqualTo("SUCCEEDED");
+            }
+        }
+    }
+
     private void tripCircuitBreaker() {
         for (int i = 0; i < 10 && circuitBreaker.state() != CircuitState.OPEN; i++) {
             try {
