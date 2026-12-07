@@ -128,6 +128,8 @@ public class ContactSubmissionService {
     private static final int DEFAULT_MAX_REDRIVES = 3;
     /** REQ-02 default per-client cap on non-terminal ({@code QUEUED}/{@code DISPATCHING}) rows. */
     public static final int DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT = 20;
+    /** REQ-04 default capacity of the in-process purge tombstone log (newest first). */
+    public static final int DEFAULT_PURGE_TOMBSTONE_CAPACITY = 100;
     private static final long DRAIN_AWAIT_SECONDS = 30;
 
     private final ContactDispatcher dispatcher;
@@ -145,6 +147,8 @@ public class ContactSubmissionService {
     /** Bounded operator redrive budget per submission; {@code 0} disables redrive. */
     private final int maxRedrives;
     private final int maxActiveSubmissionsPerClient;
+    /** REQ-04 bounded capacity of the payload-free purge tombstone log. */
+    private final int purgeTombstoneCapacity;
     private final Clock clock;
     /** Optional audit journal; stays absent in test slices and direct construction. */
     private volatile AuditJournalService journal;
@@ -188,6 +192,11 @@ public class ContactSubmissionService {
     private boolean shutdownRequested;
     /** The single daemon dispatcher that serves the lanes round-robin (REQ-03). */
     private final Thread fairDispatcher;
+    /**
+     * REQ-04 purge tombstones, newest first, bounded by {@link #purgeTombstoneCapacity}. Guarded
+     * by {@link #registryLock}, like the registry it audits.
+     */
+    private final Deque<ContactPurgeRecord> purgeLog = new ArrayDeque<>();
 
     /**
      * Production wiring: a bounded pool per the {@code utiltools.contact.*} properties and the
@@ -210,6 +219,7 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.max-redrives:3}") int maxRedrives,
             @Value("${utiltools.contact.max-active-submissions-per-client:20}")
             int maxActiveSubmissionsPerClient,
+            @Value("${utiltools.contact.purge-tombstone-capacity:100}") int purgeTombstoneCapacity,
             Clock clock) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
@@ -225,7 +235,8 @@ public class ContactSubmissionService {
                 retryBackoffMaxMs,
                 retryScanIntervalMs,
                 maxRedrives,
-                maxActiveSubmissionsPerClient);
+                maxActiveSubmissionsPerClient,
+                purgeTombstoneCapacity);
     }
 
     /**
@@ -285,6 +296,23 @@ public class ContactSubmissionService {
             int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
             int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
             int maxRedrives, int maxActiveSubmissionsPerClient) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, DEFAULT_PURGE_TOMBSTONE_CAPACITY);
+    }
+
+    /**
+     * Test-visible constructor with the purge tombstone capacity explicit (REQ-04):
+     * {@code purgeTombstoneCapacity} bounds how many {@link ContactPurgeRecord} tombstones the
+     * in-process log retains before the oldest is dropped; a non-positive value fails
+     * construction, exactly like the startup property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -297,6 +325,7 @@ public class ContactSubmissionService {
         this.retryScanIntervalMs = retryScanIntervalMs;
         this.maxRedrives = maxRedrives;
         this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
+        this.purgeTombstoneCapacity = purgeTombstoneCapacity;
         // REQ-02: fail startup on a non-positive quota instead of silently disabling the bound.
         if (maxActiveSubmissionsPerClient <= 0) {
             throw new IllegalStateException(
@@ -315,6 +344,13 @@ public class ContactSubmissionService {
             throw new IllegalArgumentException(
                     "invalid contact redrive configuration: utiltools.contact.max-redrives="
                             + maxRedrives + " must be non-negative");
+        }
+        // REQ-04: a non-positive tombstone capacity would silently disable the audit trail.
+        if (purgeTombstoneCapacity <= 0) {
+            throw new IllegalStateException(
+                    "invalid contact purge configuration: utiltools.contact."
+                            + "purge-tombstone-capacity=" + purgeTombstoneCapacity
+                            + " must be positive");
         }
         this.clock = clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
@@ -516,7 +552,102 @@ public class ContactSubmissionService {
             }
             return new ContactQuarantineStatusResponse(maxRedrives, deadLettered, redriveExhausted,
                     pending, workerCount + queueCapacity, submissions.size(),
-                    maxActiveSubmissionsPerClient);
+                    maxActiveSubmissionsPerClient, purgeLog.size());
+        }
+    }
+
+    /**
+     * The operator-only removal path for a quarantined submission (REQ-01 / REQ-02 / REQ-03):
+     * removes exactly one {@link ContactStatus#DEAD_LETTERED} row whose generation still equals
+     * {@code expectedAttempt}, releases its quota charge and its idempotency mapping, and appends
+     * exactly one payload-free {@link ContactPurgeRecord} tombstone.
+     *
+     * <p>Every refusal happens before the first mutation and leaves the row, the idempotency index,
+     * the quota counters and the tombstone log byte-identical: an unknown id answers 404 via
+     * {@link ContactSubmissionNotFoundException}, and a live or retryable status ({@code QUEUED},
+     * {@code DISPATCHING}, {@code FAILED}, {@code DELIVERED}, {@code CANCELLED}) or a stale
+     * generation answers {@link ContactTransitionConflictException} (409). A second purge of the
+     * same id therefore answers 404 and writes no second tombstone (REQ-06).</p>
+     *
+     * <p>Unlike {@link #redrive}, which re-opens the attempt budget, a purge ends the submission:
+     * the row and its payload leave the registry, and only the tombstone — submission id, attempt,
+     * prior status, redrive count and purge instant — remains, so a name, email, message or
+     * fingerprint is never retained by this path (REQ-03).</p>
+     *
+     * @param submissionId   the submission id
+     * @param expectedAttempt the generation the caller believes it is reclaiming (1-based)
+     * @return the tombstone appended for the purged generation
+     */
+    public ContactPurgeRecord purge(String submissionId, int expectedAttempt) {
+        synchronized (registryLock) {
+            MutableSubmission submission = requireSubmissionLocked(submissionId);
+            if (submission.status != ContactStatus.DEAD_LETTERED) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "may only be purged while DEAD_LETTERED");
+            }
+            if (submission.attempt != expectedAttempt) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "has moved to attempt " + submission.attempt
+                                + ", the request fences attempt " + expectedAttempt);
+            }
+            // REQ-03: stamp the tombstone from the row's own fields before the row is dropped, so
+            // the audit record is exactly the generation that was fenced.
+            ContactPurgeRecord tombstone = new ContactPurgeRecord(submission.submissionId,
+                    submission.attempt, submission.status, submission.redrives,
+                    Instant.now(clock));
+            // The row, its conditional idempotency mapping and its quota slot leave exactly as a
+            // retention eviction would drop them, so the key is immediately reusable (INV-C5).
+            dropRowLocked(submission);
+            // REQ-03 belt-and-braces: the sweep above already withdrew this generation's lane
+            // entry (a DEAD_LETTERED row owns none anyway); re-sweeping means an orphaned entry
+            // for the purged generation can never be dispatched late.
+            withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
+            if (laneEntryExistsLocked(submission.submissionId, submission.attempt)) {
+                log.warn("contact purge left a lane entry for purged generation {} of {}",
+                        submission.attempt, submission.submissionId);
+            }
+            // REQ-04: newest first, bounded by the configured capacity (the operator-log pattern).
+            purgeLog.addFirst(tombstone);
+            while (purgeLog.size() > purgeTombstoneCapacity) {
+                purgeLog.removeLast();
+            }
+            return tombstone;
+        }
+    }
+
+    /**
+     * Read-only, payload-free listing of the purge tombstone log (REQ-04), newest first, clamped
+     * to {@code [1, MAX_LIST_LIMIT]} exactly like {@link #list}.
+     *
+     * <p>Pure read: the registry, the quota counters, the lane ring and the tombstone log are all
+     * untouched, so repeated polling cannot advance a submission or append a record. The rows
+     * carry no name, email, message or fingerprint.</p>
+     *
+     * @param limit an optional limit clamped to {@code [1, MAX_LIST_LIMIT]}; {@code null} falls
+     *              back to {@link #DEFAULT_LIST_LIMIT}
+     * @return the newest tombstones with the effective limit and the configured capacity
+     */
+    public ContactPurgeLogResponse purgeLog(Integer limit) {
+        int clamped = clampLimit(limit);
+        synchronized (registryLock) {
+            List<ContactPurgeRecord> purges = new ArrayList<>();
+            for (ContactPurgeRecord record : purgeLog) {
+                if (purges.size() >= clamped) {
+                    break;
+                }
+                purges.add(record);
+            }
+            return new ContactPurgeLogResponse(List.copyOf(purges), clamped,
+                    purgeTombstoneCapacity);
+        }
+    }
+
+    /** REQ-04/REQ-05: the tombstone count the quarantine projection reconciles against. */
+    public int purgeLogSize() {
+        synchronized (registryLock) {
+            return purgeLog.size();
         }
     }
 
@@ -1534,6 +1665,19 @@ public class ContactSubmissionService {
                 laneOrder.remove(entry.getKey());
             }
         }
+    }
+
+    /** Whether a still-waiting lane entry for one generation survives (REQ-03 purge re-check). */
+    private boolean laneEntryExistsLocked(String submissionId, int generation) {
+        for (Deque<LaneEntry> lane : lanes.values()) {
+            for (LaneEntry candidate : lane) {
+                if (candidate.submissionId().equals(submissionId)
+                        && candidate.generation() == generation) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------------

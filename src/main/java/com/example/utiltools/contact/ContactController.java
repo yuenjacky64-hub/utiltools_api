@@ -91,6 +91,26 @@ public class ContactController {
         return ResponseEntity.ok(ApiResponse.success(service.list(limit)));
     }
 
+    @GetMapping("/purges")
+    @Operation(
+            summary = "List purge tombstones newest first",
+            description = "Read-only, payload-free projection of the bounded purge tombstone log "
+                    + "(utiltools.contact.purge-tombstone-capacity, newest first) with an optional "
+                    + "limit clamped to 1..100. Each row carries only the purged submission id, the "
+                    + "fenced attempt, the prior status, the redrive count and purgedAt: no name, "
+                    + "email, message or fingerprint is retained by a purge. Repeated polling "
+                    + "mutates nothing and appends no tombstone.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Tombstones newest first with the effective limit and "
+                                    + "configured capacity",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactPurgeLogResponse>> purges(
+            @RequestParam(value = "limit", required = false) Integer limit) {
+        return ResponseEntity.ok(ApiResponse.success(service.purgeLog(limit)));
+    }
+
     @GetMapping("/{id}")
     @Operation(
             summary = "Get one contact submission by id",
@@ -152,6 +172,42 @@ public class ContactController {
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> redrive(
             @PathVariable("id") String id) {
         return ResponseEntity.ok(ApiResponse.success(service.redrive(id)));
+    }
+
+    @PostMapping("/{id}/purge")
+    @Operation(
+            summary = "Purge a DEAD_LETTERED submission (operator-only removal)",
+            description = "Generation-fenced operator exit that removes exactly one quarantined row: "
+                    + "legal only while the submission is DEAD_LETTERED and only for the attempt "
+                    + "generation carried in the body. The row and its payload leave the registry, "
+                    + "its idempotency key is released (the same key may be submitted again) and "
+                    + "exactly one payload-free tombstone is appended to the bounded purge log. "
+                    + "Unlike /redrive, which spends the redrive budget, a purge ends the "
+                    + "submission. Any live status (QUEUED / DISPATCHING), a retryable FAILED row, "
+                    + "a terminal DELIVERED / CANCELLED row or a stale generation is 409 "
+                    + "CONTACT_TRANSITION_CONFLICT and leaves the row, its idempotency mapping and "
+                    + "the tombstone log unchanged; a second purge of the same id is 404 and writes "
+                    + "no second tombstone.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Purged: the tombstone written for the fenced generation",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                            description = "Missing or non-positive attempt generation "
+                                    + "(VALIDATION_ERROR)",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_SUBMISSION_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_TRANSITION_CONFLICT: not DEAD_LETTERED, or the "
+                                    + "attempt generation is stale",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactPurgeRecord>> purge(
+            @PathVariable("id") String id,
+            @Valid @RequestBody ContactPurgeRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(service.purge(id, request.attempt())));
     }
 
     @PostMapping("/{id}/heartbeat")
@@ -219,9 +275,11 @@ public class ContactController {
                     + "utiltools.contact.max-redrives budget, the DEAD_LETTERED count, how many of those "
                     + "rows have spent that redrive budget, how many rows are QUEUED or DISPATCHING, and "
                     + "the pending dispatch gate (workers + queue capacity). An empty registry answers "
-                    + "200 with zero counts (never 404). Pure read: no row, pendingAttempts counter or "
-                    + "CONTACT_SUBMIT journal entry is created and nothing is dispatched; counts only, "
-                    + "no name, email or message is returned.",
+                    + "200 with zero counts (never 404). purgedCount is the tombstone count of the purge "
+                    + "log, read from the same registry snapshot, so the DEAD_LETTERED and purged "
+                    + "populations reconcile. Pure read: no row, pendingAttempts counter or "
+                    + "CONTACT_SUBMIT journal entry is created, no tombstone is appended and nothing is "
+                    + "dispatched; counts only, no name, email or message is returned.",
             responses = {
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
                             description = "Aggregate counts of the dead-letter quarantine",
