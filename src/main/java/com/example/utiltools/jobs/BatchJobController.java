@@ -148,6 +148,42 @@ public class BatchJobController {
                 .body(ApiResponse.success(jobService.retry(jobId), "Job retried"));
     }
 
+    @PostMapping("/{jobId}/retry-failed")
+    @Operation(summary = "Rehash the failed items of a failed batch hash job",
+            description = "Recovery for a FAILED job with error BATCH_ITEM_HASH_FAILED, whose failed indices both "
+                    + "the worker and POST /api/v1/utils/jobs/{jobId}/retry deliberately skip. The body carries "
+                    + "expectedAttempt (the generation the operator observed, 1-based): on acceptance only the "
+                    + "failed-item evidence is cleared, the succeeded checkpoint prefix is preserved, attempt is "
+                    + "advanced by one and the job is requeued as QUEUED into the same client lane. Returns 202 with "
+                    + "the requeued snapshot, 400 VALIDATION_ERROR for a missing or non-positive expectedAttempt, 404 "
+                    + "JOB_NOT_FOUND for an unknown or evicted id, 409 JOB_RETRY_CONFLICT for a stale "
+                    + "expectedAttempt, a non-FAILED job, a FAILED job without failed items, a FAILED job with any "
+                    + "other error code, or an exhausted attempt budget (the whole snapshot is left byte-identical), "
+                    + "and 429 QUEUE_FULL or JOB_QUOTA_EXCEEDED when the requeue is refused by a saturated queue or "
+                    + "the client's active-job ceiling (the FAILED snapshot is restored exactly and no attempt is "
+                    + "consumed). The old FAILED attempt history row is preserved unchanged")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "202",
+                    description = "Requeued as QUEUED with attempt+1; failedItems and itemErrors cleared, "
+                            + "checkpoint preserved"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                    description = "VALIDATION_ERROR - expectedAttempt is missing, null or below 1"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                    description = "JOB_NOT_FOUND - unknown or already evicted job id"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                    description = "JOB_RETRY_CONFLICT - stale expectedAttempt, non-FAILED job, no failed items, "
+                            + "another error code or an exhausted attempt budget; nothing is mutated"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                    description = "QUEUE_FULL or JOB_QUOTA_EXCEEDED - the rehash is refused and the FAILED "
+                            + "snapshot is restored exactly, with no attempt consumed")
+    })
+    public ResponseEntity<ApiResponse<BatchHashJobResponse>> retryFailedItems(@PathVariable String jobId,
+            @Valid @RequestBody JobRetryFailedItemsRequest request) {
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .body(ApiResponse.success(
+                        jobService.retryFailedItems(jobId, request.expectedAttempt()), "Job failed items requeued"));
+    }
+
     @PostMapping("/{jobId}/heartbeat")
     @Operation(summary = "Renew a running job's execution lease",
             description = "Extends executionLeaseExpiresAt by utiltools.jobs.execution-lease-seconds and stamps "
