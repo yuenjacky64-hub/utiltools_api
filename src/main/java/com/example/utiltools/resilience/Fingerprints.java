@@ -32,4 +32,22 @@ public final class Fingerprints {
         String trimmed = candidate.trim();
         return WELL_FORMED.matcher(trimmed).matches() ? trimmed : DEFAULT;
     }
+
+    /**
+     * Strict counterpart of {@link #normalize(String)} for privileged paths: the caller must name a
+     * real fingerprint, so a missing, blank or malformed header is refused instead of being
+     * laundered into {@link #DEFAULT}.
+     *
+     * @return the trimmed key, verbatim; never {@code null} and never {@link #DEFAULT} by fallback
+     * @throws IllegalArgumentException when the trimmed candidate does not match
+     *         {@code [A-Za-z0-9_.:-]{1,64}}
+     */
+    public static String requireWellFormed(String candidate) {
+        String trimmed = candidate == null ? null : candidate.trim();
+        if (trimmed == null || !WELL_FORMED.matcher(trimmed).matches()) {
+            throw new IllegalArgumentException(
+                    HEADER + " must match [A-Za-z0-9_.:-]{1,64}");
+        }
+        return trimmed;
+    }
 }
