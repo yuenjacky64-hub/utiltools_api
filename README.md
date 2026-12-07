@@ -200,6 +200,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/jobs/{jobId}` | Poll job status: `QUEUED` / `RUNNING` / `CANCELLING` / `COMPLETED` / `FAILED` / `CANCELLED` |
 | `DELETE` | `/api/v1/utils/jobs/{jobId}` | Cancel a job: `QUEUED` → `CANCELLED` immediately, `RUNNING` → `CANCELLING` (`200`, idempotent, the worker stops at its next checkpoint); `409` `JOB_CANCELLATION_CONFLICT` for `COMPLETED`/`FAILED` |
 | `POST` | `/api/v1/utils/jobs/{jobId}/retry` | Requeue a `FAILED` job (`202`); `409` `JOB_RETRY_CONFLICT` for any other status or once `attempt` reaches `maxAttempts` |
+| `POST` | `/api/v1/utils/jobs/{jobId}/retry-failed` | Rehash the failed items of a `FAILED` job whose `error` is `BATCH_ITEM_HASH_FAILED` (`202`), body `{"expectedAttempt": n}`; clears only `failedItems`/`itemErrors`, keeps `checkpoint`, requeues `attempt+1`; `400` `VALIDATION_ERROR`, `404` `JOB_NOT_FOUND`, `409` `JOB_RETRY_CONFLICT` for a stale `expectedAttempt` or any ineligible state, `429` `QUEUE_FULL` / `JOB_QUOTA_EXCEEDED` with the `FAILED` snapshot restored |
 | `POST` | `/api/v1/utils/jobs/{jobId}/heartbeat` | Renew a `RUNNING` job's execution lease (`200`); `404` `JOB_NOT_FOUND`, `409` `JOB_RETRY_CONFLICT` unless `RUNNING`, `400` `BAD_REQUEST` once the lease has expired |
 | `GET` | `/api/v1/utils/jobs` | List job snapshots newest first; optional `status` filter and `limit` (default `20`, clamped to `1..100`) |
 | `GET` | `/api/v1/utils/jobs/quarantine-status` | Read-only operator view of the batch-hash failover budget: the configured `utiltools.jobs.max-auto-failovers`, whether automatic lease-expiry failover is enabled, the count of non-terminal jobs whose budget is spent, and the `FAILED` (`EXECUTION_LEASE_EXPIRED`) / `QUEUED` / retained counts; never submits, retries, cancels, evicts or reaps |
@@ -3291,12 +3292,72 @@ gets the same `429 QUEUE_FULL` as on submission, so the retry can simply be repe
 Cancellation is idempotent: repeating the same `DELETE` on an already-`CANCELLED` job returns **`200`** with the
 identical snapshot (`jobId`, `status`, `completedAt` unchanged) rather than a conflict, and repeating it on a
 `CANCELLING` job returns **`200`** with the same `CANCELLING` snapshot (the request is already recorded). A
-`COMPLETED` or `FAILED` job returns `409 JOB_CANCELLATION_CONFLICT` (see [E](#e-failure-modes)), and an unknown or
+`COMPLETED` or `FAILED` job returns `409 JOB_CANCELLATION_CONFLICT` (see [F](#f-failure-modes)), and an unknown or
 already-evicted `jobId` returns `404 JOB_NOT_FOUND`. The cancelled snapshot — and its `idempotencyKey` mapping —
 stays pollable for `utiltools.jobs.retention-seconds` and is then evicted like any other terminal job, so a
 duplicate submission with the same key observes the `CANCELLED` snapshot until the retention cutoff elapses.
 
-#### E. Failure modes
+#### E. Rehash only the failed items (202 Accepted)
+
+`POST /api/v1/utils/jobs/{jobId}/retry-failed` is the recovery path for a job that finished `FAILED` with
+`error: BATCH_ITEM_HASH_FAILED`. A plain `POST …/retry` cannot help there: both the worker (`isProcessed`,
+INV-PI-3) and the retry path deliberately skip every index already recorded as succeeded **or** failed, so the
+retried attempt has nothing left to hash and re-enters `FAILED` with the same code. The rehash route makes exactly
+the previously failed indices eligible again, without discarding the completed work.
+
+The body carries the generation the operator observed, so a stale view cannot clear the evidence of a generation
+it never saw:
+
+```bash
+curl -i -X POST http://localhost:8080/api/v1/utils/jobs/3f6b0c2e-9a54-4f01-8d47-5b2da1f0e8c3/retry-failed \
+  -H 'Content-Type: application/json' \
+  -d '{"expectedAttempt": 1}'
+```
+
+**Response — `202 Accepted`, requeued as attempt 2:**
+```json
+{
+  "success": true,
+  "message": "Job failed items requeued",
+  "data": {
+    "jobId": "3f6b0c2e-9a54-4f01-8d47-5b2da1f0e8c3",
+    "status": "QUEUED",
+    "itemCount": 3,
+    "attempt": 2,
+    "maxAttempts": 3,
+    "attempts": [
+      { "attempt": 1, "status": "FAILED", "error": "BATCH_ITEM_HASH_FAILED",
+        "succeededItems": [0, 2], "failedItems": [1] }
+    ],
+    "completedItems": 2,
+    "succeededItems": [0, 2],
+    "failedItems": []
+  },
+  "timestamp": "2026-10-31T19:12:09.004112Z"
+}
+```
+
+Admission is atomic under the job's monitor and mirrors `retry` in every guarantee: the same client's quota is
+reserved before any field is touched, the requeued attempt re-enters the same per-client lane at its tail, it
+captures the caller's request id as its generation, and its `BATCH_HASH` journal entry is opened only when a
+worker admits it and closed exactly once on `COMPLETED`/`FAILED`. The **only** state cleared is `failedItems` and
+its paired `itemErrors`; the `checkpoint` survives, so `completedItems`, `succeededItems` and every earlier digest
+are untouched and the new attempt hashes **only** the previously failed indices, publishing `results` in input
+order once every index is durably hashed. `attempt` advances by one, `status` becomes `QUEUED`, the
+`startedAt`/`completedAt`/`error`/`results`/lease stamps are cleared, any configured `deadlineSeconds` restarts
+from the rehash instant, and the attempt-1 history row is preserved unchanged — the generation fence still keeps
+the replaced worker (or any late worker) from writing into the new attempt.
+
+| Situation | HTTP | `error` | Notes |
+| :--- | :--- | :--- | :--- |
+| `FAILED` / `BATCH_ITEM_HASH_FAILED` job with failed items, `expectedAttempt` = current `attempt`, `attempt` < `maxAttempts` | `202 ACCEPTED` | — | Requeued as `QUEUED` attempt+1; only `failedItems`/`itemErrors` cleared, `checkpoint` preserved |
+| `expectedAttempt` missing, `null` or below `1` | `400 BAD_REQUEST` | `VALIDATION_ERROR` | `expectedAttempt` is required and 1-based; the job is untouched |
+| Unknown or already-evicted `jobId` | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Resubmit the batch |
+| Stale `expectedAttempt`, a non-`FAILED` job, a `FAILED` job with no failed items, a `FAILED` job with another `error` code, or `attempt` already at `maxAttempts` | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Nothing is mutated: the snapshot stays byte-identical. Resubmit if the attempt budget is spent |
+| Queue saturated | `429 TOO_MANY_REQUESTS` | `QUEUE_FULL` | The exact pre-call `FAILED` snapshot is restored (including `attempt`, `completedAt`, `error`, `deadlineAt`, `checkpoint`, `failedItems`, `itemErrors`), the request-id mapping is dropped, the reservation is released once and **no** attempt is consumed — repeat once capacity frees |
+| Client already holds `utiltools.jobs.max-active-jobs-per-client` non-terminal jobs | `429 TOO_MANY_REQUESTS` | `JOB_QUOTA_EXCEEDED` | Same restoration guarantee as `QUEUE_FULL`; retry once one of your own jobs finishes |
+
+#### F. Failure modes
 
 | Situation | HTTP | `error` | What to do |
 | :--- | :--- | :--- | :--- |
@@ -3312,7 +3373,7 @@ duplicate submission with the same key observes the `CANCELLED` snapshot until t
 | Unsupported `algorithm` | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | The rejection is per item like any other item-level failure: every index throws `Unsupported hash algorithm: …`, so `failedItems` is `0..itemCount-1`, `completedItems` stays `0`, `results` stays `null` and the job ends `FAILED`. Fix the algorithm and resubmit with a **new** `idempotencyKey` (or none) — `POST …/retry` re-runs the same rejected algorithm, and since every index is already recorded failed it has nothing left to hash and re-enters `FAILED` with this same code. Reusing the failed job's key replays its cached `FAILED` snapshot instead of re-executing |
 | Blank/empty `items` | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Send a non-empty list of non-blank strings (max 1000) |
 
-#### F. Batch job configuration
+#### G. Batch job configuration
 
 ```properties
 # Batch hash jobs (bounded async execution)
@@ -3335,12 +3396,12 @@ utiltools.jobs.max-auto-failovers=0
 | `utiltools.jobs.cleanup-interval-ms` | `60000` | Interval of the scheduled eviction pass (`@EnableScheduling`); `QUEUED`/`RUNNING`/`CANCELLING` jobs are never evicted, and `CANCELLED` jobs are evicted on the same retention cutoff as `COMPLETED`/`FAILED` |
 | `utiltools.jobs.max-attempts` | `3` | Ceiling on execution attempts per job, where the first submission is attempt `1`; a `FAILED` job at this count answers `409 JOB_RETRY_CONFLICT`. Values below `1` are clamped to `1`. Global — it is not settable per request |
 | `utiltools.jobs.default-deadline-seconds` | `0` | Server default total-life bound (seconds) applied when a request omits `deadlineSeconds`; it covers **queue wait plus execution** and, once `deadlineAt` passes, moves the job to `FAILED` with `JOB_DEADLINE_EXCEEDED` while keeping the checkpoint prefix for a retry. `0` disables the default, so a deploy that never sets it behaves exactly as before. Anything outside `0..3600` fails startup |
-| `utiltools.jobs.max-active-jobs-per-client` | `20` | Ceiling on one client's concurrent **non-terminal** jobs (`QUEUED`, `RUNNING` or `CANCELLING`), keyed by the same identity the rate limiter resolves (see [G](#g-rate-limiting-interaction-explicit-decision)); one more submission answers `429 JOB_QUOTA_EXCEEDED` with `limit` and `activeJobs` in `details`. A slot is released as each job reaches `COMPLETED`, `FAILED` or `CANCELLED` — a `DELETE` on a `RUNNING` job records the cancellation without releasing the slot, which is released once by the terminal `CANCELLED` write. Values below `1` fail startup. Set it at or above `worker-count + queue-capacity` to restore pre-quota (unbounded per client) admission |
+| `utiltools.jobs.max-active-jobs-per-client` | `20` | Ceiling on one client's concurrent **non-terminal** jobs (`QUEUED`, `RUNNING` or `CANCELLING`), keyed by the same identity the rate limiter resolves (see [I](#i-rate-limiting-interaction-explicit-decision)); one more submission answers `429 JOB_QUOTA_EXCEEDED` with `limit` and `activeJobs` in `details`. A slot is released as each job reaches `COMPLETED`, `FAILED` or `CANCELLED` — a `DELETE` on a `RUNNING` job records the cancellation without releasing the slot, which is released once by the terminal `CANCELLED` write. Values below `1` fail startup. Set it at or above `worker-count + queue-capacity` to restore pre-quota (unbounded per client) admission |
 | `utiltools.jobs.max-retained-jobs` | `1000` | Hard cap on retained **terminal** rows (`COMPLETED`, `FAILED`, `CANCELLED`) in the in-memory registry, enforced together with `retention-seconds`: once the cap is exceeded the oldest terminal job by `completedAt` is unregistered (with its idempotency key) so a fast submit/complete churn cannot grow the registry without bound. `QUEUED`, `RUNNING` and `CANCELLING` rows are never evicted, so the registry stays at or below `max-retained-jobs + worker-count + queue-capacity` rows. Values below `1` fail startup |
 
 | `utiltools.jobs.max-auto-failovers` | `0` | Bounded automatic recovery from a lapsed execution lease: `0` keeps today's behaviour (a reaped `RUNNING` job ends `FAILED` / `EXECUTION_LEASE_EXPIRED` and needs `POST …/retry`), `N` lets the reaper redrive such a job as `attempt + 1` from its checkpoint at most `N` times per job. Negative values fail startup. Global - it is not settable per request |
 
-#### F. Fair per-client queue admission (bounded starvation)
+#### H. Fair per-client queue admission (bounded starvation)
 
 Accepted jobs are **not** handed straight to the worker pool. Each submission first joins a
 per-client FIFO *lane* keyed by the same normalized client identity the rate limiter and the
@@ -3403,7 +3464,7 @@ client's queued lane depth (`queuedJobsForClient`), and the `dispatchedInFlight`
 counter serializes round-robin order in the dispatcher. No `BatchHashJobResponse` field or
 controller endpoint changed.
 
-#### G. Rate limiting interaction (explicit decision)
+#### I. Rate limiting interaction (explicit decision)
 
 All six jobs endpoints live under `/api/v1/utils/**`, so they are **not exempt** from `RateLimitFilter`
 (see [Rate Limiting](#-rate-limiting)): every `POST /api/v1/utils/jobs/hash`, every
@@ -3435,7 +3496,7 @@ route either. Consequences:
   after it becomes terminal — `COMPLETED`, `FAILED` **or** `CANCELLED` (the scheduled eviction pass runs every
   `utiltools.jobs.cleanup-interval-ms`).
 
-#### H. List jobs (200 OK, bounded & newest first)
+#### J. List jobs (200 OK, bounded & newest first)
 
 `GET /api/v1/utils/jobs` enumerates the jobs the in-memory registry currently holds, so a client that lost a
 `jobId` — or an operator inspecting the live `QUEUED` / `RUNNING` workload — can recover without guessing ids.
