@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1248%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1261%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -68,7 +68,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1248 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1261 unit and integration tests)
 
 ---
 
@@ -222,8 +222,9 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, or the lease has already expired (a dead lease is never revived); journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
-| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
+| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
+| `POST` | `/api/v1/utils/maintenance/passes/{pass}/detach` | The fenced release of a timed-out attempt that ignores interruption: detaches the *named* abandoned attempt (`expectedAttemptId`, `1..64` printable characters, exactly as reported by `GET /passes`) from the pass slot exactly once with a `reason` of `1..200` printable characters (`200` with the updated pass row); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` with `details.reason` `NO_ABANDONED_ATTEMPT` / `ATTEMPT_ID_MISMATCH` and no state change; it is not a circuit transition and writes no audit row |
 | `POST` | `/api/v1/utils/maintenance/suspend` | Operator fence around **all eight** passes: requires a `reason` of `1..200` printable characters (ISO control characters and blank values are `400` `VALIDATION_ERROR`) and returns the generated `suspensionId`, `suspendedAt` and `reason`; from then on every arriving tick is recorded as `SUSPENDED` without invoking a body or touching circuit state, failure counts, probe leases or success/failure counters; a second suspend while a gate is active is `409` `PASS_SUSPENSION_CONFLICT` and changes nothing |
 | `POST` | `/api/v1/utils/maintenance/resume` | The token-fenced release of the gate: requires the exact active `suspensionId`; a missing, blank, oversized or stale token, or a resume with no gate active, is `409` `PASS_SUSPENSION_CONFLICT` and leaves the gate and every pass row byte-identical; resume resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN` stays `OPEN` |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
@@ -3682,7 +3683,10 @@ a `PassTimeoutException`, so the lane is released and the existing failure thres
 probe lease quarantine the pass instead of letting a hung tick look healthy forever. A body that
 ignores the interrupt stays alive as that pass's single *abandoned* attempt: further ticks for the
 same pass are refused without spawning threads and counted as `overruns`, and at most 8 attempt
-threads can be alive at once. The flag clears as soon as the abandoned body exits, after which
+threads can be alive at once. The flag clears as soon as the abandoned body exits, or — if the body never
+exits — when an operator releases it with
+`POST /api/v1/utils/maintenance/passes/{pass}/detach`, which frees the pass slot and its attempt
+unit exactly once so a fresh body and an audited reset can follow without a restart; either way
 normal closed or half-open recovery proceeds. Attempt threads are daemons, so they never defeat
 `await-termination-seconds` or block JVM exit.
 
@@ -3740,9 +3744,12 @@ termination; maintenance threads are daemons, so a zero grace period never block
         "timeouts": 1,
         "lastTimeoutAt": "2026-01-01T00:00:00Z",
         "overrunning": false,
+        "abandonedAttemptId": null,
         "overruns": 0,
         "resets": 1,
-        "lastResetAt": "2026-01-01T00:02:00Z"
+        "lastResetAt": "2026-01-01T00:02:00Z",
+        "detaches": 0,
+        "lastDetachAt": null
       }
     ],
     "auditSize": 1,
@@ -3779,9 +3786,12 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | `passes[].timeouts` | Ticks of this pass that outlived `timeoutMs` and were recorded as failures |
 | `passes[].lastTimeoutAt` | When this pass was last timed out (`null` until it happens) |
 | `passes[].overrunning` | `true` while a timed-out body for this pass is still alive and blocking new attempts |
+| `passes[].abandonedAttemptId` | Stable identifier (`passName-sequence`) of that abandoned attempt, reported only while it blocks the pass; `null` otherwise |
 | `passes[].overruns` | Ticks refused before admission because of `overrunning` or the 8-attempt cap |
 | `passes[].resets` | Accepted operator resets of this pass (`POST .../reset`); refused resets never move it |
 | `passes[].lastResetAt` | When this pass was last reset by an operator (`null` until one is accepted) |
+| `passes[].detaches` | Accepted operator detaches of this pass (`POST .../detach`); refused detaches never move it |
+| `passes[].lastDetachAt` | When an abandoned attempt of this pass was last detached (`null` until one is accepted) |
 | `auditSize` / `auditCapacity` | Rows currently held in the guard's bounded audit trail, and its cap (`128`) |
 | `suspension` | Process-wide operator gate: `suspended`, plus `suspensionId` / `suspendedAt` / `reason` while a gate is active (`null` otherwise) |
 | `recentTransitions` | Bounded (`<= 20`) newest-first list of state transitions |
@@ -3790,7 +3800,8 @@ The route is a pure projection of read-only guard accessors: polling it never ad
 claims a probe lease or moves a counter, and it cannot quarantine, reset or suspend a pass.
 
 Both `GET` routes are strictly read-only: they schedule, cancel, and mutate no maintenance pass.
-The only mutating maintenance routes are the operator reset and the suspension gate pair below.
+The only mutating maintenance routes are the operator reset, the operator detach and the
+suspension gate pair below.
 
 ### Pass reset endpoint (operator)
 
@@ -3833,6 +3844,50 @@ recorded. `details.reason` carries the stable token:
 the normalised pass name, `CircuitState` enum names and integer counters — never from an attempt
 body's exception text or any other caller-supplied text. Concurrent or retried resets are
 single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no extra audit row.
+
+### Pass detach endpoint (operator)
+
+A body that ignores interruption outlives `pass-timeout-ms` as that pass's single *abandoned*
+attempt: it is reported as `overrunning: true` with an `abandonedAttemptId`, and while it is alive
+every later tick is refused as `OVERRUN` and a reset is refused with `409 ATTEMPT_ALIVE`. The JVM
+cannot stop such a thread, so the operator releases the slot instead of the thread:
+
+```http
+POST /api/v1/utils/maintenance/passes/RATE_LIMIT_EVICT_IDLE_BUCKETS/detach
+Content-Type: application/json
+
+{ "expectedAttemptId": "RATE_LIMIT_EVICT_IDLE_BUCKETS-7", "reason": "body ignores interruption" }
+```
+
+| Component | Rule |
+| :--- | :--- |
+| `{pass}` | A `MaintenancePass` name (case-insensitive); anything else is `400 BAD_REQUEST` with a bounded (<= 40 char) echo of the value |
+| `expectedAttemptId` | Required; the exact `abandonedAttemptId` the operator observed (`1..64` printable characters). A missing, blank, oversized or control-bearing value is `400 VALIDATION_ERROR` |
+| `reason` | Required; `1..200` printable characters. A blank, oversized or control-bearing value is `400 VALIDATION_ERROR` |
+
+**Success (`200`).** The named attempt is detached from the pass slot: `abandonedAttemptId` becomes
+`null`, `overrunning` becomes `false`, `detaches` increments and `lastDetachAt` is stamped. The
+attempt's `liveAttemptThreads` unit is released exactly once, so the pass can admit a fresh body
+immediately — even while the detached thread is still running — and the following
+`POST .../reset` on an `OPEN` pass is accepted. When the detached thread finally exits it releases
+nothing, clears no flag and moves no counter of the newer attempt. Detach is **not** a circuit
+transition: state, `consecutiveFailures`, `nextProbeAt`, the probe lease, the failure window and the
+guard's audit trail are all untouched, and no `AuditJournalService` entry is written — the operator's
+audited step stays the reset. The response body is the updated `passes[]` row.
+
+**Refusal (`409 PASS_RESET_CONFLICT`).** The request is refused *before* any mutation — the pass row,
+the audit trail and every counter are byte-identical afterwards. `details.reason` carries the stable
+token:
+
+| `details.reason` | Meaning |
+| :--- | :--- |
+| `NO_ABANDONED_ATTEMPT` | This pass has no live abandoned attempt (nothing to detach, or the body already exited) |
+| `ATTEMPT_ID_MISMATCH` | The pass is overrunning, but the live abandoned attempt carries a different token (a newer tick was abandoned since the operator read the row) |
+
+`details` also echoes the bounded `pass`, `actualState` and `actualConsecutiveFailures`; the message
+is clamped to 200 characters and never contains the caller's token or reason text. Concurrent or
+retried detaches are single-winner: the loser sees `NO_ABANDONED_ATTEMPT` (or
+`ATTEMPT_ID_MISMATCH`) with no extra mutation.
 
 ### Suspension gate endpoint pair (operator)
 

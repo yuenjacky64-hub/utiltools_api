@@ -17,13 +17,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -249,6 +252,103 @@ final class MaintenancePassStatusTest {
      * Standalone MVC with the application's date rendering (ISO-8601 strings, not epoch numbers),
      * so the JSON contract asserted here is the one the running app serves.
      */
+    @Test
+    @DisplayName("GET /passes publishes abandonedAttemptId/detaches/lastDetachAt and POST detach follows 200/400/409")
+    void shouldReportAbandonedAttemptIdAndDetachTelemetry() throws Exception {
+        MaintenancePass pass = MaintenancePass.CONTACT_REAP_SCHEDULED;
+        int index = pass.ordinal();
+
+        // a clean guard reports the new fields as absent (null) and zero
+        mockMvc.perform(get("/api/v1/utils/maintenance/passes"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.passes[" + index + "].abandonedAttemptId").doesNotExist())
+                .andExpect(jsonPath("$.data.passes[" + index + "].detaches").value(0))
+                .andExpect(jsonPath("$.data.passes[" + index + "].lastDetachAt").doesNotExist())
+                .andExpect(jsonPath("$.data.passes[" + index + "].overrunning").value(false));
+
+        MaintenanceSchedulingProperties timing =
+                new MaintenanceSchedulingProperties(8, "maintenance-", 5, 3, 1, 60_000L, 10_000L, 120L);
+        MaintenancePassGuard timedGuard = new MaintenancePassGuard(timing,
+                Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC));
+        MockMvc timed = buildMockMvc(new SchedulerStatusController(taskScheduler, timing, timedGuard));
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            assertThatThrownBy(() -> timedGuard.run(pass, () -> {
+                while (true) {
+                    try {
+                        release.await();
+                        return;
+                    } catch (InterruptedException ignored) {
+                        // deliberately stubborn: stays alive past the pass deadline
+                    }
+                }
+            })).isInstanceOf(PassTimeoutException.class);
+            String token = timedGuard.snapshot().stream()
+                    .filter(snapshot -> snapshot.pass() == pass)
+                    .findFirst()
+                    .orElseThrow()
+                    .abandonedAttemptId();
+            assertThat(token).isNotNull();
+
+            timed.perform(get("/api/v1/utils/maintenance/passes"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.passes[" + index + "].abandonedAttemptId").value(token))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].overrunning").value(true))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].detaches").value(0))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].lastDetachAt").doesNotExist());
+
+            String detachPath = "/api/v1/utils/maintenance/passes/" + pass.name() + "/detach";
+            timed.perform(post(detachPath).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttemptId\":\"" + pass.name() + "-9999\","
+                                    + "\"reason\":\"stale token\"}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("PASS_RESET_CONFLICT"))
+                    .andExpect(jsonPath("$.details.reason").value("ATTEMPT_ID_MISMATCH"));
+            timed.perform(post("/api/v1/utils/maintenance/passes/NOT_A_PASS/detach")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttemptId\":\"" + token + "\",\"reason\":\"unknown\"}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+            timed.perform(post(detachPath).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"reason\":\"missing token\"}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details").isArray());
+            timed.perform(post(detachPath).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttemptId\":\"   \",\"reason\":\"blank token\"}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+            // unparsable JSON keeps the shared 400 BAD_REQUEST mapping of GlobalExceptionHandler
+            timed.perform(post(detachPath).contentType(MediaType.APPLICATION_JSON).content("{not json"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+            timed.perform(post(detachPath).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttemptId\":\"" + token + "\","
+                                    + "\"reason\":\"operator detached the wedged attempt\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.pass").value(pass.name()))
+                    .andExpect(jsonPath("$.data.abandonedAttemptId").doesNotExist())
+                    .andExpect(jsonPath("$.data.overrunning").value(false))
+                    .andExpect(jsonPath("$.data.detaches").value(1))
+                    .andExpect(jsonPath("$.data.lastDetachAt").value("2026-01-01T00:00:00Z"))
+                    .andExpect(jsonPath("$.data.state").value(CircuitState.CLOSED.name()));
+
+            timed.perform(get("/api/v1/utils/maintenance/passes"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.passes[" + index + "].abandonedAttemptId").doesNotExist())
+                    .andExpect(jsonPath("$.data.passes[" + index + "].detaches").value(1))
+                    .andExpect(jsonPath("$.data.passes[" + index + "].lastDetachAt")
+                            .value("2026-01-01T00:00:00Z"));
+        } finally {
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+            while (timedGuard.liveAttemptThreads() > 0 && System.nanoTime() < deadline) {
+                Thread.sleep(20L);
+            }
+        }
+    }
+
     private MockMvc buildMockMvc(SchedulerStatusController controller) {
         mapper = JsonMapper.builder()
                 .addModule(new JavaTimeModule())

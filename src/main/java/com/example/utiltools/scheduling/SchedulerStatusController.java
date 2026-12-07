@@ -114,6 +114,32 @@ public class SchedulerStatusController {
         return ApiResponse.success(row(snapshot));
     }
 
+    @Operation(summary = "Detach one wedged abandoned attempt from its maintenance pass",
+            description = "Operator-fenced release of the exact abandoned attempt named by "
+                    + "expectedAttemptId: the pass's abandoned slot is compare-and-cleared, that "
+                    + "attempt's slot unit is released exactly once and the pass's detaches counter "
+                    + "moves. The breaker state, failure counters and audit trail are untouched, so "
+                    + "the operator's audited step remains the following reset. A stale token or a "
+                    + "pass with no abandoned attempt is a bounded 409 PASS_RESET_CONFLICT with no "
+                    + "state change.")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                description = "The attempt is detached; the updated pass row is returned"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                description = "VALIDATION_ERROR for a malformed body, BAD_REQUEST for an unknown pass"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                description = "PASS_RESET_CONFLICT: NO_ABANDONED_ATTEMPT or ATTEMPT_ID_MISMATCH")
+    })
+    @PostMapping("/passes/{pass}/detach")
+    public ApiResponse<MaintenancePassesResponse.Row> detachAbandonedAttempt(
+            @PathVariable("pass") String pass,
+            @Valid @RequestBody PassDetachRequest request) {
+        MaintenancePass target = resolvePass(pass);
+        MaintenancePassGuard.PassSnapshot snapshot = guard.detachAbandoned(target,
+                request.expectedAttemptId(), request.reason());
+        return ApiResponse.success(row(snapshot));
+    }
+
     @Operation(summary = "Suspend every scheduled maintenance pass process-wide",
             description = "Closes the operator gate: every tick arriving afterwards records "
                     + "Outcome.SUSPENDED without invoking its body and without touching the breaker, "
@@ -190,7 +216,8 @@ public class SchedulerStatusController {
         return new MaintenancePassesResponse.Row(p.pass().name(), p.state(),
                 p.consecutiveFailures(), p.lastOutcome().name(), p.lastFailureAt(),
                 p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped(),
-                p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(), p.overruns(),
-                p.resets(), p.lastResetAt(), p.suspended(), p.lastSuspendedAt());
+                p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(),
+                p.abandonedAttemptId(), p.overruns(), p.resets(), p.lastResetAt(), p.suspended(),
+                p.lastSuspendedAt(), p.detaches(), p.lastDetachAt());
     }
 }
