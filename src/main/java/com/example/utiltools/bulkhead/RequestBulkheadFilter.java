@@ -86,11 +86,13 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
             return;
         }
 
-        // Resolved once, before admission: the same identity the rate limiter used for this request.
-        String clientKey = ClientKeyResolver.resolve(request, rateLimitProperties);
-
         Optional<RequestBulkhead.Permit> admitted;
         try {
+            // Resolved once, before admission: the same identity the rate limiter used for this
+            // request. Resolution lives INSIDE the guard on purpose, exactly like
+            // RateLimitFilter's own resolve, so a throwing resolver fails open instead of turning
+            // every /api/v1/utils/* request into a 500.
+            String clientKey = ClientKeyResolver.resolve(request, rateLimitProperties);
             admitted = bulkhead.tryAdmit(clientKey);
         } catch (RuntimeException ex) {
             // Totality: a broken bulkhead must never take the utility endpoints down.

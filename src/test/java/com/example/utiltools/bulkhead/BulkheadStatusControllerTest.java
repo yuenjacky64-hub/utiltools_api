@@ -131,8 +131,8 @@ class BulkheadStatusControllerTest {
     }
 
     @Test
-    @DisplayName("status adds aggregate fairness observability and never exposes a client key")
-    void statusReportsAggregateFairnessWithoutExposingClientKeys() throws Exception {
+    @DisplayName("saturated status adds the fairness fields, mutates nothing and exposes no client key")
+    void statusExposesFairnessFieldsAndMutatesNothingWhenSaturated() throws Exception {
         BulkheadProperties properties = new BulkheadProperties(true, 1, 5_000L, false);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
         RequestBulkhead.Permit held = bulkhead.tryAdmit("203.0.113.5").orElseThrow();
@@ -151,6 +151,7 @@ class BulkheadStatusControllerTest {
             Thread.sleep(5L);
         }
         assertThat(bulkhead.snapshot().waitingClients()).isEqualTo(1);
+        RequestBulkhead.Snapshot beforeStatus = bulkhead.snapshot();
 
         MvcResult result = mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
                 .andExpect(status().isOk())
@@ -175,6 +176,14 @@ class BulkheadStatusControllerTest {
                 "waiting", "admittedTotal", "rejectedTotal");
         assertThat(data.size()).isEqualTo(10);
         assertThat(body).doesNotContain("203.0.113.5").doesNotContain("198.51.100.7");
+
+        RequestBulkhead.Snapshot afterStatus = bulkhead.snapshot();
+        assertThat(afterStatus.active()).as("a saturated status read admits nothing")
+                .isEqualTo(beforeStatus.active());
+        assertThat(afterStatus.waiting()).isEqualTo(beforeStatus.waiting());
+        assertThat(afterStatus.waitingClients()).isEqualTo(beforeStatus.waitingClients());
+        assertThat(afterStatus.admittedTotal()).isEqualTo(beforeStatus.admittedTotal());
+        assertThat(afterStatus.rejectedTotal()).isEqualTo(beforeStatus.rejectedTotal());
 
         held.release();
         assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();

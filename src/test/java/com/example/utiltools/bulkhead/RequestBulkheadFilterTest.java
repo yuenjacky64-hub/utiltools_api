@@ -525,7 +525,7 @@ class RequestBulkheadFilterTest {
 
     @Test
     @DisplayName("the filter admits under the key ClientKeyResolver resolves and releases async permits once")
-    void filterUsesResolvedClientKeyAndReleasesAsyncPermitExactlyOnce() throws Exception {
+    void filterPassesResolvedClientKeyAndReleasesAsyncPermitOnce() throws Exception {
         RateLimitProperties trusted = rateLimit(true);
         BulkheadProperties properties = properties(true, 1, 5_000L);
         RequestBulkhead bulkhead = new RequestBulkhead(properties);
@@ -581,6 +581,52 @@ class RequestBulkheadFilterTest {
         asyncContext.complete();
         assertThat(asyncBulkhead.snapshot().admittedTotal()).as("one permit, one release").isEqualTo(2);
         assertThat(asyncBulkhead.snapshot().active()).isZero();
+
+        // The normalized key the resolver publishes for a request without a usable address must be
+        // the key the filter admits under: holding UNKNOWN_CLIENT suffices to refuse that request.
+        BulkheadProperties unknownProperties = properties(true, 1, 0L);
+        RequestBulkhead unknownBulkhead = new RequestBulkhead(unknownProperties);
+        RequestBulkheadFilter unknownFilter = filter(unknownBulkhead, unknownProperties);
+        RequestBulkhead.Permit unknownHolder =
+                unknownBulkhead.tryAdmit(ClientKeyResolver.UNKNOWN_CLIENT).orElseThrow();
+        MockHttpServletRequest keyless = request(UTILS_PATH);
+        keyless.setRemoteAddr("");
+        AtomicBoolean keylessRan = new AtomicBoolean();
+        MockHttpServletResponse keylessResponse = new MockHttpServletResponse();
+        unknownFilter.doFilter(keyless, keylessResponse, (req, res) -> keylessRan.set(true));
+        assertThat(keylessRan).as("the same key is already held, so the request is refused").isFalse();
+        assertThat(keylessResponse.getStatus()).isEqualTo(429);
+        assertThat(unknownBulkhead.snapshot().rejectedTotal()).isEqualTo(1);
+        unknownHolder.release();
+
+        // A resolver throw must fail open like every other bulkhead failure: the request still runs,
+        // never reaches the rejection path, and leaves no counter or lane behind.
+        BulkheadProperties unreadableProperties = properties(true, 1, 0L);
+        RequestBulkhead unreadableBulkhead = new RequestBulkhead(unreadableProperties);
+        RequestBulkhead.Permit unreadableHolder = unreadableBulkhead.tryAdmit().orElseThrow();
+        RequestBulkheadFilter unreadableFilter = filter(unreadableBulkhead, unreadableProperties);
+        AtomicBoolean unreadableRan = new AtomicBoolean();
+        MockHttpServletResponse unreadableResponse = new MockHttpServletResponse();
+        unreadableFilter.doFilter(unreadableRequest(), unreadableResponse,
+                (req, res) -> unreadableRan.set(true));
+        assertThat(unreadableRan).as("a throwing resolver must not fail the request").isTrue();
+        assertThat(unreadableResponse.getStatus()).isEqualTo(200);
+        RequestBulkhead.Snapshot afterUnreadable = unreadableBulkhead.snapshot();
+        assertThat(afterUnreadable.active()).isEqualTo(1);
+        assertThat(afterUnreadable.admittedTotal()).isEqualTo(1);
+        assertThat(afterUnreadable.rejectedTotal()).isZero();
+        assertThat(afterUnreadable.waitingClients()).isZero();
+        unreadableHolder.release();
+    }
+
+    /** A request whose client identity cannot be resolved: the resolver itself throws. */
+    private static MockHttpServletRequest unreadableRequest() {
+        return new MockHttpServletRequest("GET", UTILS_PATH) {
+            @Override
+            public String getRemoteAddr() {
+                throw new IllegalStateException("remote address unavailable");
+            }
+        };
     }
 
     private static void startFilterRun(RequestBulkheadFilter filter, String clientIp, AtomicBoolean ran,

@@ -9,6 +9,8 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.springframework.stereotype.Component;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import com.example.utiltools.ratelimit.ClientKeyResolver;
 
@@ -34,6 +36,8 @@ import com.example.utiltools.ratelimit.ClientKeyResolver;
  */
 @Component
 public class RequestBulkhead {
+
+    private static final Logger log = LoggerFactory.getLogger(RequestBulkhead.class);
 
     /** Stable error code published on the 429 rejection envelope. */
     public static final String BULKHEAD_FULL = "BULKHEAD_FULL";
@@ -137,7 +141,14 @@ public class RequestBulkhead {
     public Snapshot snapshot() {
         lock.lock();
         try {
-            int available = Math.max(0, maxConcurrent - active);
+            int available = maxConcurrent - active;
+            if (available < 0) {
+                // An over-admission is an accounting bug: keep the documented non-negative field
+                // honest, but make the violation audible instead of hiding it behind a clamp.
+                log.warn("bulkhead active permits ({}) exceed maxConcurrent ({}); available clamped to 0",
+                        active, maxConcurrent);
+                available = 0;
+            }
             return new Snapshot(properties.enabled(), maxConcurrent, properties.maxWaitMs(), active,
                     available, waiting, admittedTotal.get(), rejectedTotal.get(), lanes.size(),
                     perClientFairness);
@@ -214,6 +225,10 @@ public class RequestBulkhead {
         try {
             if (active > 0) {
                 active--;
+            } else {
+                // The bound is kept, but an underflow means a permit was released without ever
+                // being counted: surface it at debug level instead of hiding the accounting bug.
+                log.debug("bulkhead permit released with no active permit held; active stays {}", active);
             }
             drain();
         } finally {
