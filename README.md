@@ -1990,8 +1990,8 @@ populated only when a cached result is served).
 maximum nesting depth, the total node count, one counter per node type, the leaf count and the number of
 distinct object field names. `json` is a string holding the document and is parsed exactly once by the shared
 Jackson `ObjectMapper`, so the answer depends only on the text and the call is replay-stable. The journalled
-operation is `json/summary` (`JSON_SUMMARY`), so the call appears in the audit journal with `SUCCEEDED` state
-and replays as `VERIFIED`.
+operation is `json/summary` (`JSON_SUMMARY`), so a successful call appears in the audit journal with `SUCCEEDED`
+state and replays as `VERIFIED`.
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/utils/json/summary \
@@ -2033,8 +2033,11 @@ curl -X POST http://localhost:8080/api/v1/utils/json/summary \
   repeated at two depths counts once (`distinctKeys` is a set size, not a key total).
 - **Bounds.** Malformed `json` returns **HTTP 400** `BAD_REQUEST`; a document nested deeper than 64 levels or
   carrying more than 100,000 nodes is rejected with **HTTP 400** `BAD_REQUEST` instead of being traversed
-  without limit; a blank or over-long field returns **HTTP 400** `VALIDATION_ERROR`. A rejected call opens no
-  journal entry.
+  without limit; a blank or over-long field returns **HTTP 400** `VALIDATION_ERROR`. The three service-level
+  refusals are raised inside the journalling seam, so each of them leaves a `JSON_SUMMARY` entry with
+  `state = FAILED` and `errorCode = BAD_REQUEST` and appends no `SUCCEEDED` entry, which also means a refused
+  call is never replayed. Only a blank or over-long body (`VALIDATION_ERROR`, raised while Spring MVC resolves
+  the `@Valid` argument) opens no journal entry at all.
 
 ---
 
