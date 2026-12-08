@@ -16,7 +16,8 @@ import org.springframework.web.bind.annotation.RestController;
  * {@code shouldNotFilter} so saturation stays observable exactly when the bulkhead is full; it is
  * <em>not</em> exempt from the rate limiter, which still runs in front of it. It only reads via
  * {@link RequestBulkhead#snapshot()}: it never calls {@code tryAdmit()} and never mutates a counter,
- * and it answers HTTP 200 even when every permit is held.</p>
+ * and it answers HTTP 200 even when every permit is held. The fairness projection is aggregate only:
+ * a lane <em>count</em> and the selector flag, never a client key or a per-client counter.</p>
  */
 @RestController
 @RequestMapping("/api/v1/utils")
@@ -32,13 +33,15 @@ public class BulkheadStatusController {
     @GetMapping("/bulkhead/status")
     @Operation(summary = "Inspect the process-wide inbound request bulkhead",
             description = "Returns enabled, maxConcurrent, maxWaitMs, active, available, waiting, "
-                    + "admittedTotal and rejectedTotal without admitting, denying or consuming anything")
+                    + "admittedTotal, rejectedTotal, waitingClients and perClientFairness without "
+                    + "admitting, denying or consuming anything")
     public ApiResponse<BulkheadStatusResponse> status() {
         RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
         return ApiResponse.success(
                 new BulkheadStatusResponse(snapshot.enabled(), snapshot.maxConcurrent(),
                         snapshot.maxWaitMs(), snapshot.active(), snapshot.available(),
-                        snapshot.waiting(), snapshot.admittedTotal(), snapshot.rejectedTotal()),
+                        snapshot.waiting(), snapshot.admittedTotal(), snapshot.rejectedTotal(),
+                        snapshot.waitingClients(), snapshot.perClientFairness()),
                 "Bulkhead status retrieved");
     }
 }

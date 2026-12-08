@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import com.example.utiltools.ratelimit.RateLimitConfig;
+import com.example.utiltools.ratelimit.RateLimitProperties;
 
 /**
  * Wires the process-wide request bulkhead: the single {@link RequestBulkheadFilter} registration.
@@ -26,10 +27,11 @@ public class BulkheadConfig {
 
     @Bean
     public FilterRegistrationBean<RequestBulkheadFilter> requestBulkheadFilter(
-            RequestBulkhead bulkhead, BulkheadProperties properties, ObjectMapper objectMapper) {
+            RequestBulkhead bulkhead, BulkheadProperties properties,
+            RateLimitProperties rateLimitProperties, ObjectMapper objectMapper) {
         FilterRegistrationBean<RequestBulkheadFilter> registration =
-                new FilterRegistrationBean<>(
-                        new RequestBulkheadFilter(bulkhead, properties, objectMapper));
+                new FilterRegistrationBean<>(new RequestBulkheadFilter(bulkhead, properties,
+                        rateLimitProperties, objectMapper));
         registration.addUrlPatterns("/api/v1/utils/*");
         registration.setOrder(REQUEST_BULKHEAD_FILTER_ORDER);
         registration.setName("requestBulkheadFilter");

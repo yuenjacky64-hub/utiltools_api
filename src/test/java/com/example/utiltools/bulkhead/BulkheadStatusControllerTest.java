@@ -2,8 +2,11 @@ package com.example.utiltools.bulkhead;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import com.example.utiltools.common.RequestIdFilter;
+import com.example.utiltools.ratelimit.RateLimitProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -26,10 +29,13 @@ class BulkheadStatusControllerTest {
 
     private final ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
+    private static final RateLimitProperties RATE_LIMIT =
+            new RateLimitProperties(true, 60, 60_000L, 30_000L, 1_000, false);
+
     private MockMvc mockMvc(RequestBulkhead bulkhead, BulkheadProperties properties) {
         return MockMvcBuilders.standaloneSetup(new BulkheadStatusController(bulkhead))
                 .addFilters(new RequestIdFilter(),
-                        new RequestBulkheadFilter(bulkhead, properties, objectMapper))
+                        new RequestBulkheadFilter(bulkhead, properties, RATE_LIMIT, objectMapper))
                 .build();
     }
 
@@ -78,7 +84,8 @@ class BulkheadStatusControllerTest {
         List<String> fields = new ArrayList<>();
         data.fieldNames().forEachRemaining(fields::add);
         assertThat(fields).containsExactlyInAnyOrder("enabled", "maxConcurrent", "maxWaitMs", "active",
-                "available", "waiting", "admittedTotal", "rejectedTotal");
+                "available", "waiting", "admittedTotal", "rejectedTotal", "waitingClients",
+                "perClientFairness");
 
         first.release();
         second.release();
@@ -121,5 +128,69 @@ class BulkheadStatusControllerTest {
                 .andExpect(jsonPath("$.data.maxConcurrent").value(1))
                 .andExpect(jsonPath("$.data.available").value(1))
                 .andExpect(jsonPath("$.data.active").value(0));
+    }
+
+    @Test
+    @DisplayName("saturated status adds the fairness fields, mutates nothing and exposes no client key")
+    void statusExposesFairnessFieldsAndMutatesNothingWhenSaturated() throws Exception {
+        BulkheadProperties properties = new BulkheadProperties(true, 1, 5_000L, false);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkhead.Permit held = bulkhead.tryAdmit("203.0.113.5").orElseThrow();
+
+        CountDownLatch done = new CountDownLatch(1);
+        Thread waiter = new Thread(() -> {
+            try {
+                bulkhead.tryAdmit("198.51.100.7").ifPresent(RequestBulkhead.Permit::release);
+            } finally {
+                done.countDown();
+            }
+        }, "bulkhead-status-waiter");
+        waiter.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (bulkhead.snapshot().waiting() != 1 && System.nanoTime() < deadline) {
+            Thread.sleep(5L);
+        }
+        assertThat(bulkhead.snapshot().waitingClients()).isEqualTo(1);
+        RequestBulkhead.Snapshot beforeStatus = bulkhead.snapshot();
+
+        MvcResult result = mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.enabled").value(true))
+                .andExpect(jsonPath("$.data.maxConcurrent").value(1))
+                .andExpect(jsonPath("$.data.maxWaitMs").value(5_000))
+                .andExpect(jsonPath("$.data.active").value(1))
+                .andExpect(jsonPath("$.data.available").value(0))
+                .andExpect(jsonPath("$.data.waiting").value(1))
+                .andExpect(jsonPath("$.data.admittedTotal").value(1))
+                .andExpect(jsonPath("$.data.rejectedTotal").value(0))
+                .andExpect(jsonPath("$.data.waitingClients").value(1))
+                .andExpect(jsonPath("$.data.perClientFairness").value(false))
+                .andReturn();
+
+        String body = result.getResponse().getContentAsString();
+        JsonNode data = objectMapper.readTree(body).get("data");
+        List<String> fields = new ArrayList<>();
+        data.fieldNames().forEachRemaining(fields::add);
+        assertThat(fields).contains("waitingClients", "perClientFairness");
+        assertThat(fields).contains("enabled", "maxConcurrent", "maxWaitMs", "active", "available",
+                "waiting", "admittedTotal", "rejectedTotal");
+        assertThat(data.size()).isEqualTo(10);
+        assertThat(body).doesNotContain("203.0.113.5").doesNotContain("198.51.100.7");
+
+        RequestBulkhead.Snapshot afterStatus = bulkhead.snapshot();
+        assertThat(afterStatus.active()).as("a saturated status read admits nothing")
+                .isEqualTo(beforeStatus.active());
+        assertThat(afterStatus.waiting()).isEqualTo(beforeStatus.waiting());
+        assertThat(afterStatus.waitingClients()).isEqualTo(beforeStatus.waitingClients());
+        assertThat(afterStatus.admittedTotal()).isEqualTo(beforeStatus.admittedTotal());
+        assertThat(afterStatus.rejectedTotal()).isEqualTo(beforeStatus.rejectedTotal());
+
+        held.release();
+        assertThat(done.await(5, TimeUnit.SECONDS)).isTrue();
+        RequestBulkhead.Snapshot after = bulkhead.snapshot();
+        assertThat(after.admittedTotal()).isEqualTo(2);
+        assertThat(after.rejectedTotal()).isZero();
+        assertThat(after.active()).isZero();
+        assertThat(after.waitingClients()).isZero();
     }
 }
