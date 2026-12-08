@@ -182,6 +182,57 @@ public class SchedulerStatusController {
         return ApiResponse.success(toResponse(gate), "maintenance passes resumed");
     }
 
+    @Operation(summary = "Suspend one scheduled maintenance pass on its own",
+            description = "Closes this pass's own gate: after this returns every tick for the pass "
+                    + "records Outcome.SUSPENDED without invoking its body and without touching the "
+                    + "breaker, the counters or the audit trail. The other seven passes and the "
+                    + "process-wide gate are untouched; while the process-wide gate is active no "
+                    + "per-pass gate can be opened. A second suspend of the same pass, or a pass whose "
+                    + "timed-out attempt is still alive, is 409 PASS_SUSPENSION_CONFLICT with no "
+                    + "state change.")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                description = "The pass is suspended; pass, suspensionId, suspendedAt and reason are returned"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                description = "VALIDATION_ERROR for a blank, oversized or non-printable reason, "
+                        + "BAD_REQUEST for an unknown pass"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                description = "PASS_SUSPENSION_CONFLICT: PASS_ALREADY_SUSPENDED, PASS_ATTEMPT_ALIVE "
+                        + "or PROCESS_WIDE_GATE_ACTIVE")
+    })
+    @PostMapping("/passes/{pass}/suspend")
+    public ApiResponse<MaintenancePassSuspensionResponse> suspendPass(
+            @PathVariable("pass") String pass, @Valid @RequestBody SuspendRequest request) {
+        MaintenancePass target = resolvePass(pass);
+        return ApiResponse.success(toResponse(guard.suspend(target, request.reason())),
+                "maintenance pass suspended");
+    }
+
+    @Operation(summary = "Resume one scheduled maintenance pass with its own suspension token",
+            description = "Releases this pass's own gate only when the exact per-pass suspensionId is "
+                    + "echoed. No circuit, cooldown, probe lease or counter is reset, so a pass that "
+                    + "was OPEN before the suspension is still OPEN afterwards, and the other seven "
+                    + "passes plus the process-wide gate are untouched. A missing or stale token, or "
+                    + "a pass with no per-pass gate, is 409 PASS_SUSPENSION_CONFLICT and leaves every "
+                    + "pass row byte-identical.")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                description = "The pass is resumed; the released per-pass interval is echoed"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                description = "VALIDATION_ERROR for a blank, oversized or non-printable token, "
+                        + "BAD_REQUEST for an unknown pass"),
+        @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                description = "PASS_SUSPENSION_CONFLICT: TOKEN_MISMATCH, NOT_SUSPENDED or "
+                        + "PROCESS_WIDE_GATE_ACTIVE")
+    })
+    @PostMapping("/passes/{pass}/resume")
+    public ApiResponse<MaintenancePassSuspensionResponse> resumePass(
+            @PathVariable("pass") String pass, @Valid @RequestBody ResumeRequest request) {
+        MaintenancePass target = resolvePass(pass);
+        return ApiResponse.success(toResponse(guard.resume(target, request.suspensionId())),
+                "maintenance pass resumed");
+    }
+
     /** Enum-name lookup that never echoes the raw path value (REQ-04). */
     private MaintenancePass resolvePass(String pass) {
         try {
@@ -211,6 +262,13 @@ public class SchedulerStatusController {
                 gate.suspendedAt(), gate.reason());
     }
 
+    /** Projection shared by {@code POST /passes/{pass}/suspend} and {@code POST /passes/{pass}/resume}. */
+    private static MaintenancePassSuspensionResponse toResponse(
+            MaintenancePassGuard.PassSuspensionSnapshot gate) {
+        return new MaintenancePassSuspensionResponse(gate.pass().name(), gate.suspended(),
+                gate.suspensionId(), gate.suspendedAt(), gate.reason());
+    }
+
     /** Projection shared by {@code GET /passes} and the reset response. */
     private static MaintenancePassesResponse.Row row(MaintenancePassGuard.PassSnapshot p) {
         return new MaintenancePassesResponse.Row(p.pass().name(), p.state(),
@@ -218,6 +276,8 @@ public class SchedulerStatusController {
                 p.lastSuccessAt(), p.nextProbeAt(), p.succeeded(), p.failed(), p.skipped(),
                 p.timeoutMs(), p.timeouts(), p.lastTimeoutAt(), p.overrunning(),
                 p.abandonedAttemptId(), p.overruns(), p.resets(), p.lastResetAt(), p.suspended(),
-                p.lastSuspendedAt(), p.detaches(), p.lastDetachAt());
+                p.lastSuspendedAt(), p.detaches(), p.lastDetachAt(), p.passSuspended(),
+                p.passSuspensionId(), p.passSuspendedAt(), p.passSuspensionReason(),
+                p.passSuspendedTicks(), p.lastPassSuspendedAt());
     }
 }

@@ -233,10 +233,12 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
-| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
+| `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, the per-pass gate view `passSuspended`, `passSuspensionId`, `passSuspendedAt`, `passSuspensionReason`, `passSuspendedTicks`, `lastPassSuspendedAt` (the pass's *own* gate, independent of the process-wide one), plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/detach` | The fenced release of a timed-out attempt that ignores interruption: detaches the *named* abandoned attempt (`expectedAttemptId`, `1..64` printable characters, exactly as reported by `GET /passes`) from the pass slot exactly once with a `reason` of `1..200` printable characters (`200` with the updated pass row); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` with `details.reason` `NO_ABANDONED_ATTEMPT` / `ATTEMPT_ID_MISMATCH` and no state change; it is not a circuit transition and writes no audit row |
 | `POST` | `/api/v1/utils/maintenance/suspend` | Operator fence around **all eight** passes: requires a `reason` of `1..200` printable characters (ISO control characters and blank values are `400` `VALIDATION_ERROR`) and returns the generated `suspensionId`, `suspendedAt` and `reason`; from then on every arriving tick is recorded as `SUSPENDED` without invoking a body or touching circuit state, failure counts, probe leases or success/failure counters; a second suspend while a gate is active is `409` `PASS_SUSPENSION_CONFLICT` and changes nothing |
+| `POST` | `/api/v1/utils/maintenance/passes/{pass}/suspend` | Operator fence around **exactly one** pass: requires a `reason` of `1..200` printable characters (`400` `VALIDATION_ERROR` when blank, oversized or ISO-control-bearing, `400` `BAD_REQUEST` for an unknown pass) and returns that pass's own `pass`, `suspended`, `suspensionId`, `suspendedAt` and `reason`; from then on every arriving tick for that pass alone is recorded as `SUSPENDED` — the other seven passes, the circuit counters and the audit trail are untouched and the process-wide gate is neither read nor written. `409` `PASS_SUSPENSION_CONFLICT` with `details.kind` `PASS_ALREADY_SUSPENDED` (that pass already has its own gate), `PASS_ATTEMPT_ALIVE` (its timed-out attempt is still running, so the gate would hide it) or `PROCESS_WIDE_GATE_ACTIVE` (the global gate already governs all eight); a refusal changes nothing |
+| `POST` | `/api/v1/utils/maintenance/passes/{pass}/resume` | The token-fenced release of **one** pass's own gate: requires the exact per-pass `suspensionId` that `POST /passes/{pass}/suspend` returned for that same pass (`400` `VALIDATION_ERROR` when blank, oversized or non-printable, `400` `BAD_REQUEST` for an unknown pass) and returns `suspended: false` with the interval it released; only that pass's map entry is removed — no circuit, cooldown, probe lease, counter, audit row or the process-wide gate moves, so a pass that was `OPEN` stays `OPEN`. `409` `PASS_SUSPENSION_CONFLICT` with `details.kind` `TOKEN_MISMATCH` (wrong or other pass's token), `NOT_SUSPENDED` (no per-pass gate is registered) or `PROCESS_WIDE_GATE_ACTIVE`; every pass row is left byte-identical |
 | `POST` | `/api/v1/utils/maintenance/resume` | The token-fenced release of the gate: requires the exact active `suspensionId`; a missing, blank, oversized or stale token, or a resume with no gate active, is `409` `PASS_SUSPENSION_CONFLICT` and leaves the gate and every pass row byte-identical; resume resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN` stays `OPEN` |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
@@ -4205,7 +4207,13 @@ termination; maintenance threads are daemons, so a zero grace period never block
         "resets": 1,
         "lastResetAt": "2026-01-01T00:02:00Z",
         "detaches": 0,
-        "lastDetachAt": null
+        "lastDetachAt": null,
+        "passSuspended": false,
+        "passSuspensionId": null,
+        "passSuspendedAt": null,
+        "passSuspensionReason": null,
+        "passSuspendedTicks": 0,
+        "lastPassSuspendedAt": null
       }
     ],
     "auditSize": 1,
@@ -4397,6 +4405,76 @@ Scope is deliberate: one JVM, one gate — no persistence, no cluster-wide lease
 auto-resume, and no history log beyond the existing bounded audit trail. The gate fences scheduled
 ticks only: `GET /passes`, the operator reset and the two suspension routes themselves stay
 available while suspended.
+
+### Per-pass suspension gate endpoint pair (operator)
+
+The process-wide gate above stops **all eight** passes at once. When only one pass is misbehaving —
+the reaper evicting live buckets, say — the same guard carries one *independent* gate per pass, so
+the other seven keep running:
+
+```http
+POST /api/v1/utils/maintenance/passes/RATE_LIMIT_EVICT_IDLE_BUCKETS/suspend
+Content-Type: application/json
+
+{ "reason": "incident: reaper evicting live buckets" }
+```
+
+```json
+{
+  "success": true,
+  "message": "maintenance pass suspended",
+  "data": {
+    "pass": "RATE_LIMIT_EVICT_IDLE_BUCKETS",
+    "suspended": true,
+    "suspensionId": "9f0c1b7e-1c4a-4d1e-9a55-2b1f0c9a7d31",
+    "suspendedAt": "2026-01-01T00:05:00Z",
+    "reason": "incident: reaper evicting live buckets"
+  },
+  "error": null,
+  "details": null
+}
+```
+
+`POST /api/v1/utils/maintenance/passes/{pass}/resume` with `{ "suspensionId": "9f0c1b7e-..." }`
+releases exactly that pass's gate and echoes the released interval with `suspended: false`; a token
+minted for a different pass never matches.
+
+| Component | Rule |
+| :--- | :--- |
+| `{pass}` | A `MaintenancePass` enum name (case-insensitive); an unknown value is `400 BAD_REQUEST` and the raw path is never echoed |
+| `reason` (suspend) | Required; `1..200` printable characters, exactly as on the process-wide route — blank, oversized or ISO-control-bearing values are `400 VALIDATION_ERROR` |
+| `suspensionId` (resume) | Required; must be the *exact* per-pass token for **that** pass — no trimming, no case folding; blank or oversized is `400 VALIDATION_ERROR`, a well-formed but stale or foreign token is `409 PASS_SUSPENSION_CONFLICT` |
+
+**Independence (REQ-01).** A per-pass gate is one entry in a per-pass map that is separate from the
+process-wide gate. Closing it writes only that entry: no other pass's gate, circuit state,
+`consecutiveFailures`, probe lease or counter moves, and the process-wide gate is neither read nor
+written. The suspended pass's arriving ticks become `Outcome.SUSPENDED` — the guard increments only
+that pass's `passSuspendedTicks`, stamps `lastPassSuspendedAt` / `lastOutcome` and never calls
+`breaker.execute`, so a suspended pass is *reported*, not silently dropped.
+
+**Precedence.** The process-wide gate is checked first and governs all eight passes, so while it is
+active a per-pass suspend is refused (`PROCESS_WIDE_GATE_ACTIVE`) and no per-pass gate can be opened
+or released; the reverse does not hold — a per-pass gate is not a reason to refuse the process-wide
+`resume`. A pass whose timed-out attempt is still alive is refused (`PASS_ATTEMPT_ALIVE`) because a
+gate would hide the wedged body; detach it first.
+
+**Refusal (`409 PASS_SUSPENSION_CONFLICT`).** Every refusal happens *before* any mutation: both the
+per-pass map and the process-wide gate, every pass row, the audit trail and all counters stay
+byte-identical.
+
+| `details.kind` | Route | Meaning |
+| :--- | :--- | :--- |
+| `PASS_ALREADY_SUSPENDED` | `passes/{pass}/suspend` | That pass already has its own gate; resume it before suspending again |
+| `PASS_ATTEMPT_ALIVE` | `passes/{pass}/suspend` | The pass has a live abandoned attempt; detach it before suspending |
+| `PROCESS_WIDE_GATE_ACTIVE` | both per-pass routes | The process-wide gate is up, so it already governs this pass |
+| `TOKEN_MISMATCH` | `passes/{pass}/resume` | The supplied token is not that pass's active per-pass token |
+| `NOT_SUSPENDED` | `passes/{pass}/resume` | No per-pass gate is registered for that pass |
+
+`GET /passes` stays the truth for both gates: the per-pass view is carried on each row
+(`passSuspended`, `passSuspensionId`, `passSuspendedAt`, `passSuspensionReason`,
+`passSuspendedTicks`, `lastPassSuspendedAt`) while `suspension` keeps projecting the process-wide
+gate. Like the process-wide gate, per-pass scope is one JVM and in-memory only: no persistence, no
+cluster-wide lease, no TTL or auto-resume.
 
 ---
 

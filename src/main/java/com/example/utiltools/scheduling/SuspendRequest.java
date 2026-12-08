@@ -5,9 +5,11 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
 /**
- * Body of {@code POST /api/v1/utils/maintenance/suspend} (REQ-02): the operator's reason, 1..200
- * characters. A missing, blank or oversized reason is rejected as {@code 400 VALIDATION_ERROR}
- * before the guard is touched, so a refused suspend never changes the gate.
+ * Body of {@code POST /api/v1/utils/maintenance/suspend} and
+ * {@code POST /api/v1/utils/maintenance/passes/{pass}/suspend} (REQ-02): the operator's reason,
+ * 1..200 characters. A missing, blank or oversized reason is rejected as {@code 400 VALIDATION_ERROR}
+ * before the guard is touched, so a refused suspend never changes the process-wide gate or any
+ * per-pass gate.
  */
 public record SuspendRequest(
         @NotBlank(message = "reason is required")
