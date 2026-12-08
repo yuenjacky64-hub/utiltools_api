@@ -121,6 +121,25 @@ public class BatchJobController {
         return ApiResponse.success(jobService.quarantineStatus(), "Job quarantine status retrieved");
     }
 
+    @GetMapping("/redrives")
+    @Operation(summary = "List accepted operator redrives",
+            description = "Read-only operator view of the bounded, in-memory redrive log: accepted "
+                    + "POST /api/v1/utils/jobs/{jobId}/redrive records only, newest first, capped by limit "
+                    + "(clamped to 1..100, default 20). The log holds the newest "
+                    + "100 records - the oldest is dropped first - and dies with the process. Every element is "
+                    + "payload-free (jobId, previousAttempt, newAttempt, previousMaxAttempts, newMaxAttempts, "
+                    + "redrives, redrivenAt): no item text, secretKey, fingerprint or request body is exposed. An "
+                    + "empty log answers 200 with an empty list (never 404). The literal path is matched before "
+                    + "GET /{jobId}, so it is never shadowed by a job id lookup")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                    description = "Accepted redrive records, newest first, at most the clamped limit")
+    })
+    public ApiResponse<List<JobRedriveRecord>> redrives(
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ApiResponse.success(jobService.redriveLog(limit), "Job redrives retrieved");
+    }
+
     @DeleteMapping("/{jobId}")
     @Operation(summary = "Cancel a batch hash job",
             description = "Cancellation is cooperative. A QUEUED job is withdrawn immediately (QUEUED -> CANCELLED); "
@@ -182,6 +201,46 @@ public class BatchJobController {
         return ResponseEntity.status(HttpStatus.ACCEPTED)
                 .body(ApiResponse.success(
                         jobService.retryFailedItems(jobId, request.expectedAttempt()), "Job failed items requeued"));
+    }
+
+    @PostMapping("/{jobId}/redrive")
+    @Operation(summary = "Redrive an exhausted failed batch hash job",
+            description = "Operator-fenced recovery for the one state POST /{jobId}/retry and "
+                    + "POST /{jobId}/retry-failed both refuse: a FAILED job whose attempt budget is spent "
+                    + "(attempt >= maxAttempts) and whose utiltools.jobs.max-redrives budget is not. The body "
+                    + "carries expectedAttempt (the exhausted generation the operator observed, 1-based): on "
+                    + "acceptance maxAttempts is extended to attempt+1, attempt and redrives are incremented, the "
+                    + "checkpoint of already-hashed items is preserved, failedItems/itemErrors/results/error/lease/"
+                    + "deadline are cleared, a fresh deadline window starts at the redrive instant and the job is "
+                    + "requeued as QUEUED into the same client lane. Returns 202 with the requeued snapshot, 400 "
+                    + "VALIDATION_ERROR for a missing or non-positive expectedAttempt, 404 JOB_NOT_FOUND for an "
+                    + "unknown or evicted id, 409 JOB_RETRY_CONFLICT for a stale expectedAttempt, a non-FAILED job, "
+                    + "an unspent attempt budget or a spent redrive budget (the whole snapshot is left "
+                    + "byte-identical and nothing is logged), and 429 QUEUE_FULL or JOB_QUOTA_EXCEEDED when "
+                    + "admission refuses the requeue (the FAILED snapshot is restored exactly and neither an "
+                    + "attempt nor a redrive is consumed). utiltools.jobs.max-redrives=0 disables the route "
+                    + "(always 409). Each accepted redrive appends one payload-free record to "
+                    + "GET /api/v1/utils/jobs/redrives")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "202",
+                    description = "Requeued as QUEUED with attempt+1, maxAttempts+1 and redrives+1; checkpoint "
+                            + "preserved, error and failed-item evidence cleared"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                    description = "VALIDATION_ERROR - expectedAttempt is missing, null or below 1"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                    description = "JOB_NOT_FOUND - unknown or already evicted job id"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                    description = "JOB_RETRY_CONFLICT - stale expectedAttempt, non-FAILED job, unspent attempt "
+                            + "budget or spent redrive budget; nothing is mutated"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                    description = "QUEUE_FULL or JOB_QUOTA_EXCEEDED - the redrive is refused and the FAILED "
+                            + "snapshot is restored exactly, with no attempt and no redrive consumed")
+    })
+    public ResponseEntity<ApiResponse<BatchHashJobResponse>> redrive(@PathVariable String jobId,
+            @Valid @RequestBody JobRedriveRequest request) {
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .body(ApiResponse.success(
+                        jobService.redrive(jobId, request.expectedAttempt()), "Job redriven"));
     }
 
     @PostMapping("/{jobId}/heartbeat")

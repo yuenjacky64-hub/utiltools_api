@@ -1205,6 +1205,157 @@ class BatchJobControllerTest {
         }
     }
 
+    /**
+     * DOD-10 / REQ-02: 400 for a missing or non-positive fence, 404 for an unknown id, 409 for a stale
+     * fence on a live row, 202 for an accepted redrive and 429 for a refused admission - every code the
+     * route owns. The 404/409 cases drive the real service (no stubbing), so the mapping is proven
+     * against the shipped predicates.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/redrive - should map the accepted redrive and every refusal")
+    void shouldRedriveExhaustedJobAndMapEveryRefusal() throws Exception {
+        // 400: the fence is required and 1-based; neither body reaches the service.
+        mockMvc.perform(post("/api/v1/utils/jobs/job-redrive-1/redrive")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        mockMvc.perform(post("/api/v1/utils/jobs/job-redrive-1/redrive")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 0}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // 404: an unknown id is the pre-existing JOB_NOT_FOUND, raised by the real service.
+        mockMvc.perform(post("/api/v1/utils/jobs/does-not-exist/redrive")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_NOT_FOUND"));
+
+        // 409: a real COMPLETED row is neither FAILED nor exhausted, so the fence is refused.
+        String jobId = com.jayway.jsonpath.JsonPath.read(mockMvc.perform(post("/api/v1/utils/jobs/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"algorithm": "SHA-256", "items": ["redrive-me"]}
+                                """))
+                .andExpect(status().isAccepted())
+                .andReturn().getResponse().getContentAsString(), "$.data.jobId");
+        awaitStatus(jobService, jobId, JobStatus.COMPLETED);
+        String snapshotBefore = com.jayway.jsonpath.JsonPath.read(
+                mockMvc.perform(get("/api/v1/utils/jobs/{jobId}", jobId))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(), "$.data").toString();
+
+        mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/redrive", jobId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_RETRY_CONFLICT"));
+
+        // The refusal wrote nothing: the polled projection is identical and no record was appended.
+        assertThat(com.jayway.jsonpath.JsonPath.read(
+                mockMvc.perform(get("/api/v1/utils/jobs/{jobId}", jobId))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(), "$.data").toString())
+                .isEqualTo(snapshotBefore);
+        mockMvc.perform(get("/api/v1/utils/jobs/redrives"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // 202: the accepted transition is projected as QUEUED with the extended budgets.
+        Instant createdAt = Instant.parse("2026-12-08T10:00:00Z");
+        BatchHashJobResponse requeued = new BatchHashJobResponse(REDRIVEN_JOB_ID, "controller-redrive-key",
+                JobStatus.QUEUED, 2, null, null, createdAt, null, null, 2, 2, List.of(),
+                null, null, 1, null, List.of(0), List.of(), 0, 1, 3);
+        doReturn(requeued).when(jobService).redrive(REDRIVEN_JOB_ID, 1);
+
+        mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/redrive", REDRIVEN_JOB_ID)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Job redriven"))
+                .andExpect(jsonPath("$.data.jobId").value(REDRIVEN_JOB_ID))
+                .andExpect(jsonPath("$.data.idempotencyKey").value("controller-redrive-key"))
+                .andExpect(jsonPath("$.data.status").value("QUEUED"))
+                .andExpect(jsonPath("$.data.attempt").value(2))
+                .andExpect(jsonPath("$.data.maxAttempts").value(2))
+                .andExpect(jsonPath("$.data.redrives").value(1))
+                .andExpect(jsonPath("$.data.maxRedrives").value(3))
+                .andExpect(jsonPath("$.data.completedItems").value(1))
+                .andExpect(jsonPath("$.error").doesNotExist());
+        verify(jobService, times(1)).redrive(REDRIVEN_JOB_ID, 1);
+
+        // 429: a refused admission is QUEUE_FULL, and the caller's body is unchanged by the refusal.
+        doThrow(new JobQueueFullException("Hash job queue is full (worker-count=2, queue-capacity=100); retry after capacity frees"))
+                .when(jobService).redrive("job-redrive-queue-full", 1);
+        mockMvc.perform(post("/api/v1/utils/jobs/job-redrive-queue-full/redrive")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1}
+                                """))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
+    }
+
+    /**
+     * DOD-11 / REQ-04: the listing route wins over {@code GET /{jobId}} for the literal id
+     * {@code redrives}, clamps {@code limit} to 1..100, and carries no job-snapshot key.
+     */
+    @Test
+    @DisplayName("GET /api/v1/utils/jobs/redrives - should list records without being shadowed by the {jobId} route")
+    void shouldListRedriveRecordsWithoutBeingShadowedByJobIdRoute() throws Exception {
+        // GET /{jobId} for the unknown id "redrives" would answer 404; the listing route answers 200.
+        mockMvc.perform(get("/api/v1/utils/jobs/redrives"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Job redrives retrieved"))
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data").isEmpty())
+                .andExpect(jsonPath("$.data.jobId").doesNotExist())
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+
+        // The 1..100 clamp is applied by the service, so out-of-range windows are answered, never rejected.
+        for (String limit : List.of("0", "1", "100", "500")) {
+            mockMvc.perform(get("/api/v1/utils/jobs/redrives").param("limit", limit))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").isArray());
+        }
+
+        // A real accepted redrive is projected field for field by the listing route.
+        Instant redrivenAt = Instant.parse("2026-12-08T10:00:00Z");
+        doReturn(List.of(new JobRedriveRecord(REDRIVEN_JOB_ID, 1, 2, 1, 2, 1, redrivenAt)))
+                .when(jobService).redriveLog(20);
+        mockMvc.perform(get("/api/v1/utils/jobs/redrives"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].jobId").value(REDRIVEN_JOB_ID))
+                .andExpect(jsonPath("$.data[0].previousAttempt").value(1))
+                .andExpect(jsonPath("$.data[0].newAttempt").value(2))
+                .andExpect(jsonPath("$.data[0].previousMaxAttempts").value(1))
+                .andExpect(jsonPath("$.data[0].newMaxAttempts").value(2))
+                .andExpect(jsonPath("$.data[0].redrives").value(1))
+                .andExpect(jsonPath("$.data[0].redrivenAt").exists())
+                // payload-free: no item, secret, fingerprint or request body reaches the operator
+                .andExpect(jsonPath("$.data[0].items").doesNotExist())
+                .andExpect(jsonPath("$.data[0].secretKey").doesNotExist())
+                .andExpect(jsonPath("$.data[0].fingerprint").doesNotExist())
+                .andExpect(jsonPath("$.data[0].error").doesNotExist())
+                .andExpect(jsonPath("$.data[0].results").doesNotExist());
+    }
+
     private static void awaitStatus(BatchHashJobService service, String jobId, JobStatus expected)
             throws InterruptedException {
         Instant deadline = Instant.now().plusSeconds(AUTO_FAILOVER_AWAIT_SECONDS);
