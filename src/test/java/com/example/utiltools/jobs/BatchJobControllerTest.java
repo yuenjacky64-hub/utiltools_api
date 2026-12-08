@@ -21,6 +21,7 @@ import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.Trigger;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.time.Clock;
@@ -36,6 +37,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1272,44 +1274,123 @@ class BatchJobControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data").isEmpty());
 
-        // 202: the accepted transition is projected as QUEUED with the extended budgets.
-        Instant createdAt = Instant.parse("2026-12-08T10:00:00Z");
-        BatchHashJobResponse requeued = new BatchHashJobResponse(REDRIVEN_JOB_ID, "controller-redrive-key",
-                JobStatus.QUEUED, 2, null, null, createdAt, null, null, 2, 2, List.of(),
-                null, null, 1, null, List.of(0), List.of(), 0, 1, 3);
-        doReturn(requeued).when(jobService).redrive(REDRIVEN_JOB_ID, 1);
-
-        mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/redrive", REDRIVEN_JOB_ID)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"expectedAttempt": 1}
-                                """))
-                .andExpect(status().isAccepted())
-                .andExpect(jsonPath("$.success").value(true))
-                .andExpect(jsonPath("$.message").value("Job redriven"))
-                .andExpect(jsonPath("$.data.jobId").value(REDRIVEN_JOB_ID))
-                .andExpect(jsonPath("$.data.idempotencyKey").value("controller-redrive-key"))
-                .andExpect(jsonPath("$.data.status").value("QUEUED"))
-                .andExpect(jsonPath("$.data.attempt").value(2))
-                .andExpect(jsonPath("$.data.maxAttempts").value(2))
-                .andExpect(jsonPath("$.data.redrives").value(1))
-                .andExpect(jsonPath("$.data.maxRedrives").value(3))
-                .andExpect(jsonPath("$.data.completedItems").value(1))
-                .andExpect(jsonPath("$.error").doesNotExist());
-        verify(jobService, times(1)).redrive(REDRIVEN_JOB_ID, 1);
-
-        // 429: a refused admission is QUEUE_FULL, and the caller's body is unchanged by the refusal.
-        doThrow(new JobQueueFullException("Hash job queue is full (worker-count=2, queue-capacity=100); retry after capacity frees"))
-                .when(jobService).redrive("job-redrive-queue-full", 1);
-        mockMvc.perform(post("/api/v1/utils/jobs/job-redrive-queue-full/redrive")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"expectedAttempt": 1}
-                                """))
-                .andExpect(status().isTooManyRequests())
-                .andExpect(jsonPath("$.success").value(false))
-                .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
     }
+
+    /**
+     * DOD-10 / REQ-02 (202): the accepted transition is proven against the real service, so the body
+     * is the persisted row - QUEUED, attempt+1, maxAttempts+1, redrives+1, preserved completedItems,
+     * cleared error - and polling that row reaches COMPLETED.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/redrive - should persist the accepted transition through the real service")
+    void shouldPersistTheAcceptedRedriveThroughTheRealService() throws Exception {
+        RedriveCryptoService crypto = new RedriveCryptoService().failing("flaky", 1);
+        BatchHashJobService local = redriveService(crypto, 1, 3, 1, 10);
+        try {
+            BatchHashJobResponse submitted = local.submit(new BatchHashRequest(
+                    "SHA-256", List.of("stable", "flaky"), null, "controller-redrive-key"));
+            awaitStatus(local, submitted.jobId(), JobStatus.FAILED);
+            BatchHashJobResponse failed = local.getJob(submitted.jobId());
+            assertThat(failed.attempt()).isEqualTo(1);
+            assertThat(failed.maxAttempts()).isEqualTo(1);
+            assertThat(failed.redrives()).isZero();
+            assertThat(failed.completedItems()).isEqualTo(1);
+            assertThat(failed.failedItems()).isNotEmpty();
+            assertThat(failed.error()).isNotNull();
+
+            MockMvc http = standaloneMockMvc(local);
+            http.perform(post("/api/v1/utils/jobs/{jobId}/redrive", failed.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1}
+                                    """))
+                    .andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message").value("Job redriven"))
+                    .andExpect(jsonPath("$.data.jobId").value(failed.jobId()))
+                    .andExpect(jsonPath("$.data.idempotencyKey").value("controller-redrive-key"))
+                    .andExpect(jsonPath("$.data.status").value("QUEUED"))
+                    .andExpect(jsonPath("$.data.attempt").value(2))
+                    .andExpect(jsonPath("$.data.maxAttempts").value(2))
+                    .andExpect(jsonPath("$.data.redrives").value(1))
+                    .andExpect(jsonPath("$.data.maxRedrives").value(3))
+                    .andExpect(jsonPath("$.data.completedItems").value(1))
+                    .andExpect(jsonPath("$.data.failedItems").isEmpty())
+                    .andExpect(jsonPath("$.data.error").doesNotExist());
+
+            // The persisted row, not the response body, is what the caller polls to COMPLETED.
+            awaitStatus(local, failed.jobId(), JobStatus.COMPLETED);
+            BatchHashJobResponse completed = local.getJob(failed.jobId());
+            assertThat(completed.attempt()).isEqualTo(2);
+            assertThat(completed.redrives()).isEqualTo(1);
+            assertThat(completed.completedItems()).isEqualTo(2);
+
+            // The accepted record is served by the same standalone route, payload-free.
+            http.perform(get("/api/v1/utils/jobs/redrives"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.length()").value(1))
+                    .andExpect(jsonPath("$.data[0].jobId").value(failed.jobId()))
+                    .andExpect(jsonPath("$.data[0].previousAttempt").value(1))
+                    .andExpect(jsonPath("$.data[0].newAttempt").value(2))
+                    .andExpect(jsonPath("$.data[0].previousMaxAttempts").value(1))
+                    .andExpect(jsonPath("$.data[0].newMaxAttempts").value(2))
+                    .andExpect(jsonPath("$.data[0].redrives").value(1))
+                    .andExpect(jsonPath("$.data[0].redrivenAt").isNotEmpty())
+                    .andExpect(jsonPath("$.data.items").doesNotExist())
+                    .andExpect(jsonPath("$.data.request").doesNotExist());
+        } finally {
+            local.shutdown();
+        }
+    }
+
+    /**
+     * DOD-10 / REQ-03 (429): a queue-full refusal is answered by the real service, so the rolled-back
+     * FAILED snapshot - attempt, maxAttempts, redrives, failedItems, checkpoint, lease, deadline,
+     * error and completedAt - is the persisted one, and no redrive record was appended.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/redrive - should roll back through the real service on queue-full")
+    void shouldRollBackTheFailedSnapshotThroughTheRealServiceOnQueueFull() throws Exception {
+        RedriveCryptoService crypto = new RedriveCryptoService()
+                .failing("boom", Integer.MAX_VALUE)
+                .gated("blocked");
+        BatchHashJobService local = redriveService(crypto, 1, 3, 1, 1);
+        try {
+            BatchHashJobResponse submitted = local.submit(
+                    new BatchHashRequest("SHA-256", List.of("boom"), null, null));
+            awaitStatus(local, submitted.jobId(), JobStatus.FAILED);
+            BatchHashJobResponse before = local.getJob(submitted.jobId());
+            assertThat(before.status()).isEqualTo(JobStatus.FAILED);
+            assertThat(before.attempt()).isEqualTo(before.maxAttempts());
+            assertThat(before.redrives()).isZero();
+            assertThat(before.failedItems()).isNotEmpty();
+
+            // Occupy the only worker and the only queue slot, so the redrive's enqueue must be refused.
+            local.submit(new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+            assertThat(crypto.awaitEntered("blocked"))
+                    .as("the single worker must be parked inside the gated hash")
+                    .isTrue();
+            local.submit(new BatchHashRequest("SHA-256", List.of("filler"), null, null));
+
+            standaloneMockMvc(local)
+                    .perform(post("/api/v1/utils/jobs/{jobId}/redrive", before.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1}
+                                    """))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
+
+            // The persisted row is byte-identical: no attempt and no redrive were consumed.
+            assertThat(local.getJob(before.jobId())).isEqualTo(before);
+            assertThat(local.redriveLog(100)).isEmpty();
+        } finally {
+            crypto.release("blocked");
+            local.shutdown();
+        }
+    }
+
 
     /**
      * DOD-11 / REQ-04: the listing route wins over {@code GET /{jobId}} for the literal id
@@ -1442,4 +1523,73 @@ class BatchJobControllerTest {
         }
     }
 
+
+    /** Standalone MVC over one controller and a real service, so the route is proven end to end. */
+    private static MockMvc standaloneMockMvc(BatchHashJobService service) {
+        return MockMvcBuilders.standaloneSetup(new BatchJobController(service))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+    }
+
+    /** Redrive fixture: explicit budgets, one client slot unless overridden, no clock games. */
+    private static BatchHashJobService redriveService(CryptoService crypto, int maxAttempts,
+            int maxRedrives, int workerCount, int queueCapacity) {
+        return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, maxAttempts, 30, 5000, 10,
+                1000, 0L, 1000, 0, maxRedrives, Clock.systemUTC());
+    }
+
+    /**
+     * {@link CryptoService} that fails a designated item on its first {@code failures} hashes (an item
+     * failure, not a whole-attempt fault) and can park the worker inside a gated item.
+     */
+    private static final class RedriveCryptoService extends CryptoService {
+
+        private final Map<String, AtomicInteger> remainingFailures = new ConcurrentHashMap<>();
+        private final Map<String, Gate> gates = new ConcurrentHashMap<>();
+
+        private RedriveCryptoService failing(String item, int failures) {
+            remainingFailures.put(item, new AtomicInteger(failures));
+            return this;
+        }
+
+        private RedriveCryptoService gated(String item) {
+            gates.put(item, new Gate());
+            return this;
+        }
+
+        private boolean awaitEntered(String item) throws InterruptedException {
+            Gate gate = gates.get(item);
+            return gate != null && gate.entered.await(AUTO_FAILOVER_AWAIT_SECONDS, TimeUnit.SECONDS);
+        }
+
+        private void release(String item) {
+            Gate gate = gates.get(item);
+            if (gate != null) {
+                gate.released.countDown();
+            }
+        }
+
+        @Override
+        public HashResponse hash(HashRequest request) {
+            AtomicInteger remaining = remainingFailures.get(request.content());
+            if (remaining != null && remaining.getAndUpdate(n -> n > 0 ? n - 1 : 0) > 0) {
+                throw new IllegalStateException("transient hashing failure for " + request.content());
+            }
+            Gate gate = gates.get(request.content());
+            if (gate != null) {
+                gate.entered.countDown();
+                try {
+                    gate.released.await(AUTO_FAILOVER_AWAIT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return super.hash(request);
+        }
+
+        private static final class Gate {
+            private final CountDownLatch entered = new CountDownLatch(1);
+            private final CountDownLatch released = new CountDownLatch(1);
+        }
+    }
 }
