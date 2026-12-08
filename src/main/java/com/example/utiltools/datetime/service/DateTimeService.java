@@ -12,6 +12,8 @@ import com.example.utiltools.datetime.dto.DateTimeCronResponse;
 import com.example.utiltools.datetime.dto.DateTimeDiffRequest;
 import com.example.utiltools.datetime.dto.DateTimeDiffResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
@@ -31,12 +33,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAccessor;
+import java.time.temporal.TemporalQueries;
 import java.time.temporal.TemporalAdjusters;
 import java.time.temporal.WeekFields;
 import java.util.ArrayList;
@@ -52,6 +59,18 @@ public class DateTimeService {
 
     private static final Pattern NUMERIC_PATTERN = Pattern.compile("^-?\\d+$");
     private static final DateTimeFormatter OFFSET_FORMATTER = DateTimeFormatter.ofPattern("xxx");
+    /**
+     * ISO offset local date-time that always renders a numeric offset ({@code +00:00}, never
+     * {@code Z}) and keeps any sub-second precision present in the parsed value, so
+     * {@code localDateTime} describes exactly the same instant as {@code epochMillis} and
+     * {@code isoUtc} for fractional-second patterns.
+     */
+    private static final DateTimeFormatter OFFSET_LOCAL_DATE_TIME_FORMATTER =
+            new DateTimeFormatterBuilder()
+                    .appendPattern("yyyy-MM-dd'T'HH:mm:ss")
+                    .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
+                    .appendPattern("xxx")
+                    .toFormatter();
     private static final int MAX_TIMEZONE_LIMIT = 200;
 
     private static final String FORMAT_EPOCH_SECONDS = "EPOCH_SECONDS";
@@ -210,6 +229,83 @@ public class DateTimeService {
         }
         return new DateTimeCronResponse(trimmed, request.from(), zoneId.getId(), count,
                 List.copyOf(runs));
+    }
+
+    /**
+     * Parses {@code input} with a caller-supplied {@code java.time} pattern on the default SMART
+     * resolver, then resolves the parsed wall-clock value in the requested IANA zone (default
+     * UTC). Date-time and date-only patterns are accepted and a date-only pattern resolves at
+     * midnight; time-only and offset/zone-bearing patterns are rejected so the request
+     * {@code timeZone} stays authoritative.
+     *
+     * @throws IllegalArgumentException when the request is missing, the timezone or pattern is
+     *         invalid, the input does not match the pattern, or the pattern shape is unsupported
+     */
+    public DateTimeParseResponse parseDateTime(DateTimeParseRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request body is required");
+        }
+        ZoneId zoneId = parseZoneId(request.timeZone());
+
+        DateTimeFormatter formatter;
+        try {
+            formatter = DateTimeFormatter.ofPattern(request.pattern());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid date-time pattern: " + abbreviate(request.pattern()), e);
+        }
+
+        TemporalAccessor parsed;
+        try {
+            parsed = formatter.parse(request.input());
+        } catch (DateTimeParseException e) {
+            // Echo the caller input through the same 64-char cap as the pattern messages; the raw
+            // DateTimeParseException message quotes up to the full 256-char input budget.
+            throw new IllegalArgumentException("Unable to parse input datetime: " + abbreviate(request.input())
+                    + " with pattern " + abbreviate(request.pattern()), e);
+        }
+
+        // Zone/offset checks run before the date/time classification so a zone-bearing pattern is
+        // never misreported as time-only, and the offset check runs first because
+        // TemporalQueries.zone() reports an offset-only parse as a ZoneOffset.
+        if (parsed.isSupported(ChronoField.OFFSET_SECONDS)) {
+            throw new IllegalArgumentException(
+                    "pattern must not contain an offset: " + abbreviate(request.pattern()));
+        }
+        if (parsed.query(TemporalQueries.zone()) != null) {
+            throw new IllegalArgumentException("pattern must not contain a zone: " + abbreviate(request.pattern()));
+        }
+
+        LocalDate date = parsed.query(TemporalQueries.localDate());
+        LocalTime time = parsed.query(TemporalQueries.localTime());
+        if (date == null && time != null) {
+            throw new IllegalArgumentException(
+                    "time-only patterns are not supported: " + abbreviate(request.pattern()));
+        }
+        if (date == null) {
+            throw new IllegalArgumentException(
+                    "pattern must contain a date component: " + abbreviate(request.pattern()));
+        }
+        LocalTime resolvedTime = time == null ? LocalTime.MIDNIGHT : time;
+
+        ZonedDateTime zoned;
+        try {
+            zoned = LocalDateTime.of(date, resolvedTime).atZone(zoneId);
+        } catch (DateTimeException e) {
+            throw new IllegalArgumentException(
+                    "Unable to parse input datetime: " + abbreviate(request.input()), e);
+        }
+        Instant instant = zoned.toInstant();
+
+        return new DateTimeParseResponse(
+                // Guarded conversion: a wide-year pattern inside @Size can land outside the long
+                // millisecond range, which must be a 400 BAD_REQUEST rather than a 500.
+                toEpochMillis(instant, abbreviate(request.input())),
+                instant.getEpochSecond(),
+                DateTimeFormatter.ISO_INSTANT.format(instant),
+                zoneId.getId(),
+                OFFSET_LOCAL_DATE_TIME_FORMATTER.format(zoned),
+                OFFSET_FORMATTER.format(zoned)
+        );
     }
 
     /**

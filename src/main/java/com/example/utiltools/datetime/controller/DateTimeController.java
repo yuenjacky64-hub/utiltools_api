@@ -14,6 +14,8 @@ import com.example.utiltools.datetime.dto.DateTimeCronResponse;
 import com.example.utiltools.datetime.dto.DateTimeDiffRequest;
 import com.example.utiltools.datetime.dto.DateTimeDiffResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
@@ -137,6 +139,18 @@ public class DateTimeController {
     public ApiResponse<DateTimeCronResponse> cronNext(@Valid @RequestBody DateTimeCronRequest request) {
         DateTimeCronResponse result = auditedOperations.cronNext(request);
         return ApiResponse.success(result, "Cron schedule expanded successfully");
+    }
+
+    @PostMapping("/parse")
+    @Operation(summary = "Parse a date-time string with a custom pattern",
+            description = "Parses input with a caller-supplied java.time pattern (SMART resolver) in the "
+                    + "requested IANA zone (default UTC). Date-time and date-only patterns are accepted, "
+                    + "a date-only pattern resolves at midnight, and a time-only or offset/zone-bearing "
+                    + "pattern is a 400 BAD_REQUEST so timeZone stays authoritative. Journalled as "
+                    + "DATETIME_PARSE and replayable.")
+    public ApiResponse<DateTimeParseResponse> parse(@Valid @RequestBody DateTimeParseRequest request) {
+        DateTimeParseResponse result = auditedOperations.parseDateTime(request);
+        return ApiResponse.success(result, "DateTime parsed successfully");
     }
 
     @GetMapping("/current")
