@@ -3202,7 +3202,12 @@ accepted immediately with **202** and a `jobId`; you then poll `GET /api/v1/util
 reaches `COMPLETED` or `FAILED`, or withdraw it with `DELETE /api/v1/utils/jobs/{jobId}` while it is still
 `QUEUED`, or requeue a `FAILED` job with `POST /api/v1/utils/jobs/{jobId}/retry` while it still has an attempt
 left. Every item is hashed with the same `CryptoService.hash` used by
-`POST /api/v1/utils/crypto/hash`, and results are returned in **input order**.
+`POST /api/v1/utils/crypto/hash`, and results are returned in **input order**. That shared service enforces the
+same **8192-character** `content` and `secretKey` caps documented for `crypto/hash`: each `items` entry is the
+service's `content` and the job's `secretKey` is its HMAC key, so an item or a `secretKey` longer than 8192
+characters is a per-item execution failure rather than a submission error — this route's bean validation caps
+neither, so the request is still accepted with `202` and the over-cap index fails while the rest of the batch is
+hashed (see §F, `BATCH_ITEM_HASH_FAILED`).
 
 Jobs live in the JVM heap only: this API is **single-instance and in-memory**, so a restart (or a revert)
 discards all jobs and idempotency keys — clients then get `404 JOB_NOT_FOUND` and must resubmit.
@@ -3584,6 +3589,7 @@ the replaced worker (or any late worker) from writing into the new attempt.
 | The job's total-life bound (`deadlineSeconds`, or the configured `utiltools.jobs.default-deadline-seconds`) is reached — in the queue or mid-execution | `202`, then `FAILED` on poll | — (`data.error` = `JOB_DEADLINE_EXCEEDED`) | The bound covers queue wait plus execution and fires even while the execution lease is live; it is distinct from `EXECUTION_LEASE_EXPIRED` (a stalled worker). `completedItems`, `succeededItems` and `failedItems` report the retained progress and `results` stays `null` — no partial digest is published — so `POST …/retry` starts `attempt + 1` with a fresh deadline and resumes at the first unprocessed index |
 | One item's hash throws during execution (`REQ-01`) | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | Don't resubmit: the batch is not aborted, the failing index is recorded `FAILED`, every remaining item is still hashed, and the job ends `FAILED` only when not every item is durably hashed. The per-item causes are journalled (content-free), `results` stays `null`, and `succeededItems` / `failedItems` expose indices only. `POST …/retry` resumes at the first unprocessed index, skipping both succeeded and failed indices |
 | Unsupported `algorithm` | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | The rejection is per item like any other item-level failure: every index throws `Unsupported hash algorithm: …`, so `failedItems` is `0..itemCount-1`, `completedItems` stays `0`, `results` stays `null` and the job ends `FAILED`. Fix the algorithm and resubmit with a **new** `idempotencyKey` (or none) — `POST …/retry` re-runs the same rejected algorithm, and since every index is already recorded failed it has nothing left to hash and re-enters `FAILED` with this same code. Reusing the failed job's key replays its cached `FAILED` snapshot instead of re-executing |
+| An `items` entry or the `secretKey` is longer than 8192 characters | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | The cap is the `CryptoService.hash` guard shared with `POST /api/v1/utils/crypto/hash`, not a submission-time constraint of this route (`BatchHashRequest` caps neither), so the batch is accepted and the cap bites per item at execution: that index is recorded `FAILED` with `content must be at most 8192 characters` (an over-cap `secretKey` fails every index with `secretKey must be at most 8192 characters`), the remaining items are still hashed, `results` stays `null` and the job ends `FAILED`. Shorten the entry or key and resubmit with a **new** `idempotencyKey` — `POST …/retry` skips succeeded **and** failed indices, so an already-recorded over-cap item leaves nothing left to hash and the job re-enters `FAILED` with this same code |
 | Blank/empty `items` | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Send a non-empty list of non-blank strings (max 1000) |
 
 #### G. Batch job configuration
