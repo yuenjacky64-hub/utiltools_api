@@ -26,6 +26,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/datetime/business-days/between` → `DateTimeBusinessDaysBetweenResponse`, journal `DATETIME_BUSINESS_DAYS_BETWEEN`.
    - `POST /api/v1/utils/datetime/range` → `DateTimeRangeResponse`, journal `DATETIME_RANGE`.
    - `POST /api/v1/utils/datetime/overlap` → `DateTimeOverlapResponse`, journal `DATETIME_OVERLAP`.
+   - `POST /api/v1/utils/datetime/parse` → `DateTimeParseResponse`, journal `DATETIME_PARSE`.
    - `POST /api/v1/utils/datetime/cron/next` → `DateTimeCronResponse`, journal `DATETIME_CRON_NEXT`.
    - `GET /api/v1/utils/datetime/current` → `CurrentTimeResponse`, journal `DATETIME_CURRENT`.
    - `GET /api/v1/utils/datetime/timezones` → `TimeZoneListResponse`, no journalled operation.
@@ -78,6 +79,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/text/matches` → `TextMatchResponse`, journal `TEXT_REGEX_MATCHES`.
    - `POST /api/v1/utils/text/wrap` → `TextWrapResponse`, journal `TEXT_WRAP`.
    - `POST /api/v1/utils/text/lines` → `TextLinesResponse`, journal `TEXT_LINES`.
+   - `POST /api/v1/utils/text/pad` → `TextPadResponse`, journal `TEXT_PAD`.
 
 5. **Batch Hashing Jobs (`/api/v1/utils/jobs`)**:
    - Long-running digests submitted as jobs, polled with a lease/heartbeat protocol and cancellable.
@@ -87,6 +89,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/jobs/quarantine-status` → `JobsQuarantineStatusResponse`, no journalled operation.
    - `DELETE /api/v1/utils/jobs/{jobId}` → `BatchHashJobResponse`, no journalled operation.
    - `POST /api/v1/utils/jobs/{jobId}/retry` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - `POST /api/v1/utils/jobs/{jobId}/retry-failed` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/heartbeat` → `BatchHashJobResponse`, journal `BATCH_HASH`.
 
 6. **Audit Journal (`/api/v1/utils/audit`)**:
@@ -181,6 +184,8 @@ com.example.utiltools/
 │   │   ├── JwtDecodeResponse.java
 │   │   ├── Pbkdf2Request.java
 │   │   ├── Pbkdf2Response.java
+│   │   ├── TotpRequest.java
+│   │   ├── TotpResponse.java
 │   │   ├── UrlParseRequest.java
 │   │   ├── UrlParseResponse.java
 │   │   ├── UrlQueryParameter.java
@@ -209,6 +214,8 @@ com.example.utiltools/
 │   │   ├── DateTimeDurationResponse.java
 │   │   ├── DateTimeOverlapRequest.java
 │   │   ├── DateTimeOverlapResponse.java
+│   │   ├── DateTimeParseRequest.java
+│   │   ├── DateTimeParseResponse.java
 │   │   ├── DateTimeRangeRequest.java
 │   │   ├── DateTimeRangeResponse.java
 │   │   ├── DateTimeShiftRequest.java
@@ -244,6 +251,8 @@ com.example.utiltools/
 │   │   ├── JsonPointerResponse.java
 │   │   ├── JsonQueryRequest.java
 │   │   ├── JsonQueryResponse.java
+│   │   ├── JsonSummaryRequest.java
+│   │   ├── JsonSummaryResponse.java
 │   │   ├── JsonToCsvRequest.java
 │   │   ├── JsonToCsvResponse.java
 │   │   ├── JsonToNdjsonRequest.java
@@ -273,6 +282,8 @@ com.example.utiltools/
 │   │   ├── TextMatchResponse.java
 │   │   ├── TextNormalizeRequest.java
 │   │   ├── TextNormalizeResponse.java
+│   │   ├── TextPadRequest.java
+│   │   ├── TextPadResponse.java
 │   │   ├── TextReplaceRequest.java
 │   │   ├── TextReplaceResponse.java
 │   │   ├── TextSimilarityRequest.java
@@ -304,6 +315,7 @@ com.example.utiltools/
 │   ├── JobQueueFullException.java
 │   ├── JobQuotaExceededException.java
 │   ├── JobRetryConflictException.java
+│   ├── JobRetryFailedItemsRequest.java
 │   ├── JobStatus.java
 │   └── JobsQuarantineStatusResponse.java
 ├── audit/
@@ -346,6 +358,7 @@ com.example.utiltools/
 │   ├── ProbeRequest.java
 │   ├── ResilienceConfig.java
 │   ├── ResilienceController.java
+│   ├── ResilienceProperties.java
 │   └── ResilienceResponse.java
 ├── ratelimit/
 │   ├── ClientKeyResolver.java
@@ -610,6 +623,15 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
      ```json
      { "matchCount": 3, "matches": ["1", "22", "333"] }
      ```
+3. `POST /api/v1/utils/text/pad`
+   - Request:
+     ```json
+     { "text": "7", "targetLength": 4, "alignment": "RIGHT" }
+     ```
+   - Response:
+     ```json
+     { "result": "   7", "alignment": "RIGHT", "paddingAdded": 3, "changed": true, "length": 4 }
+     ```
 
 #### Batch Hashing Jobs Utility
 1. `POST /api/v1/utils/jobs/hash`
@@ -719,63 +741,68 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 36 | `POST /api/v1/utils/datetime/range` | `DateTimeController.range` | `@PostMapping("/range")` | `DateTimeRangeRequest` | `DateTimeRangeResponse` | `DATETIME_RANGE` |
 | 37 | `POST /api/v1/utils/datetime/overlap` | `DateTimeController.overlap` | `@PostMapping("/overlap")` | `DateTimeOverlapRequest` | `DateTimeOverlapResponse` | `DATETIME_OVERLAP` |
 | 38 | `POST /api/v1/utils/datetime/cron/next` | `DateTimeController.cronNext` | `@PostMapping("/cron/next")` | `DateTimeCronRequest` | `DateTimeCronResponse` | `DATETIME_CRON_NEXT` |
-| 39 | `GET /api/v1/utils/datetime/current` | `DateTimeController.current` | `@GetMapping("/current")` | `—` | `CurrentTimeResponse` | `DATETIME_CURRENT` |
-| 40 | `GET /api/v1/utils/datetime/timezones` | `DateTimeController.timezones` | `@GetMapping("/timezones")` | `—` | `TimeZoneListResponse` | `—` |
-| 41 | `GET /api/v1/utils/datetime/week` | `DateTimeController.week` | `@GetMapping("/week")` | `—` | `DateTimeWeekResponse` | `—` |
-| 42 | `GET /api/v1/utils/datetime/week-date` | `DateTimeController.weekDate` | `@GetMapping("/week-date")` | `—` | `DateTimeWeekResponse` | `—` |
-| 43 | `POST /api/v1/utils/jobs/hash` | `BatchJobController.submit` | `@PostMapping("/hash")` | `BatchHashRequest` | `BatchHashJobResponse` | `BATCH_HASH` |
-| 44 | `GET /api/v1/utils/jobs` | `BatchJobController.list` | `@GetMapping` | `—` | `List<BatchHashJobResponse>` | `—` |
-| 45 | `GET /api/v1/utils/jobs/{jobId}` | `BatchJobController.status` | `@GetMapping("/{jobId}")` | `—` | `BatchHashJobResponse` | `—` |
-| 46 | `GET /api/v1/utils/jobs/quarantine-status` | `BatchJobController.quarantineStatus` | `@GetMapping("/quarantine-status")` | `—` | `JobsQuarantineStatusResponse` | `—` |
-| 47 | `DELETE /api/v1/utils/jobs/{jobId}` | `BatchJobController.cancel` | `@DeleteMapping("/{jobId}")` | `—` | `BatchHashJobResponse` | `—` |
-| 48 | `POST /api/v1/utils/jobs/{jobId}/retry` | `BatchJobController.retry` | `@PostMapping("/{jobId}/retry")` | `—` | `BatchHashJobResponse` | `BATCH_HASH` |
-| 49 | `POST /api/v1/utils/jobs/{jobId}/heartbeat` | `BatchJobController.heartbeat` | `@PostMapping("/{jobId}/heartbeat")` | `—` | `BatchHashJobResponse` | `BATCH_HASH` |
-| 50 | `POST /api/v1/utils/json/format` | `JsonController.format` | `@PostMapping("/format")` | `JsonFormatRequest` | `JsonFormatResponse` | `JSON_FORMAT` |
-| 51 | `POST /api/v1/utils/json/validate` | `JsonController.validate` | `@PostMapping("/validate")` | `JsonValidateRequest` | `JsonValidateResponse` | `JSON_VALIDATE` |
-| 52 | `POST /api/v1/utils/json/query` | `JsonController.query` | `@PostMapping("/query")` | `JsonQueryRequest` | `JsonQueryResponse` | `JSON_QUERY` |
-| 53 | `POST /api/v1/utils/json/flatten` | `JsonController.flatten` | `@PostMapping("/flatten")` | `JsonFlattenRequest` | `JsonFlattenResponse` | `JSON_FLATTEN` |
-| 54 | `POST /api/v1/utils/json/unflatten` | `JsonController.unflatten` | `@PostMapping("/unflatten")` | `JsonUnflattenRequest` | `JsonUnflattenResponse` | `JSON_UNFLATTEN` |
-| 55 | `POST /api/v1/utils/json/merge-patch` | `JsonController.mergePatch` | `@PostMapping("/merge-patch")` | `JsonMergePatchRequest` | `JsonMergePatchResponse` | `JSON_MERGE_PATCH` |
-| 56 | `POST /api/v1/utils/json/patch` | `JsonController.patch` | `@PostMapping("/patch")` | `JsonPatchRequest` | `JsonPatchResponse` | `—` |
-| 57 | `POST /api/v1/utils/json/pointer` | `JsonController.pointer` | `@PostMapping("/pointer")` | `JsonPointerRequest` | `JsonPointerResponse` | `JSON_POINTER` |
-| 58 | `POST /api/v1/utils/json/to-csv` | `JsonController.toCsv` | `@PostMapping("/to-csv")` | `JsonToCsvRequest` | `JsonToCsvResponse` | `JSON_TO_CSV` |
-| 59 | `POST /api/v1/utils/json/from-csv` | `JsonController.fromCsv` | `@PostMapping("/from-csv")` | `JsonFromCsvRequest` | `JsonFromCsvResponse` | `JSON_FROM_CSV` |
-| 60 | `POST /api/v1/utils/json/csv-to-json` | `JsonController.csvToJson` | `@PostMapping("/csv-to-json")` | `JsonCsvRequest` | `JsonCsvResponse` | `JSON_CSV_TO_JSON` |
-| 61 | `POST /api/v1/utils/json/to-ndjson` | `JsonController.toNdjson` | `@PostMapping("/to-ndjson")` | `JsonToNdjsonRequest` | `JsonToNdjsonResponse` | `JSON_TO_NDJSON` |
-| 62 | `POST /api/v1/utils/json/from-ndjson` | `JsonController.fromNdjson` | `@PostMapping("/from-ndjson")` | `JsonFromNdjsonRequest` | `JsonFromNdjsonResponse` | `JSON_FROM_NDJSON` |
-| 63 | `POST /api/v1/utils/json/diff` | `JsonController.diff` | `@PostMapping("/diff")` | `JsonDiffRequest` | `JsonDiffResponse` | `JSON_DIFF` |
-| 64 | `GET /api/v1/utils/rate-limit/status` | `RateLimitStatusController.status` | `@GetMapping("/rate-limit/status")` | `—` | `RateLimitStatusResponse` | `—` |
-| 65 | `GET /api/v1/utils/resilience` | `ResilienceController.state` | `@GetMapping` | `—` | `ResilienceResponse` | `—` |
-| 66 | `POST /api/v1/utils/resilience/probe` | `ResilienceController.probe` | `@PostMapping("/probe")` | `—` | `CircuitBreaker.ProbeResult` | `—` |
-| 67 | `GET /api/v1/utils/maintenance/scheduler` | `SchedulerStatusController.schedulerStatus` | `@GetMapping("/scheduler")` | `—` | `Map<String, Object>` | `—` |
-| 68 | `GET /api/v1/utils/maintenance/passes` | `SchedulerStatusController.maintenancePasses` | `@GetMapping("/passes")` | `—` | `MaintenancePassesResponse` | `—` |
-| 69 | `POST /api/v1/utils/maintenance/passes/{pass}/reset` | `SchedulerStatusController.resetPass` | `@PostMapping("/passes/{pass}/reset")` | `PassResetRequest` | `MaintenancePassesResponse.Row` | `—` |
-| 70 | `POST /api/v1/utils/maintenance/passes/{pass}/detach` | `SchedulerStatusController.detachAbandonedAttempt` | `@PostMapping("/passes/{pass}/detach")` | `PassDetachRequest` | `MaintenancePassesResponse.Row` | `—` |
-| 71 | `POST /api/v1/utils/text/transform` | `TextController.transform` | `@PostMapping("/transform")` | `TextTransformRequest` | `TextTransformResponse` | `TEXT_TRANSFORM` |
-| 72 | `POST /api/v1/utils/text/normalize` | `TextController.normalize` | `@PostMapping("/normalize")` | `TextNormalizeRequest` | `TextNormalizeResponse` | `TEXT_NORMALIZE` |
-| 73 | `POST /api/v1/utils/text/replace` | `TextController.replace` | `@PostMapping("/replace")` | `TextReplaceRequest` | `TextReplaceResponse` | `TEXT_REPLACE` |
-| 74 | `POST /api/v1/utils/text/html-entities` | `TextController.htmlEntities` | `@PostMapping("/html-entities")` | `TextHtmlEntitiesRequest` | `TextHtmlEntitiesResponse` | `TEXT_HTML_ENTITIES` |
-| 75 | `POST /api/v1/utils/text/stats` | `TextController.stats` | `@PostMapping("/stats")` | `TextStatsRequest` | `TextStatsResponse` | `TEXT_STATS` |
-| 76 | `POST /api/v1/utils/text/truncate` | `TextController.truncate` | `@PostMapping("/truncate")` | `TextTruncateRequest` | `TextTruncateResponse` | `TEXT_TRUNCATE` |
-| 77 | `POST /api/v1/utils/text/word-frequency` | `TextController.wordFrequency` | `@PostMapping("/word-frequency")` | `TextWordFrequencyRequest` | `TextWordFrequencyResponse` | `TEXT_WORD_FREQUENCY` |
-| 78 | `POST /api/v1/utils/text/similarity` | `TextController.similarity` | `@PostMapping("/similarity")` | `TextSimilarityRequest` | `TextSimilarityResponse` | `TEXT_SIMILARITY` |
-| 79 | `POST /api/v1/utils/text/diff` | `TextController.diff` | `@PostMapping("/diff")` | `TextDiffRequest` | `TextDiffResponse` | `TEXT_DIFF` |
-| 80 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
-| 81 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
-| 82 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
-| 83 | `POST /api/v1/utils/crypto/pbkdf2` | `CryptoController.pbkdf2` | `@PostMapping("/pbkdf2")` | `Pbkdf2Request` | `Pbkdf2Response` | `CRYPTO_PBKDF2` |
-| 84 | `POST /api/v1/utils/crypto/hmac/verify` | `CryptoController.hmacVerify` | `@PostMapping("/hmac/verify")` | `HmacVerifyRequest` | `HmacVerifyResponse` | `CRYPTO_HMAC_VERIFY` |
-| 85 | `POST /api/v1/utils/crypto/idn` | `CryptoController.idn` | `@PostMapping("/idn")` | `IdnRequest` | `IdnResponse` | `CRYPTO_IDN` |
-| 86 | `POST /api/v1/utils/crypto/uuid/v5` | `CryptoController.uuidV5` | `@PostMapping("/uuid/v5")` | `UuidV5Request` | `UuidV5Response` | `CRYPTO_UUID_V5` |
-| 87 | `POST /api/v1/utils/json/escape` | `JsonController.escape` | `@PostMapping("/escape")` | `JsonEscapeRequest` | `JsonEscapeResponse` | `JSON_ESCAPE` |
-| 88 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
-| 89 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |
-| 90 | `POST /api/v1/utils/maintenance/resume` | `SchedulerStatusController.resume` | `@PostMapping("/resume")` | `ResumeRequest` | `MaintenanceSuspensionResponse` | `—` |
-| 91 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
-| 92 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
-| 93 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
-| 94 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
-| 95 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
+| 39 | `POST /api/v1/utils/datetime/parse` | `DateTimeController.parse` | `@PostMapping("/parse")` | `DateTimeParseRequest` | `DateTimeParseResponse` | `DATETIME_PARSE` |
+| 40 | `GET /api/v1/utils/datetime/current` | `DateTimeController.current` | `@GetMapping("/current")` | `—` | `CurrentTimeResponse` | `DATETIME_CURRENT` |
+| 41 | `GET /api/v1/utils/datetime/timezones` | `DateTimeController.timezones` | `@GetMapping("/timezones")` | `—` | `TimeZoneListResponse` | `—` |
+| 42 | `GET /api/v1/utils/datetime/week` | `DateTimeController.week` | `@GetMapping("/week")` | `—` | `DateTimeWeekResponse` | `—` |
+| 43 | `GET /api/v1/utils/datetime/week-date` | `DateTimeController.weekDate` | `@GetMapping("/week-date")` | `—` | `DateTimeWeekResponse` | `—` |
+| 44 | `POST /api/v1/utils/jobs/hash` | `BatchJobController.submit` | `@PostMapping("/hash")` | `BatchHashRequest` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 45 | `GET /api/v1/utils/jobs` | `BatchJobController.list` | `@GetMapping` | `—` | `List<BatchHashJobResponse>` | `—` |
+| 46 | `GET /api/v1/utils/jobs/{jobId}` | `BatchJobController.status` | `@GetMapping("/{jobId}")` | `—` | `BatchHashJobResponse` | `—` |
+| 47 | `GET /api/v1/utils/jobs/quarantine-status` | `BatchJobController.quarantineStatus` | `@GetMapping("/quarantine-status")` | `—` | `JobsQuarantineStatusResponse` | `—` |
+| 48 | `DELETE /api/v1/utils/jobs/{jobId}` | `BatchJobController.cancel` | `@DeleteMapping("/{jobId}")` | `—` | `BatchHashJobResponse` | `—` |
+| 49 | `POST /api/v1/utils/jobs/{jobId}/retry` | `BatchJobController.retry` | `@PostMapping("/{jobId}/retry")` | `—` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 50 | `POST /api/v1/utils/jobs/{jobId}/heartbeat` | `BatchJobController.heartbeat` | `@PostMapping("/{jobId}/heartbeat")` | `—` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 51 | `POST /api/v1/utils/jobs/{jobId}/retry-failed` | `BatchJobController.retryFailedItems` | `@PostMapping("/{jobId}/retry-failed")` | `JobRetryFailedItemsRequest` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 52 | `POST /api/v1/utils/json/format` | `JsonController.format` | `@PostMapping("/format")` | `JsonFormatRequest` | `JsonFormatResponse` | `JSON_FORMAT` |
+| 53 | `POST /api/v1/utils/json/validate` | `JsonController.validate` | `@PostMapping("/validate")` | `JsonValidateRequest` | `JsonValidateResponse` | `JSON_VALIDATE` |
+| 54 | `POST /api/v1/utils/json/query` | `JsonController.query` | `@PostMapping("/query")` | `JsonQueryRequest` | `JsonQueryResponse` | `JSON_QUERY` |
+| 55 | `POST /api/v1/utils/json/flatten` | `JsonController.flatten` | `@PostMapping("/flatten")` | `JsonFlattenRequest` | `JsonFlattenResponse` | `JSON_FLATTEN` |
+| 56 | `POST /api/v1/utils/json/unflatten` | `JsonController.unflatten` | `@PostMapping("/unflatten")` | `JsonUnflattenRequest` | `JsonUnflattenResponse` | `JSON_UNFLATTEN` |
+| 57 | `POST /api/v1/utils/json/merge-patch` | `JsonController.mergePatch` | `@PostMapping("/merge-patch")` | `JsonMergePatchRequest` | `JsonMergePatchResponse` | `JSON_MERGE_PATCH` |
+| 58 | `POST /api/v1/utils/json/patch` | `JsonController.patch` | `@PostMapping("/patch")` | `JsonPatchRequest` | `JsonPatchResponse` | `—` |
+| 59 | `POST /api/v1/utils/json/pointer` | `JsonController.pointer` | `@PostMapping("/pointer")` | `JsonPointerRequest` | `JsonPointerResponse` | `JSON_POINTER` |
+| 60 | `POST /api/v1/utils/json/to-csv` | `JsonController.toCsv` | `@PostMapping("/to-csv")` | `JsonToCsvRequest` | `JsonToCsvResponse` | `JSON_TO_CSV` |
+| 61 | `POST /api/v1/utils/json/from-csv` | `JsonController.fromCsv` | `@PostMapping("/from-csv")` | `JsonFromCsvRequest` | `JsonFromCsvResponse` | `JSON_FROM_CSV` |
+| 62 | `POST /api/v1/utils/json/csv-to-json` | `JsonController.csvToJson` | `@PostMapping("/csv-to-json")` | `JsonCsvRequest` | `JsonCsvResponse` | `JSON_CSV_TO_JSON` |
+| 63 | `POST /api/v1/utils/json/to-ndjson` | `JsonController.toNdjson` | `@PostMapping("/to-ndjson")` | `JsonToNdjsonRequest` | `JsonToNdjsonResponse` | `JSON_TO_NDJSON` |
+| 64 | `POST /api/v1/utils/json/from-ndjson` | `JsonController.fromNdjson` | `@PostMapping("/from-ndjson")` | `JsonFromNdjsonRequest` | `JsonFromNdjsonResponse` | `JSON_FROM_NDJSON` |
+| 65 | `POST /api/v1/utils/json/diff` | `JsonController.diff` | `@PostMapping("/diff")` | `JsonDiffRequest` | `JsonDiffResponse` | `JSON_DIFF` |
+| 66 | `GET /api/v1/utils/rate-limit/status` | `RateLimitStatusController.status` | `@GetMapping("/rate-limit/status")` | `—` | `RateLimitStatusResponse` | `—` |
+| 67 | `GET /api/v1/utils/resilience` | `ResilienceController.state` | `@GetMapping` | `—` | `ResilienceResponse` | `—` |
+| 68 | `POST /api/v1/utils/resilience/probe` | `ResilienceController.probe` | `@PostMapping("/probe")` | `—` | `CircuitBreaker.ProbeResult` | `—` |
+| 69 | `GET /api/v1/utils/maintenance/scheduler` | `SchedulerStatusController.schedulerStatus` | `@GetMapping("/scheduler")` | `—` | `Map<String, Object>` | `—` |
+| 70 | `GET /api/v1/utils/maintenance/passes` | `SchedulerStatusController.maintenancePasses` | `@GetMapping("/passes")` | `—` | `MaintenancePassesResponse` | `—` |
+| 71 | `POST /api/v1/utils/maintenance/passes/{pass}/reset` | `SchedulerStatusController.resetPass` | `@PostMapping("/passes/{pass}/reset")` | `PassResetRequest` | `MaintenancePassesResponse.Row` | `—` |
+| 72 | `POST /api/v1/utils/maintenance/passes/{pass}/detach` | `SchedulerStatusController.detachAbandonedAttempt` | `@PostMapping("/passes/{pass}/detach")` | `PassDetachRequest` | `MaintenancePassesResponse.Row` | `—` |
+| 73 | `POST /api/v1/utils/text/transform` | `TextController.transform` | `@PostMapping("/transform")` | `TextTransformRequest` | `TextTransformResponse` | `TEXT_TRANSFORM` |
+| 74 | `POST /api/v1/utils/text/normalize` | `TextController.normalize` | `@PostMapping("/normalize")` | `TextNormalizeRequest` | `TextNormalizeResponse` | `TEXT_NORMALIZE` |
+| 75 | `POST /api/v1/utils/text/replace` | `TextController.replace` | `@PostMapping("/replace")` | `TextReplaceRequest` | `TextReplaceResponse` | `TEXT_REPLACE` |
+| 76 | `POST /api/v1/utils/text/html-entities` | `TextController.htmlEntities` | `@PostMapping("/html-entities")` | `TextHtmlEntitiesRequest` | `TextHtmlEntitiesResponse` | `TEXT_HTML_ENTITIES` |
+| 77 | `POST /api/v1/utils/text/stats` | `TextController.stats` | `@PostMapping("/stats")` | `TextStatsRequest` | `TextStatsResponse` | `TEXT_STATS` |
+| 78 | `POST /api/v1/utils/text/truncate` | `TextController.truncate` | `@PostMapping("/truncate")` | `TextTruncateRequest` | `TextTruncateResponse` | `TEXT_TRUNCATE` |
+| 79 | `POST /api/v1/utils/text/word-frequency` | `TextController.wordFrequency` | `@PostMapping("/word-frequency")` | `TextWordFrequencyRequest` | `TextWordFrequencyResponse` | `TEXT_WORD_FREQUENCY` |
+| 80 | `POST /api/v1/utils/text/similarity` | `TextController.similarity` | `@PostMapping("/similarity")` | `TextSimilarityRequest` | `TextSimilarityResponse` | `TEXT_SIMILARITY` |
+| 81 | `POST /api/v1/utils/text/diff` | `TextController.diff` | `@PostMapping("/diff")` | `TextDiffRequest` | `TextDiffResponse` | `TEXT_DIFF` |
+| 82 | `POST /api/v1/utils/text/matches` | `TextController.matches` | `@PostMapping("/matches")` | `TextMatchRequest` | `TextMatchResponse` | `TEXT_REGEX_MATCHES` |
+| 83 | `POST /api/v1/utils/text/wrap` | `TextController.wrap` | `@PostMapping("/wrap")` | `TextWrapRequest` | `TextWrapResponse` | `TEXT_WRAP` |
+| 84 | `POST /api/v1/utils/text/lines` | `TextController.lines` | `@PostMapping("/lines")` | `TextLinesRequest` | `TextLinesResponse` | `TEXT_LINES` |
+| 85 | `POST /api/v1/utils/crypto/pbkdf2` | `CryptoController.pbkdf2` | `@PostMapping("/pbkdf2")` | `Pbkdf2Request` | `Pbkdf2Response` | `CRYPTO_PBKDF2` |
+| 86 | `POST /api/v1/utils/crypto/totp` | `CryptoController.totp` | `@PostMapping("/totp")` | `TotpRequest` | `TotpResponse` | `CRYPTO_TOTP` |
+| 87 | `POST /api/v1/utils/crypto/hmac/verify` | `CryptoController.hmacVerify` | `@PostMapping("/hmac/verify")` | `HmacVerifyRequest` | `HmacVerifyResponse` | `CRYPTO_HMAC_VERIFY` |
+| 88 | `POST /api/v1/utils/crypto/idn` | `CryptoController.idn` | `@PostMapping("/idn")` | `IdnRequest` | `IdnResponse` | `CRYPTO_IDN` |
+| 89 | `POST /api/v1/utils/crypto/uuid/v5` | `CryptoController.uuidV5` | `@PostMapping("/uuid/v5")` | `UuidV5Request` | `UuidV5Response` | `CRYPTO_UUID_V5` |
+| 90 | `POST /api/v1/utils/json/escape` | `JsonController.escape` | `@PostMapping("/escape")` | `JsonEscapeRequest` | `JsonEscapeResponse` | `JSON_ESCAPE` |
+| 91 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
+| 92 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |
+| 93 | `POST /api/v1/utils/maintenance/resume` | `SchedulerStatusController.resume` | `@PostMapping("/resume")` | `ResumeRequest` | `MaintenanceSuspensionResponse` | `—` |
+| 94 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
+| 95 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
+| 96 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
+| 97 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
+| 98 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
+| 99 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
+| 100 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
 
 ### 4.4 Journalled operation catalogue
 Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
@@ -792,6 +819,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `DATETIME_RANGE` | true | `POST /api/v1/utils/datetime/range` |
 | `DATETIME_OVERLAP` | true | `POST /api/v1/utils/datetime/overlap` |
 | `DATETIME_CRON_NEXT` | true | `POST /api/v1/utils/datetime/cron/next` |
+| `DATETIME_PARSE` | true | `POST /api/v1/utils/datetime/parse` |
 | `DATETIME_CURRENT` | false | `GET /api/v1/utils/datetime/current` |
 | `CRYPTO_HASH` | true | `POST /api/v1/utils/crypto/hash` |
 | `CRYPTO_BASE64` | true | `POST /api/v1/utils/crypto/base64` |
@@ -803,6 +831,8 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_URL_PARSE` | true | `POST /api/v1/utils/crypto/url/parse` |
 | `CRYPTO_JWT_DECODE` | true | `POST /api/v1/utils/crypto/jwt/decode` |
 | `CRYPTO_UUID` | false | `GET /api/v1/utils/crypto/uuid` |
+| `CRYPTO_TOTP` | false | `POST /api/v1/utils/crypto/totp` |
+| `CRYPTO_PBKDF2` | true | `POST /api/v1/utils/crypto/pbkdf2` |
 | `JSON_FORMAT` | true | `POST /api/v1/utils/json/format` |
 | `JSON_VALIDATE` | true | `POST /api/v1/utils/json/validate` |
 | `JSON_QUERY` | true | `POST /api/v1/utils/json/query` |
@@ -817,6 +847,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `JSON_FROM_NDJSON` | true | `POST /api/v1/utils/json/from-ndjson` |
 | `JSON_DIFF` | true | `POST /api/v1/utils/json/diff` |
 | `JSON_POINTER` | true | `POST /api/v1/utils/json/pointer` |
+| `JSON_SUMMARY` | true | `POST /api/v1/utils/json/summary` |
 | `TEXT_TRANSFORM` | true | `POST /api/v1/utils/text/transform` |
 | `TEXT_STATS` | true | `POST /api/v1/utils/text/stats` |
 | `TEXT_REPLACE` | true | `POST /api/v1/utils/text/replace` |
@@ -829,6 +860,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `TEXT_REGEX_MATCHES` | true | `POST /api/v1/utils/text/matches` |
 | `TEXT_WRAP` | true | `POST /api/v1/utils/text/wrap` |
 | `TEXT_LINES` | true | `POST /api/v1/utils/text/lines` |
+| `TEXT_PAD` | true | `POST /api/v1/utils/text/pad` |
 | `BATCH_HASH` | false | `POST /api/v1/utils/jobs/hash` |
 | `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/retry` |
 | `BATCH_HASH` | false | `POST /api/v1/utils/jobs/{jobId}/heartbeat` |

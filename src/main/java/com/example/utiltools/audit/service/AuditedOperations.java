@@ -24,6 +24,8 @@ import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
+import com.example.utiltools.crypto.dto.TotpRequest;
+import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlRequest;
@@ -44,6 +46,8 @@ import com.example.utiltools.datetime.dto.DateTimeCronResponse;
 import com.example.utiltools.datetime.dto.DateTimeDiffRequest;
 import com.example.utiltools.datetime.dto.DateTimeDiffResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
@@ -76,6 +80,8 @@ import com.example.utiltools.json.dto.JsonUnescapeResponse;
 import com.example.utiltools.json.dto.JsonUnflattenRequest;
 import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonQueryResponse;
+import com.example.utiltools.json.dto.JsonSummaryRequest;
+import com.example.utiltools.json.dto.JsonSummaryResponse;
 import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
 import com.example.utiltools.json.dto.JsonToNdjsonRequest;
@@ -93,6 +99,8 @@ import com.example.utiltools.text.dto.TextMatchRequest;
 import com.example.utiltools.text.dto.TextMatchResponse;
 import com.example.utiltools.text.dto.TextNormalizeRequest;
 import com.example.utiltools.text.dto.TextNormalizeResponse;
+import com.example.utiltools.text.dto.TextPadRequest;
+import com.example.utiltools.text.dto.TextPadResponse;
 import com.example.utiltools.text.dto.TextReplaceRequest;
 import com.example.utiltools.text.dto.TextReplaceResponse;
 import com.example.utiltools.text.dto.TextStatsRequest;
@@ -185,6 +193,10 @@ public class AuditedOperations {
         return record(OperationType.DATETIME_CRON_NEXT, request, () -> dateTimeService.cronNext(request));
     }
 
+    public DateTimeParseResponse parseDateTime(DateTimeParseRequest request) {
+        return record(OperationType.DATETIME_PARSE, request, () -> dateTimeService.parseDateTime(request));
+    }
+
     public DateTimeDurationResponse duration(DateTimeDurationRequest request) {
         return record(OperationType.DATETIME_DURATION, request, () -> dateTimeService.duration(request));
     }
@@ -220,6 +232,12 @@ public class AuditedOperations {
 
     public Base64Response base64(Base64Request request) {
         return record(OperationType.CRYPTO_BASE64, request, () -> cryptoService.base64(request));
+    }
+
+    // The journal redacts the Base32 secret (SENSITIVE_FIELDS "secret") and refuses replay because a TOTP
+    // step is non-deterministic.
+    public TotpResponse totp(TotpRequest request) {
+        return record(OperationType.CRYPTO_TOTP, request, () -> cryptoService.totp(request));
     }
 
     public Base32Response base32(Base32Request request) {
@@ -345,6 +363,10 @@ public class AuditedOperations {
         return record(OperationType.JSON_UNESCAPE, request, () -> jsonService.unescape(request));
     }
 
+    public JsonSummaryResponse summary(JsonSummaryRequest request) {
+        return record(OperationType.JSON_SUMMARY, request, () -> jsonService.summary(request));
+    }
+
     public TextTransformResponse transform(TextTransformRequest request) {
         return record(OperationType.TEXT_TRANSFORM, request, () -> textService.transform(request));
     }
@@ -393,6 +415,10 @@ public class AuditedOperations {
         return record(OperationType.TEXT_LINES, request, () -> textService.lines(request));
     }
 
+    public TextPadResponse pad(TextPadRequest request) {
+        return record(OperationType.TEXT_PAD, request, () -> textService.pad(request));
+    }
+
     /**
      * Re-runs a stored operation without journalling; the single entry point used by replay.
      */
@@ -408,6 +434,7 @@ public class AuditedOperations {
             case DATETIME_RANGE -> dateTimeService.range((DateTimeRangeRequest) request);
             case DATETIME_OVERLAP -> dateTimeService.overlap((DateTimeOverlapRequest) request);
             case DATETIME_CRON_NEXT -> dateTimeService.cronNext((DateTimeCronRequest) request);
+            case DATETIME_PARSE -> dateTimeService.parseDateTime((DateTimeParseRequest) request);
             case DATETIME_CURRENT -> dateTimeService.getCurrentTime(timeZoneOf(request));
             case CRYPTO_HASH -> cryptoService.hash((HashRequest) request);
             case CRYPTO_HMAC_VERIFY -> cryptoService.hmacVerify((HmacVerifyRequest) request);
@@ -430,6 +457,10 @@ public class AuditedOperations {
             case CRYPTO_UUID_V5 -> cryptoService.generateUuidV5(new UuidV5Request(
                     stringOf(request, "namespace"), stringOf(request, "name")));
             case CRYPTO_JWT_DECODE -> cryptoService.jwtDecode((JwtDecodeRequest) request);
+            // A TOTP step is wall-clock dependent: claimReplay already refuses the non-deterministic
+            // operation, and this arm is the defence-in-depth refusal behind it.
+            case CRYPTO_TOTP -> throw new ReplayConflictException(null,
+                    "a TOTP step is wall-clock dependent and non-replayable");
             case JSON_FORMAT -> jsonService.format((JsonFormatRequest) request);
             case JSON_VALIDATE -> jsonService.validate((JsonValidateRequest) request);
             // liveOnly() strips the opt-in flag: replaying a stored opt-in request must never serve
@@ -447,6 +478,7 @@ public class AuditedOperations {
             case JSON_POINTER -> jsonService.pointer((JsonPointerRequest) request);
             case JSON_ESCAPE -> jsonService.escape((JsonEscapeRequest) request);
             case JSON_UNESCAPE -> jsonService.unescape((JsonUnescapeRequest) request);
+            case JSON_SUMMARY -> jsonService.summary((JsonSummaryRequest) request);
             case TEXT_TRANSFORM -> textService.transform((TextTransformRequest) request);
             case TEXT_STATS -> textService.stats((TextStatsRequest) request);
             case TEXT_REPLACE -> textService.replace((TextReplaceRequest) request);
@@ -459,6 +491,7 @@ public class AuditedOperations {
             case TEXT_REGEX_MATCHES -> textService.matches((TextMatchRequest) request);
             case TEXT_WRAP -> textService.wrap((TextWrapRequest) request);
             case TEXT_LINES -> textService.lines((TextLinesRequest) request);
+            case TEXT_PAD -> textService.pad((TextPadRequest) request);
             // Asynchronous batch hashing is audit-only: a BATCH_HASH entry can never be replayed,
             // because there is no servlet-bound payload to re-run and the operation is
             // non-deterministic. Defence in depth: claimReplay refuses the same entries.

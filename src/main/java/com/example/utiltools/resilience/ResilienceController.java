@@ -35,7 +35,7 @@ public class ResilienceController {
     }
 
     @GetMapping
-    @Operation(summary = "Inspect circuit breaker state", description = "Returns the live breaker state, consecutive failure/success counters, the cooldown reset time, the live HALF_OPEN probe claim and lease deadline, the most recent transition audit entries, the per-fingerprint breakdown of the same state, and the last-known-good fallback cache counters")
+    @Operation(summary = "Inspect circuit breaker state", description = "Returns the live breaker state, consecutive failure/success counters, the cooldown reset time, the live HALF_OPEN probe claim and lease deadline, the most recent transition audit entries, the per-fingerprint breakdown of the same state, the fingerprint capacity bound with its evicted/rejected pressure counters, and the last-known-good fallback cache counters")
     public ApiResponse<ResilienceResponse> state(@RequestParam(defaultValue = "20") int limit) {
         int bounded = Math.max(0, Math.min(limit, circuitBreaker.auditTrail().capacity()));
         ResilienceResponse response = new ResilienceResponse(
@@ -49,6 +49,9 @@ public class ResilienceController {
                 circuitBreaker.auditTrail().capacity(),
                 circuitBreaker.auditTrail().recent(bounded),
                 circuitBreaker.fingerprintStates(),
+                circuitBreaker.maxFingerprints(),
+                circuitBreaker.evictedClosed(),
+                circuitBreaker.rejectedAdmissions(),
                 fallbackCache.stats());
         return ApiResponse.success(response, "Resilience state retrieved");
     }

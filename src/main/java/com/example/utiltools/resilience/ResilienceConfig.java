@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -23,6 +24,7 @@ import java.time.Duration;
  * scheduled sweep that drops its expired entries.
  */
 @Configuration
+@EnableConfigurationProperties(ResilienceProperties.class)
 public class ResilienceConfig {
 
     private static final Logger log = LoggerFactory.getLogger(ResilienceConfig.class);
@@ -48,6 +50,7 @@ public class ResilienceConfig {
 
     @Bean
     public CircuitBreaker jsonPathCircuitBreaker(
+            ResilienceProperties properties,
             @Value("${utiltools.resilience.probe-lease-seconds:10}") long probeLeaseSeconds) {
         Clock clock = Clock.systemUTC();
         CircuitBreakerConfig defaults = CircuitBreakerConfig.defaults();
@@ -56,7 +59,8 @@ public class ResilienceConfig {
                 defaults.successThreshold(),
                 defaults.cooldown(),
                 Duration.ofSeconds(Math.max(1L, probeLeaseSeconds)));
-        return new CircuitBreaker("json-query", config, new AuditTrail(1024, clock), clock);
+        return new CircuitBreaker("json-query", config, new AuditTrail(1024, clock), clock,
+                properties.maxFingerprints());
     }
 
     @Bean

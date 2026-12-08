@@ -2,11 +2,13 @@ package com.example.utiltools.bulkhead;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.DisplayName;
@@ -19,6 +21,11 @@ class RequestBulkheadTest {
 
     private static BulkheadProperties properties(int maxConcurrent, long maxWaitMs) {
         return new BulkheadProperties(true, maxConcurrent, maxWaitMs);
+    }
+
+    private static BulkheadProperties fairProperties(int maxConcurrent, long maxWaitMs,
+                                                     boolean perClientFairness) {
+        return new BulkheadProperties(true, maxConcurrent, maxWaitMs, perClientFairness);
     }
 
     private static void awaitTrue(String what, java.util.function.BooleanSupplier condition) {
@@ -286,5 +293,336 @@ class RequestBulkheadTest {
         assertThat(snapshot.available()).isEqualTo(maxConcurrent);
         assertThat(snapshot.waiting()).isZero();
         assertThat(snapshot.admittedTotal() + snapshot.rejectedTotal()).isEqualTo(attempts);
+    }
+
+    // ---- per-client fair admission (INV-BULKHEAD-FAIR) -------------------------------------------
+
+    /**
+     * Runs the head-of-line scenario and returns what the selector did.
+     *
+     * <p>Client {@code A} owns the only permit and already has a three-deep backlog when client
+     * {@code B} arrives last. Under a single arrival-ordered waiter queue (per-client fairness off,
+     * i.e. the previous implementation) {@code B} is admitted only after A's whole backlog drains;
+     * under per-client fairness {@code B} is admitted on the first release while A's next waiter is
+     * still queued.</p>
+     */
+    private static FairnessRun runDeepBacklog(boolean perClientFairness) throws Exception {
+        RequestBulkhead bulkhead = new RequestBulkhead(fairProperties(1, 5_000L, perClientFairness));
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("10.0.0.1").orElseThrow();
+        List<String> order = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<Integer> waitingWhenBServed = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(4);
+        int queued = 0;
+
+        for (int i = 1; i <= 3; i++) {
+            startPassThroughWaiter(bulkhead, "10.0.0.1", "A" + i, order, null, null, done);
+            queued++;
+            int expected = queued;
+            awaitTrue("A" + i + " to queue", () -> bulkhead.snapshot().waiting() == expected);
+        }
+        startPassThroughWaiter(bulkhead, "10.0.0.2", "B", order, waitingWhenBServed, null, done);
+        awaitTrue("B to queue", () -> bulkhead.snapshot().waiting() == 4);
+        assertThat(bulkhead.snapshot().waitingClients())
+                .as("two client lanes; the global FIFO fallback keeps a single lane")
+                .isEqualTo(perClientFairness ? 2 : 1);
+
+        long start = System.nanoTime();
+        holder.release();
+        assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+        long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+
+        return new FairnessRun(order, waitingWhenBServed.get(), elapsedMs, bulkhead.snapshot());
+    }
+
+    private static final class FairnessRun {
+
+        private final List<String> order;
+        private final Integer waitingWhenLastClientServed;
+        private final long elapsedMs;
+        private final RequestBulkhead.Snapshot snapshot;
+
+        private FairnessRun(List<String> order, Integer waitingWhenLastClientServed, long elapsedMs,
+                            RequestBulkhead.Snapshot snapshot) {
+            this.order = List.copyOf(order);
+            this.waitingWhenLastClientServed = waitingWhenLastClientServed;
+            this.elapsedMs = elapsedMs;
+            this.snapshot = snapshot;
+        }
+    }
+
+    /** A waiter that records its admission order and immediately releases the permit again. */
+    private static void startPassThroughWaiter(RequestBulkhead bulkhead, String clientKey, String label,
+                                               List<String> order,
+                                               AtomicReference<Integer> waitingWhenServed,
+                                               AtomicInteger maxActive, CountDownLatch done) {
+        Thread thread = new Thread(() -> {
+            try {
+                Optional<RequestBulkhead.Permit> permit = bulkhead.tryAdmit(clientKey);
+                if (permit.isEmpty()) {
+                    order.add(label + ":rejected");
+                    return;
+                }
+                if (maxActive != null) {
+                    maxActive.accumulateAndGet(bulkhead.snapshot().active(), Math::max);
+                }
+                order.add(label);
+                if (waitingWhenServed != null) {
+                    waitingWhenServed.compareAndSet(null, bulkhead.snapshot().waiting());
+                }
+                permit.orElseThrow().release();
+            } finally {
+                done.countDown();
+            }
+        }, "bulkhead-waiter-" + label);
+        thread.start();
+    }
+
+    @Test
+    @DisplayName("a newly arriving client is admitted before a deeper backlog of the permit owner")
+    void deepBacklogAdmitsStarvedClientBeforeBackloggedClient() throws Exception {
+        FairnessRun fair = runDeepBacklog(true);
+
+        // B arrives last yet is served second: the first release went to B, not to A's backlog.
+        assertThat(fair.order).containsExactly("A1", "B", "A2", "A3");
+        assertThat(fair.order.get(1)).as("B is admitted on the first release").isEqualTo("B");
+        assertThat(fair.waitingWhenLastClientServed)
+                .as("A's next waiters are still queued when B is admitted").isEqualTo(2);
+        assertThat(fair.elapsedMs).as("B is admitted within maxWaitMs").isLessThan(5_000L);
+        assertThat(fair.snapshot.active()).isZero();
+        assertThat(fair.snapshot.waiting()).isZero();
+        assertThat(fair.snapshot.waitingClients()).isZero();
+        assertThat(fair.snapshot.admittedTotal()).isEqualTo(5);
+        assertThat(fair.snapshot.rejectedTotal()).isZero();
+    }
+
+    @Test
+    @DisplayName("three waiting clients get one admission each per round and the permit bound holds")
+    void roundRobinAdmitsEachWaitingClientOncePerRound() throws Exception {
+        RequestBulkhead bulkhead = new RequestBulkhead(fairProperties(1, 5_000L, true));
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("client-A").orElseThrow();
+        List<String> order = Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger maxActive = new AtomicInteger();
+        CountDownLatch done = new CountDownLatch(6);
+
+        int queued = 0;
+        for (int round = 1; round <= 2; round++) {
+            for (String client : List.of("client-A", "client-B", "client-C")) {
+                String label = client.substring(client.length() - 1) + round;
+                startPassThroughWaiter(bulkhead, client, label, order, null, maxActive, done);
+                queued++;
+                int expected = queued;
+                awaitTrue(label + " to queue", () -> bulkhead.snapshot().waiting() == expected);
+                assertThat(bulkhead.snapshot().waitingClients()).isLessThanOrEqualTo(3);
+            }
+        }
+
+        holder.release();
+        assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(order).containsExactly("A1", "B1", "C1", "A2", "B2", "C2");
+        assertThat(maxActive).as("active never exceeded maxConcurrent").hasValue(1);
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        assertThat(snapshot.active()).isZero();
+        assertThat(snapshot.waiting()).isZero();
+        assertThat(snapshot.waitingClients()).isZero();
+        assertThat(snapshot.admittedTotal()).isEqualTo(7);
+        assertThat(snapshot.rejectedTotal()).isZero();
+    }
+
+    @Test
+    @DisplayName("a lone waiting client is not throttled below maxConcurrent")
+    void singleWaitingClientUsesEveryFreePermit() throws Exception {
+        RequestBulkhead bulkhead = new RequestBulkhead(fairProperties(3, 5_000L, true));
+        List<RequestBulkhead.Permit> held = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            held.add(bulkhead.tryAdmit("10.0.0.9").orElseThrow());
+        }
+
+        CountDownLatch done = new CountDownLatch(3);
+        List<RequestBulkhead.Permit> granted = Collections.synchronizedList(new ArrayList<>());
+        for (int i = 0; i < 3; i++) {
+            Thread waiter = new Thread(() -> {
+                Optional<RequestBulkhead.Permit> permit = bulkhead.tryAdmit("10.0.0.9");
+                permit.ifPresent(granted::add);
+                done.countDown();
+            }, "bulkhead-single-client-" + i);
+            waiter.start();
+        }
+
+        awaitTrue("the three waiters to queue", () -> bulkhead.snapshot().waiting() == 3);
+        assertThat(bulkhead.snapshot().waitingClients()).as("one lane, not three").isEqualTo(1);
+
+        held.forEach(RequestBulkhead.Permit::release);
+        assertThat(done.await(10, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(granted).hasSize(3);
+        RequestBulkhead.Snapshot saturated = bulkhead.snapshot();
+        assertThat(saturated.active()).isEqualTo(3);
+        assertThat(saturated.available()).isZero();
+        assertThat(saturated.waiting()).isZero();
+        assertThat(saturated.waitingClients()).isZero();
+
+        granted.forEach(RequestBulkhead.Permit::release);
+        assertThat(bulkhead.snapshot().active()).isZero();
+    }
+
+    @Test
+    @DisplayName("a timed-out and an interrupted waiter leave their lane exactly once")
+    void timedOutAndInterruptedWaitersLeaveTheirLaneExactlyOnce() throws Exception {
+        RequestBulkhead timingOut = new RequestBulkhead(fairProperties(1, 120L, true));
+        RequestBulkhead.Permit timeoutHolder = timingOut.tryAdmit("client-A").orElseThrow();
+        assertThat(timingOut.tryAdmit("client-B")).isEmpty();
+
+        RequestBulkhead.Snapshot afterTimeout = timingOut.snapshot();
+        assertThat(afterTimeout.rejectedTotal()).as("counted once, not twice").isEqualTo(1);
+        assertThat(afterTimeout.waiting()).isZero();
+        assertThat(afterTimeout.waitingClients()).as("the empty lane was dropped").isZero();
+        assertThat(afterTimeout.active()).isEqualTo(1);
+        assertThat(afterTimeout.available()).isZero();
+        timeoutHolder.release();
+        assertThat(timingOut.snapshot().active()).isZero();
+
+        RequestBulkhead bulkhead = new RequestBulkhead(fairProperties(1, 5_000L, true));
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("client-A").orElseThrow();
+
+        AtomicBoolean interruptFlag = new AtomicBoolean();
+        AtomicReference<Boolean> admitted = new AtomicReference<>();
+        CountDownLatch interrupted = new CountDownLatch(1);
+        Thread waiter = new Thread(() -> {
+            try {
+                admitted.set(bulkhead.tryAdmit("client-B").isPresent());
+                interruptFlag.set(Thread.currentThread().isInterrupted());
+            } finally {
+                interrupted.countDown();
+            }
+        }, "bulkhead-fair-interrupted-waiter");
+        waiter.start();
+
+        awaitTrue("the waiter to queue", () -> bulkhead.snapshot().waiting() == 1);
+        waiter.interrupt();
+        assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+        waiter.join(5_000L);
+
+        assertThat(admitted.get()).isFalse();
+        assertThat(interruptFlag).isTrue();
+        RequestBulkhead.Snapshot afterInterrupt = bulkhead.snapshot();
+        assertThat(afterInterrupt.rejectedTotal()).as("removed exactly once").isEqualTo(1);
+        assertThat(afterInterrupt.waiting()).isZero();
+        assertThat(afterInterrupt.waitingClients()).isZero();
+        assertThat(afterInterrupt.active()).isEqualTo(1);
+
+        // A later release still selects the next eligible client instead of leaking the wake-up.
+        CountDownLatch served = new CountDownLatch(1);
+        startPassThroughWaiter(bulkhead, "client-C", "C1",
+                Collections.synchronizedList(new ArrayList<>()), null, null, served);
+        awaitTrue("the replacement waiter to queue", () -> bulkhead.snapshot().waiting() == 1);
+        holder.release();
+        assertThat(served.await(5, TimeUnit.SECONDS)).isTrue();
+        RequestBulkhead.Snapshot afterLateRelease = bulkhead.snapshot();
+        assertThat(afterLateRelease.active()).isZero();
+        assertThat(afterLateRelease.admittedTotal()).isEqualTo(2);
+        assertThat(afterLateRelease.rejectedTotal()).isEqualTo(1);
+        assertThat(afterLateRelease.waitingClients()).isZero();
+    }
+
+    @Test
+    @DisplayName("a repeated or post-async release admits at most one waiter")
+    void idempotentReleaseAdmitsAtMostOneWaiter() throws Exception {
+        RequestBulkhead bulkhead = new RequestBulkhead(fairProperties(1, 5_000L, true));
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("client-A").orElseThrow();
+
+        CountDownLatch firstGranted = new CountDownLatch(1);
+        CountDownLatch finishFirst = new CountDownLatch(1);
+        CountDownLatch firstDone = new CountDownLatch(1);
+        CountDownLatch secondGranted = new CountDownLatch(1);
+        CountDownLatch secondDone = new CountDownLatch(1);
+
+        Thread first = new Thread(() -> {
+            try {
+                Optional<RequestBulkhead.Permit> permit = bulkhead.tryAdmit("client-B");
+                if (permit.isPresent()) {
+                    firstGranted.countDown();
+                    try {
+                        finishFirst.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                    permit.orElseThrow().release();
+                }
+            } finally {
+                firstDone.countDown();
+            }
+        }, "bulkhead-double-release-first");
+        first.start();
+        awaitTrue("the first waiter to queue", () -> bulkhead.snapshot().waiting() == 1);
+
+        Thread second = new Thread(() -> {
+            try {
+                Optional<RequestBulkhead.Permit> permit = bulkhead.tryAdmit("client-C");
+                if (permit.isPresent()) {
+                    secondGranted.countDown();
+                    permit.orElseThrow().release();
+                }
+            } finally {
+                secondDone.countDown();
+            }
+        }, "bulkhead-double-release-second");
+        second.start();
+        awaitTrue("the second waiter to queue", () -> bulkhead.snapshot().waiting() == 2);
+        assertThat(bulkhead.snapshot().waitingClients()).isEqualTo(2);
+
+        // Three releases for a single permit must still admit exactly one waiter.
+        holder.release();
+        holder.release();
+        holder.release();
+
+        assertThat(firstGranted.await(5, TimeUnit.SECONDS)).isTrue();
+        RequestBulkhead.Snapshot afterReleases = bulkhead.snapshot();
+        assertThat(afterReleases.active()).isEqualTo(1);
+        assertThat(afterReleases.waiting()).as("only one waiter was admitted").isEqualTo(1);
+        assertThat(afterReleases.admittedTotal()).isEqualTo(2);
+        assertThat(secondGranted.getCount()).as("the second waiter stays queued").isEqualTo(1L);
+
+        // The async listener releasing the already released permit (a repeated release) changes nothing.
+        holder.release();
+        assertThat(bulkhead.snapshot().active()).isEqualTo(1);
+        assertThat(bulkhead.snapshot().waiting()).isEqualTo(1);
+
+        finishFirst.countDown();
+        assertThat(firstDone.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(secondGranted.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(secondDone.await(5, TimeUnit.SECONDS)).isTrue();
+
+        RequestBulkhead.Snapshot drained = bulkhead.snapshot();
+        assertThat(drained.active()).isZero();
+        assertThat(drained.available()).isEqualTo(1);
+        assertThat(drained.waiting()).isZero();
+        assertThat(drained.waitingClients()).isZero();
+        assertThat(drained.admittedTotal()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("disabling per-client fairness restores the global FIFO order without counter drift")
+    void killSwitchRestoresGlobalFifoWithoutCounterDrift() throws Exception {
+        FairnessRun fair = runDeepBacklog(true);
+        FairnessRun fifo = runDeepBacklog(false);
+
+        assertThat(fair.snapshot.perClientFairness()).isTrue();
+        assertThat(fifo.snapshot.perClientFairness()).isFalse();
+        assertThat(fifo.order)
+                .as("the previous global FIFO order, head-of-line blocking included")
+                .containsExactly("A1", "A2", "A3", "B");
+        assertThat(fifo.order).isNotEqualTo(fair.order);
+
+        assertThat(fair.snapshot.admittedTotal()).isEqualTo(fifo.snapshot.admittedTotal()).isEqualTo(5);
+        assertThat(fair.snapshot.rejectedTotal()).isZero();
+        assertThat(fifo.snapshot.rejectedTotal()).isZero();
+        assertThat(fair.snapshot.active()).isZero();
+        assertThat(fifo.snapshot.active()).isZero();
+        assertThat(fair.snapshot.waitingClients()).isZero();
+        assertThat(fifo.snapshot.waitingClients()).isZero();
+
+        // The three-argument constructor stays source-compatible and keeps the switch on.
+        assertThat(new BulkheadProperties(true, 4, 0L).perClientFairness()).isTrue();
     }
 }

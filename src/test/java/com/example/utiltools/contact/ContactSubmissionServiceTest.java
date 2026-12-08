@@ -352,6 +352,361 @@ class ContactSubmissionServiceTest {
         pollUntil(held.id(), ContactStatus.DELIVERED);
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Total-life deadline (REQ-01..REQ-07). One fixed-clock suite for the frozen bound, the
+    // deadline-first reaper, the late-worker fence, the deadline-aware manual/automatic paths and
+    // the idempotency/config surface.
+    // ---------------------------------------------------------------------------------------
+
+    /** A request carrying a total-life bound, so the effective deadline comes from the request. */
+    private static ContactSubmissionRequest request(String key, String message, int deadlineSeconds) {
+        return new ContactSubmissionRequest("Ada", "ada@example.com", message, key,
+                deadlineSeconds);
+    }
+
+    /** startService plus an explicit server default total-life bound (REQ-02). */
+    private ContactSubmissionService startServiceWithDeadline(int maxAttempts,
+            int defaultDeadlineSeconds) {
+        dispatcher = new ControllableDispatcher();
+        service = new ContactSubmissionService(dispatcher, 1, 1, 0L, maxAttempts, LEASE_SECONDS,
+                1000, 0, clock, 1000, 60_000, 1000, 3, 20, 100, defaultDeadlineSeconds);
+        return service;
+    }
+
+    /**
+     * DOD-01 / REQ-02 / REQ-05: the admitted snapshot exposes the frozen {@code deadlineAt}
+     * ({@code admittedAt + deadlineSeconds}) and a heartbeat cannot move it; at that instant the
+     * guarded {@code reapPass} sweep fails the row exactly once as
+     * {@code CONTACT_DEADLINE_EXCEEDED} - and when the lease has lapsed too, deadline expiry wins
+     * over lease expiry - with no lease, no heartbeat, no {@code nextRetryAt}, exactly one closed
+     * attempt journal entry and one released quota charge.
+     */
+    @Test
+    @DisplayName("DOD-01: the frozen deadlineAt is reaped exactly once as CONTACT_DEADLINE_EXCEEDED")
+    void shouldReapDeadlineExactlyOnceAtTheFrozenDeadline() {
+        AuditJournalService journal = newJournal();
+        startService(3);
+        service.setAuditJournal(journal);
+        dispatcher.holdGenerations.add(1);
+        try {
+            // Submission A: a 20 s bound inside the 30 s lease, so only the deadline can fire.
+            Instant t0 = clock.instant();
+            ContactSubmissionResponse a = service.submit(
+                    request("k-deadline", "bounded life", 20), "client-a");
+            assertThat(a.status()).isEqualTo(ContactStatus.DISPATCHING);
+            assertThat(a.deadlineAt()).isEqualTo(t0.plusSeconds(20));
+            awaitCondition(() -> dispatcher.dispatchOrder().contains(a.id() + "@1"));
+
+            // Half-way through its life a heartbeat extends the lease but never moves the bound.
+            clock.advance(10);
+            ContactSubmissionResponse renewed = service.heartbeat(a.id(), 1);
+            assertThat(renewed.deadlineAt()).isEqualTo(a.deadlineAt());
+            assertThat(renewed.currentAttempt().executionLeaseExpiresAt())
+                    .isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
+
+            // Submission B: a 60 s bound admitted at t=10, so its lease (t=40) lapses well before
+            // its deadline (t=70) - the ordering case where both have expired.
+            ContactSubmissionResponse b = service.submit(
+                    request("k-deadline-b", "bounded life b", 60), "client-a");
+            Instant bDeadline = b.deadlineAt();
+            assertThat(bDeadline).isEqualTo(clock.instant().plusSeconds(60));
+            // A holds the single dispatch lane (its worker is parked on generation 1), so B's
+            // dispatch is queued behind it: only the admitted attempt counters are observable here.
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(2);
+            assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(2);
+
+            // One millisecond before A's bound: nothing is reaped.
+            clock.advanceMillis(10_000L - 1L);
+            assertThat(service.reapPass()).isEqualTo(0);
+            assertThat(service.get(a.id()).status()).isEqualTo(ContactStatus.DISPATCHING);
+
+            // Exactly at A's bound: A is failed as CONTACT_DEADLINE_EXCEEDED, B is untouched.
+            clock.advanceMillis(1L);
+            assertThat(clock.instant()).isEqualTo(a.deadlineAt());
+            assertThat(service.reapPass()).isEqualTo(1);
+
+            ContactSubmissionResponse expired = service.get(a.id());
+            assertThat(expired.status()).isEqualTo(ContactStatus.FAILED);
+            assertThat(expired.attempt()).isEqualTo(1);
+            assertThat(expired.deadlineAt()).isEqualTo(a.deadlineAt()); // frozen, never moved
+            assertThat(expired.currentAttempt().error())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+            assertThat(expired.currentAttempt().completedAt()).isEqualTo(clock.instant());
+            assertThat(expired.currentAttempt().lastHeartbeatAt()).isNull();
+            assertThat(expired.currentAttempt().executionLeaseExpiresAt()).isNull();
+            assertThat(expired.currentAttempt().nextRetryAt()).isNull();
+            assertThat(expired.currentAttempt().auditEntryId()).isNull();
+            assertThat(service.get(b.id()).status()).isEqualTo(ContactStatus.DISPATCHING);
+
+            // A's quota charge came back exactly once; B still holds its slot.
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+            assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(1);
+            assertThat(journal.list(10, JournalState.FAILED)).hasSize(1);
+            assertThat(journal.list(10, JournalState.FAILED).get(0).errorCode())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+
+            // At B's bound both its lease and its deadline are in the past: deadline expiry wins,
+            // so the bounded code is the deadline one and never the lease one.
+            clock.advance(50);
+            assertThat(clock.instant()).isEqualTo(bDeadline);
+            assertThat(service.reapPass()).isEqualTo(1);
+            ContactSubmissionResponse expiredB = service.get(b.id());
+            assertThat(expiredB.status()).isEqualTo(ContactStatus.FAILED);
+            assertThat(expiredB.currentAttempt().error())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+            assertThat(journal.list(10, JournalState.FAILED)).hasSize(2);
+            assertThat(journal.list(10, JournalState.PENDING)).isEmpty();
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+            assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(0);
+
+            // A further sweep is a no-op: each transition happened exactly once.
+            assertThat(service.reapPass()).isEqualTo(0);
+            assertThat(journal.list(10, JournalState.FAILED)).hasSize(2);
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+
+            // The released slot is usable again by the same client.
+            dispatcher.holdGenerations.clear();
+            assertThat(service.submit(request("k-after-deadline", "after", 60), "client-a").id())
+                    .isNotBlank();
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-02 / REQ-06: a dispatcher that returns success after the reaper already terminalized
+     * its generation leaves the snapshot {@code FAILED} / {@code CONTACT_DEADLINE_EXCEEDED}; the
+     * late completion changes neither status, error, timestamps nor the quota accounting.
+     */
+    @Test
+    @DisplayName("DOD-02: a late completion after the deadline reaper is fenced out")
+    void shouldFenceLateCompletionAfterDeadlineReap() {
+        AuditJournalService journal = newJournal();
+        startService(3);
+        service.setAuditJournal(journal);
+        dispatcher.holdGenerations.add(1);
+        dispatcher.interruptsToIgnore = 1; // the reaper's interrupt is swallowed; the call returns
+        try {
+            ContactSubmissionResponse submitted = service.submit(
+                    request("k-late", "late worker", 60), "client-a");
+            awaitCondition(() -> dispatcher.dispatchOrder().contains(submitted.id() + "@1"));
+
+            clock.advance(60);
+            assertThat(service.reapPass()).isEqualTo(1);
+            ContactSubmissionResponse expired = service.get(submitted.id());
+            assertThat(expired.status()).isEqualTo(ContactStatus.FAILED);
+            assertThat(expired.currentAttempt().error())
+                    .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+
+            // The worker finishes successfully after the fence: the completion must be dropped.
+            dispatcher.release().countDown();
+            awaitCondition(() -> dispatcher.completedGenerations.contains(1));
+            Thread.sleep(100L); // give a (wrong) completion write a chance to land
+
+            assertThat(service.get(submitted.id())).isEqualTo(expired);
+            assertThat(submissionRowSnapshot()).hasSize(1);
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+            assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(0);
+            assertThat(journal.list(10, JournalState.FAILED)).hasSize(1);
+            assertThat(journal.list(10, JournalState.SUCCEEDED)).isEmpty();
+            assertThat(journal.list(10, JournalState.PENDING)).isEmpty();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-03 / REQ-06: a heartbeat after the bound - with the lease still alive - is refused with
+     * the existing bounded conflict and moves neither the lease, the heartbeat, the deadline, the
+     * idempotency mapping nor the quota count.
+     */
+    @Test
+    @DisplayName("DOD-03: heartbeat after the deadline is refused and mutates nothing")
+    void shouldRefuseHeartbeatAfterDeadline() {
+        startService(3);
+        dispatcher.holdGenerations.add(1);
+        try {
+            // A 20 s bound inside the 30 s lease, so only the deadline gate can refuse.
+            ContactSubmissionResponse submitted = service.submit(
+                    request("k-hb", "heartbeat too late", 20), "client-a");
+            awaitCondition(() -> dispatcher.dispatchOrder().contains(submitted.id() + "@1"));
+            ContactSubmissionResponse inFlight = service.get(submitted.id());
+            Map<String, String> rowsBefore = submissionRowSnapshot();
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+
+            clock.advance(20);
+            assertThatThrownBy(() -> service.heartbeat(submitted.id(), 1))
+                    .isInstanceOf(ContactTransitionConflictException.class)
+                    .hasMessageContaining("total-life deadline");
+
+            assertThat(service.get(submitted.id())).isEqualTo(inFlight);
+            assertThat(service.get(submitted.id()).currentAttempt().executionLeaseExpiresAt())
+                    .isEqualTo(inFlight.currentAttempt().executionLeaseExpiresAt());
+            assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(1);
+            assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(1);
+            // The idempotency mapping still points at the same row: no second submission.
+            assertThat(service.submit(request("k-hb", "heartbeat too late", 20), "client-a").id())
+                    .isEqualTo(submitted.id());
+        } finally {
+            dispatcher.release().countDown();
+        }
+    }
+
+    /**
+     * DOD-03 / REQ-06: manual {@code retry} of a retryable {@code FAILED} row and manual
+     * {@code redrive} of a {@code DEAD_LETTERED} row are both refused at or after the bound with
+     * the existing bounded conflict, and each row's snapshot, attempt, redrive count and lease
+     * fields are byte-identical afterwards.
+     */
+    @Test
+    @DisplayName("DOD-03: retry and redrive after the deadline are refused and mutate nothing")
+    void shouldRefuseRetryAndRedriveAfterDeadline() {
+        startService(2);
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse submitted = service.submit(
+                request("k-retry", "retry too late", 20), "client-a");
+        ContactSubmissionResponse failed = pollUntil(submitted.id(), ContactStatus.FAILED);
+        assertThat(failed.currentAttempt().nextRetryAt()).isNotNull(); // retryable below budget
+
+        clock.advance(20);
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        assertThatThrownBy(() -> service.retry(submitted.id()))
+                .isInstanceOf(ContactTransitionConflictException.class)
+                .hasMessageContaining("total-life deadline");
+        assertThat(service.get(submitted.id())).isEqualTo(failed);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(0);
+
+        // Dead-lettered before its bound: the redrive gate refuses it too, without consuming a
+        // redrive or moving the attempt.
+        startServiceWithRedrives(1, 2);
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse quarantined = service.submit(
+                request("k-redrive", "redrive too late", 20), "client-a");
+        ContactSubmissionResponse deadLettered =
+                pollUntil(quarantined.id(), ContactStatus.DEAD_LETTERED);
+        clock.advance(20);
+        Map<String, String> deadRowsBefore = submissionRowSnapshot();
+        assertThatThrownBy(() -> service.redrive(quarantined.id()))
+                .isInstanceOf(ContactTransitionConflictException.class)
+                .hasMessageContaining("total-life deadline");
+        assertThat(service.get(quarantined.id())).isEqualTo(deadLettered);
+        assertThat(submissionRowSnapshot()).isEqualTo(deadRowsBefore);
+        assertThat(service.quarantineStatus().retainedSubmissionCount()).isEqualTo(1);
+        assertThat(dispatcher.calls()).containsExactly(1);
+    }
+
+    /**
+     * DOD-03 / REQ-06: the automatic retry scan admits nothing past the bound and quiesces the
+     * stale schedule, so a due {@code nextRetryAt} that falls after {@code deadlineAt} never
+     * becomes an attempt.
+     */
+    @Test
+    @DisplayName("DOD-03: the automatic retry scan admits nothing past the deadline")
+    void shouldNotScheduleAutomaticRetryPastDeadline() {
+        startServiceWithBackoff(3, 60, 60); // a 60 s backoff inside a 90 s bound
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse submitted = service.submit(
+                request("k-auto", "auto retry past bound", 90), "client-a");
+        ContactSubmissionResponse failed = pollUntil(submitted.id(), ContactStatus.FAILED);
+        Instant dueAt = failed.currentAttempt().nextRetryAt();
+        assertThat(dueAt).isEqualTo(clock.instant().plusSeconds(60));
+
+        // The backoff slot is not due yet, so the scan admits nothing.
+        assertThat(service.retryDueSubmissions(clock.instant())).isEqualTo(0);
+        clock.advance(90); // ...but the whole life bound elapsed before that slot
+        assertThat(clock.instant()).isAfter(dueAt);
+
+        assertThat(service.retryDueSubmissions(clock.instant())).isEqualTo(0);
+        ContactSubmissionResponse quiesced = service.get(submitted.id());
+        assertThat(quiesced.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(quiesced.attempt()).isEqualTo(1);
+        assertThat(quiesced.currentAttempt().nextRetryAt()).isNull();
+        assertThat(quiesced.currentAttempt().error())
+                .isEqualTo(ContactSubmissionService.CONTACT_DISPATCH_FAILED); // truthful, INV-D3
+        assertThat(dispatcher.calls()).containsExactly(1);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+    }
+
+    /**
+     * DOD-04 / REQ-03: the effective deadline is part of the fingerprint - the same key with the
+     * same payload and the same bound replays the original snapshot with no second dispatch,
+     * while a different bound conflicts before any row or quota change.
+     */
+    @Test
+    @DisplayName("DOD-04: equal deadlines replay, a different deadline conflicts")
+    void shouldFingerprintTheEffectiveDeadline() {
+        startService(3);
+        dispatcher.failGenerations.add(1);
+        ContactSubmissionResponse first = service.submit(
+                request("k-idem", "same payload", 60), "client-a");
+        ContactSubmissionResponse failed = pollUntil(first.id(), ContactStatus.FAILED);
+        assertThat(failed.deadlineAt()).isEqualTo(first.deadlineAt());
+
+        // Same key + payload + deadline: the existing snapshot comes back, no second dispatch.
+        ContactSubmissionResponse replay = service.submit(
+                request("k-idem", "same payload", 60), "client-a");
+        assertThat(replay.id()).isEqualTo(first.id());
+        assertThat(replay.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(replay.deadlineAt()).isEqualTo(first.deadlineAt());
+        assertThat(dispatcher.calls()).containsExactly(1);
+        assertThat(submissionRowSnapshot()).hasSize(1);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+
+        // Same key + payload, different deadline: 409 before any row or quota change.
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        assertThatThrownBy(() -> service.submit(request("k-idem", "same payload", 30), "client-a"))
+                .isInstanceOf(ContactIdempotencyConflictException.class);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(0);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(0);
+        assertThat(dispatcher.calls()).containsExactly(1);
+        // A request that falls back to the server default (0 = disabled, so no bound) conflicts too.
+        assertThatThrownBy(() -> service.submit(request("k-idem", "same payload"), "client-a"))
+                .isInstanceOf(ContactIdempotencyConflictException.class);
+    }
+
+    /**
+     * DOD-05 / REQ-02: an omitted {@code deadlineSeconds} takes the configured server default
+     * ({@code utiltools.contact.default-deadline-seconds}), the request value wins when supplied,
+     * the default {@code 0} disables the bound, and an out-of-range default fails construction.
+     */
+    @Test
+    @DisplayName("DOD-05: the server default deadline applies, is overridable, and is validated")
+    void shouldApplyAndValidateTheServerDefaultDeadline() {
+        startServiceWithDeadline(3, 45);
+        Instant admittedAt = clock.instant();
+        ContactSubmissionResponse byDefault = service.submit(
+                request("k-default", "server default"), "client-a");
+        assertThat(byDefault.deadlineAt()).isEqualTo(admittedAt.plusSeconds(45));
+        pollUntil(byDefault.id(), ContactStatus.DELIVERED);
+
+        // The request's own bound wins over the server default.
+        ContactSubmissionResponse byRequest = service.submit(
+                request("k-default-2", "request bound", 120), "client-a");
+        assertThat(byRequest.deadlineAt()).isEqualTo(admittedAt.plusSeconds(120));
+        pollUntil(byRequest.id(), ContactStatus.DELIVERED);
+
+        // 0 disables the bound: no deadlineAt on the snapshot.
+        startServiceWithDeadline(3, 0);
+        ContactSubmissionResponse unbounded = service.submit(
+                request("k-off", "no bound"), "client-a");
+        assertThat(unbounded.deadlineAt()).isNull();
+        pollUntil(unbounded.id(), ContactStatus.DELIVERED);
+
+        // Out-of-range server defaults fail startup instead of silently mis-bounding.
+        assertThatThrownBy(() -> startServiceWithDeadline(3, 3601))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("default-deadline-seconds");
+        assertThatThrownBy(() -> startServiceWithDeadline(3, -1))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("default-deadline-seconds");
+    }
+
     private ContactSubmissionResponse pollUntil(String id,
             java.util.function.Predicate<ContactStatus> match) {
         long deadline = System.currentTimeMillis() + 5_000;
@@ -491,10 +846,10 @@ class ContactSubmissionServiceTest {
         Class<?> rowType = Class.forName(ContactSubmissionService.class.getName() + "$MutableSubmission");
         Constructor<?> constructor = rowType.getDeclaredConstructor(String.class, String.class,
                 String.class, String.class, String.class, String.class, Instant.class, long.class,
-                int.class);
+                int.class, Instant.class);
         constructor.setAccessible(true);
         Object row = constructor.newInstance(id, "Ada Lovelace", "ada@example.com", "hello there",
-                null, "fp-" + id, clock.instant(), 0L, 3);
+                null, "fp-" + id, clock.instant(), 0L, 3, null);
         setField(row, "status", status);
         setField(row, "redrives", redrives);
         setField(row, "attempt", attempt);

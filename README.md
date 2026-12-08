@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1284%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1382%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -46,10 +46,10 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
-| **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, current global time |
+| **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, custom-pattern parsing, current global time |
 | **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
-| **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
+| **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, code-point padding/alignment, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
 ---
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1284 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1382 unit and integration tests)
 
 ---
 
@@ -149,6 +149,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/datetime/range` | Enumerate a bounded, ordered list of `yyyy-MM-dd` dates between two dates with a `DAYS`/`WEEKS`/`MONTHS`/`YEARS` unit, positive `step` (1–1000) and inclusive/exclusive end (max 1000 points) |
 | `POST` | `/api/v1/utils/datetime/overlap` | Report whether two half-open intervals `[startA, endA)` and `[startB, endB)` overlap and by how much: `overlap`, UTC `overlapStart`/`overlapEnd` (null when disjoint) and `overlapMillis` (0 when disjoint); bounds use the same auto-detect grammar as `diff` |
 | `POST` | `/api/v1/utils/datetime/cron/next` | Expand a cron expression (5-field, 6-field with seconds, or a Spring `@` macro such as `@daily`) into exactly `count` (1–100, default 5) occurrences strictly after `from` in the requested IANA `timeZone` (default UTC); each run carries its UTC ISO instant, ISO-offset local date-time and `epochMillis`, ordered and DST-aware |
+| `POST` | `/api/v1/utils/datetime/parse` | Parse an `input` date-time string with a caller-supplied `pattern` (`java.time` syntax, SMART resolver) in the requested IANA `timeZone` (default UTC); date-time and date-only patterns are accepted and a date-only pattern resolves at midnight, while time-only or offset/zone-bearing patterns are a `400 BAD_REQUEST` so `timeZone` stays authoritative. Returns `epochMillis`, `epochSeconds`, `isoUtc`, `timeZone`, ISO offset `localDateTime` (sub-second digits carried by the pattern are preserved) and `offset` (`+HH:MM`); journalled as `DATETIME_PARSE` |
 | `GET` | `/api/v1/utils/datetime/current` | Fetch current time in UTC and target timezone |
 | `GET` | `/api/v1/utils/datetime/timezones` | List IANA timezones with current UTC offsets, optionally filtered by `prefix` |
 | `GET` | `/api/v1/utils/datetime/week` | Resolve a yyyy-MM-dd date to ISO week-year, week, day of week, day of year and weekend flag (2024-12-30 is 2025-W01); read-only, not journalled |
@@ -164,6 +165,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/idn` | Convert an internationalized domain name between its Unicode and ASCII/Punycode (`xn--`) form (`ENCODE` / `DECODE`); the response always carries both `ascii` and `unicode` plus `changed` (domain capped at 1024 characters, ASCII form at 253) |
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
 | `POST` | `/api/v1/utils/crypto/hmac/verify` | Verify a presented HMAC signature in constant time (`MessageDigest.isEqual`) and return the JCE `algorithm` (`HmacSHA256`, …) plus a deterministic `valid` flag; `signature` is even-length hex, case-insensitive, `400 BAD_REQUEST` for malformed hex and `400 VALIDATION_ERROR` for blank or oversized fields |
+| `POST` | `/api/v1/utils/crypto/totp` | Generate or verify an RFC 6238 time-based one-time password (`GENERATE` / `VERIFY`); Base32 `secret` is the raw HMAC key, `algorithm` is `SHA1` (default), `SHA256` or `SHA512`, `digits` 6..8 (default 6), `periodSeconds` 1..300 (default 30) and `windowSteps` 0..10 (default 1); `400 BAD_REQUEST` for malformed Base32 or code, `400 VALIDATION_ERROR` for out-of-range fields; `secret` is never echoed and is journalled as `***` on a non-replayable `CRYPTO_TOTP` entry |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
@@ -184,22 +186,25 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/pointer` | Resolve one RFC 6901 JSON Pointer (`/a/b/0`, `~1` = `/`, `~0` = `~`, `""` = whole document) and report the addressed node with its `valueType`, journalled as `JSON_POINTER` |
 | `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |
 | `POST` | `/api/v1/utils/json/unescape` | Decode exactly one JSON string token back into the original text, rejecting non-string values, malformed escapes and trailing tokens with 400 `BAD_REQUEST`, journalled as `JSON_UNESCAPE` |
+| `POST` | `/api/v1/utils/json/summary` | Report the structural shape of one document: `rootType`, `maxDepth` (root = 1), `totalNodes`, per-node-type counts, `leafCount` and `distinctKeys`; malformed JSON, depth above 64 or more than 100,000 nodes are rejected with 400 `BAD_REQUEST`, journalled as `JSON_SUMMARY` |
 | `POST` | `/api/v1/utils/text/transform` | Apply a deterministic case/format operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`) to a string |
 | `POST` | `/api/v1/utils/text/normalize` | Compose or decompose Unicode text with `java.text.Normalizer` in form `NFC`, `NFD`, `NFKC` or `NFKD` (matched case-insensitively), echoing the form, the result, `changed` and the code-point `length`; a result that would exceed the 1,000,000-character bound is rejected with `400 BAD_REQUEST`; journalled as `TEXT_NORMALIZE` |
-| `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware) |
+| `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware); `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it); journalled as `TEXT_STATS` |
 | `POST` | `/api/v1/utils/text/truncate` | Bound text to maxLength code points, appending an ellipsis without splitting surrogate pairs; wordBoundary is required |
 | `POST` | `/api/v1/utils/text/replace` | Replace every (or, with `all=false`, the first) occurrence of a literal or regex `pattern`, reporting `replacements`, `changed` and code-point `length` |
-| `POST` | `/api/v1/utils/text/html-entities` | `ENCODE` a string for safe HTML embedding (`&`, `<`, `>`, `"`, `'`) or `DECODE` the five named entities plus decimal/hex numeric references, reporting `changed` and code-point `length` |
+| `POST` | `/api/v1/utils/text/html-entities` | `ENCODE` a string for safe HTML embedding (`&`, `<`, `>`, `"`, `'`) or `DECODE` the five named entities plus decimal/hex numeric references, reporting `changed` and code-point `length`; `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it), an encode/decode result over 1,000,000 characters answers `400 BAD_REQUEST`, and every call is journalled as `TEXT_HTML_ENTITIES` |
 | `POST` | `/api/v1/utils/text/word-frequency` | Count `totalWords`, `distinctWords` and a bounded `topWords` list (`limit` defaults to `10`, `caseSensitive` defaults to `false`, optional `ignoreWords`) in deterministic count-desc/word-asc order, journalled as `TEXT_WORD_FREQUENCY` |
 | `POST` | `/api/v1/utils/text/similarity` | Compare two texts (`left`, `right`) with a code-point-aware Levenshtein distance (two-row DP), reporting `distance`, `maxLength`, `similarity` (`1 - distance/maxLength` rounded to 6 decimals), `identical` and the effective `caseSensitive` flag (defaults to `false`, folded with `Locale.ROOT`, so `Hello`/`hello` is identical); either input over 2000 code points is rejected with `400 BAD_REQUEST` before any matrix allocation, and the call is journalled as `TEXT_SIMILARITY`; the optional `tokenizer` (`letter` — the default, the project's `Character.isLetterOrDigit` run tokenizer whose runs are joined by one space — `digit`, `alphanum`, `whitespace` or `regex` with a `pattern` of 1..512 characters for the `regex` scheme only — a longer `pattern` with `tokenizer=regex` is a `400 VALIDATION_ERROR` from bean validation and is not journalled, while a `pattern` sent with any other tokenizer is ignored whatever its length) selects which tokens are compared, and the stored `tokenizer`/`pattern` are re-applied on replay |
 | `POST` | `/api/v1/utils/text/diff` | Report the token-level diff of `left` and `right`: `added` and `removed` `TextDiffDetail` lists (token plus half-open code-point span) and a `changed` map keyed by `path` (`line[L].token[T]`), with `summary`, `identical` and the effective `caseSensitive` flag; tokens come from the same `tokenizer` schemes as `similarity` (`letter` by default, `digit`, `alphanum`, `whitespace` or `regex` with an optional `pattern` of at most 512 characters and an optional `timeoutMs` that can only tighten the regex budget), each side is bounded at 2000 code points, the token-pair matrix at 1000000 cells and the reported changes at 1000, and the call is journalled as `TEXT_DIFF` |
 | `POST` | `/api/v1/utils/text/matches` | Report the matches of `pattern` in `text` without replacing anything: `matches` is a list of `{value, startCodePoint, endCodePoint}` with half-open **code-point** spans into the unmodified input, plus `totalMatches` (every non-empty match), `truncated` and the effective `caseSensitive` flag (`caseInsensitive` defaults to `false` and folds with Unicode case folding, not the ASCII-only `/replace` fold); at most `limit` matches are returned (`limit` defaults to `100`, `1..1000`), zero-width matches are skipped and never counted, the optional `timeoutMs` can only tighten the configured regex budget, and the call is journalled as `TEXT_REGEX_MATCHES` |
 | `POST` | `/api/v1/utils/text/wrap` | Reflow `text` into fixed-width lines at a **code-point** width: `Character.isWhitespace` code points separate words, separator runs collapse to one U+0020 between words and lines are joined with U+000A; with `breakLongWords` (required, no default) an overlong token is kept intact on a line of its own, while `true` hard-chunks it into pieces of at most `maxLineLength` code points without ever splitting a surrogate pair; `maxLineLength` is `1..1000000`, `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it) and a wrap whose result would exceed 1,000,000 characters answers `400 BAD_REQUEST` before allocating; reports `lineCount`, `longestLineLength`, `changed` and code-point `length`, and is journalled as `TEXT_WRAP` |
 | `POST` | `/api/v1/utils/text/lines` | Operate on **lines** instead of the whole string: `operation` is one of `TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`; `\r\n` and `\r` normalise to U+000A and the block is split with a `-1` limit, so a trailing newline stays a trailing empty line; `TRIM` strips each line, `REMOVE_EMPTY` drops lines whose stripped form is empty, `DEDUPE` keeps the first occurrence and `SORT_ASC`/`SORT_DESC` sort stably, both comparing a `Locale.ROOT` case-folded key unless `caseSensitive` (required, no default) is set and both emitting the original line text; `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it) and an LF-joined result over 1,000,000 characters answers `400 BAD_REQUEST`; reports `inputLineCount`, `outputLineCount`, `removedEmptyLines`, `removedDuplicates`, `changed` and code-point `length`, and is journalled as `TEXT_LINES` |
+| `POST` | `/api/v1/utils/text/pad` | Align `text` to a fixed **code-point** width: `LEFT` appends padding, `RIGHT` prepends it and `CENTER` splits the pad count with the extra character on the right; `alignment` is required and matched case-insensitively (`LEFT`, `RIGHT`, `CENTER`, echoed upper-cased), `targetLength` is `1..1000000` and `padCharacter` is optional, defaults to U+0020 and must be exactly one well-formed code point; `text` is bounded at 1,000,000 code points (`400 VALIDATION_ERROR` past it), a text already at or past `targetLength` is returned unchanged with `paddingAdded = 0` and `changed = false`, and a padded result over 1,000,000 characters answers `400 BAD_REQUEST` before allocating; reports `result`, `alignment`, `paddingAdded`, `changed` and code-point `length`, and is journalled as `TEXT_PAD` |
 | `POST` | `/api/v1/utils/jobs/hash` | Submit a bounded async batch-hash job; `202` with a job id, idempotent via `idempotencyKey` |
 | `GET` | `/api/v1/utils/jobs/{jobId}` | Poll job status: `QUEUED` / `RUNNING` / `CANCELLING` / `COMPLETED` / `FAILED` / `CANCELLED` |
 | `DELETE` | `/api/v1/utils/jobs/{jobId}` | Cancel a job: `QUEUED` → `CANCELLED` immediately, `RUNNING` → `CANCELLING` (`200`, idempotent, the worker stops at its next checkpoint); `409` `JOB_CANCELLATION_CONFLICT` for `COMPLETED`/`FAILED` |
 | `POST` | `/api/v1/utils/jobs/{jobId}/retry` | Requeue a `FAILED` job (`202`); `409` `JOB_RETRY_CONFLICT` for any other status or once `attempt` reaches `maxAttempts` |
+| `POST` | `/api/v1/utils/jobs/{jobId}/retry-failed` | Rehash the failed items of a `FAILED` job whose `error` is `BATCH_ITEM_HASH_FAILED` (`202`), body `{"expectedAttempt": n}`; clears only `failedItems`/`itemErrors`, keeps `checkpoint`, requeues `attempt+1`; `400` `VALIDATION_ERROR`, `404` `JOB_NOT_FOUND`, `409` `JOB_RETRY_CONFLICT` for a stale `expectedAttempt` or any ineligible state, `429` `QUEUE_FULL` / `JOB_QUOTA_EXCEEDED` with the `FAILED` snapshot restored |
 | `POST` | `/api/v1/utils/jobs/{jobId}/heartbeat` | Renew a `RUNNING` job's execution lease (`200`); `404` `JOB_NOT_FOUND`, `409` `JOB_RETRY_CONFLICT` unless `RUNNING`, `400` `BAD_REQUEST` once the lease has expired |
 | `GET` | `/api/v1/utils/jobs` | List job snapshots newest first; optional `status` filter and `limit` (default `20`, clamped to `1..100`) |
 | `GET` | `/api/v1/utils/jobs/quarantine-status` | Read-only operator view of the batch-hash failover budget: the configured `utiltools.jobs.max-auto-failovers`, whether automatic lease-expiry failover is enabled, the count of non-terminal jobs whose budget is spent, and the `FAILED` (`EXECUTION_LEASE_EXPIRED`) / `QUEUED` / retained counts; never submits, retries, cancels, evicts or reaps |
@@ -214,16 +219,16 @@ utiltools_api/
 | `POST` | `/api/v1/utils/audit/reaps` | Run one bounded reaper pass and report scanned, reaped and per-reason counts; dryRun mutates nothing and entryId targets one entry |
 | `GET` | `/api/v1/utils/audit/reaps` | List reaper tombstones (newest first) with optional `limit` (default `50`, clamped to `max-entries`) and `reason` filter; read-only |
 | `GET` | `/api/v1/utils/audit/quarantine-status` | Read the replay-lease quarantine threshold plus quarantined-tombstone and expired-lease counters; read-only counts only. `totalExpirationCount` sums the live per-entry exhaustion counters (an entry restored by `…/replay/reset` contributes `0`), while `quarantinedCount` keeps counting the append-only `REPLAY_LEASE_QUARANTINED` tombstones, so the two diverge after a reset |
-| `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated |
+| `POST` | `/api/v1/utils/contact/submissions` | Admit a contact submission into the bounded dispatch pool; `202` with a snapshot whose `status` is `QUEUED`; `409` `CONTACT_IDEMPOTENCY_CONFLICT` on a reused-key payload mismatch, `429` `CONTACT_QUEUE_FULL` when the pool is saturated. An optional `deadlineSeconds` (`1..3600`, else `400` `VALIDATION_ERROR`) bounds the submission's total life; the snapshot echoes the frozen `deadlineAt` (omitted when no bound applies) |
 | `GET` | `/api/v1/utils/contact/submissions/{id}` | Fetch one submission snapshot: `QUEUED` / `DISPATCHING` / `DELIVERED` / `FAILED` / `DEAD_LETTERED` / `CANCELLED`; `404` `CONTACT_SUBMISSION_NOT_FOUND` |
 | `GET` | `/api/v1/utils/contact/submissions` | List submission snapshots newest first; optional `limit` (default `20`, clamped to `1..100`) |
 | `GET` | `/api/v1/utils/contact/submissions/quarantine-status` | Read-only operator view of the redrive quarantine: the configured `utiltools.contact.max-redrives`, the `DEAD_LETTERED` count, how many of those rows have spent their redrive budget, the pending `QUEUED`/`DISPATCHING` count, the pending dispatch gate, the retained count and the `purgedCount` tombstone count of the same registry snapshot; never redrives, retries, purges, cancels or opens a `CONTACT_SUBMIT` journal entry |
-| `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`) or an exhausted attempt budget |
-| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED` or the `utiltools.contact.max-redrives` budget is spent; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/retry` | Requeue a `FAILED` attempt as `attempt+1` (`200`); `409` `CONTACT_TRANSITION_CONFLICT` for any illegal transition, including a `DEAD_LETTERED` row (use `/redrive`), an exhausted attempt budget or a submission past its `deadlineAt` |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED`, the `utiltools.contact.max-redrives` budget is spent or the row is past its `deadlineAt`; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/purge` | The operator-only removal path for a quarantined row, distinct from `/redrive` (retry) and `DELETE` (pre-dispatch cancel): body `{ "attempt": n }` (`@NotNull`, `@Min(1)`) fences the purge to one generation; `200` with the payload-free `ContactPurgeRecord` tombstone (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`); `400` `VALIDATION_ERROR` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown id and for an already-purged one (no second tombstone); `409` `CONTACT_TRANSITION_CONFLICT` for any live status (`QUEUED`/`DISPATCHING`), a retryable `FAILED`, a terminal `DELIVERED`/`CANCELLED` row or a stale generation. A legal purge releases the submission's idempotency key and quota charge while appending exactly one tombstone that keeps no name, email, message or fingerprint |
 | `GET` | `/api/v1/utils/contact/submissions/purges` | Read-only, payload-free listing of the bounded purge tombstone log newest first (capacity `utiltools.contact.purge-tombstone-capacity`, default `100`); optional `limit` (default `20`, clamped to `1..100`); returns the effective `capacity` plus the retained tombstones (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`) and never mutates the registry or appends a tombstone |
 
-| `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, or the lease has already expired (a dead lease is never revived); journals one `CONTACT_HEARTBEAT` row |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
 | `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
@@ -1348,10 +1353,81 @@ visible (it is a public digest and a mismatch diagnosis needs it). `POST /api/v1
 re-runs the comparison and answers `replay.state = VERIFIED` with the same `valid` value, without rewriting the
 stored entry and without appending a second journal entry.
 
+#### L. Time-Based One-Time Passwords (RFC 6238)
+`POST /api/v1/utils/crypto/totp` is the one-time-password companion of `crypto/hmac/verify`: instead of comparing a
+signature the caller minted, it computes — or checks — the **RFC 6238** code for the current time step, so two
+parties sharing one Base32 secret agree on a fresh 6-to-8-digit code every `periodSeconds`.
+
+| field | meaning |
+| :--- | :--- |
+| `action` | required: `GENERATE` or `VERIFY`, case-insensitive |
+| `secret` | the shared **Base32** key (RFC 4648, case-insensitive, optional `=` padding), trimmed before decoding, capped at **512 characters**; decoded to **raw bytes** as the HMAC key and never echoed back |
+| `algorithm` | `SHA1` (default), `SHA256` or `SHA512`, case-insensitive; echoed in the response as the JCE name actually used (`HmacSHA1`, `HmacSHA256`, `HmacSHA512`) |
+| `digits` | code length **6..8**, default `6` |
+| `periodSeconds` | time-step length **1..300**, default `30` |
+| `windowSteps` | how many neighbouring steps a `VERIFY` may accept, **0..10**, default `1` |
+| `timestampEpochSeconds` | optional non-negative epoch second; when absent the service reads its injected clock |
+| `code` | required for `VERIFY`: an exactly-`digits`-long ASCII decimal string (leading zeros significant); a wrong but well-formed code is a verdict, not an error |
+
+The counter is `floor(epochSeconds / periodSeconds)`, hashed as a **8-byte big-endian** integer with HMAC over the
+raw secret bytes, then **dynamically truncated**: the low nibble of the last digest byte selects the 4-byte window,
+the top bit of that window is masked off, and the resulting 31-bit integer is reduced modulo `10^digits` and
+zero-padded. `windowSteps` widens a `VERIFY` symmetrically — offsets `0, -1, +1, -2, +2, …` up to `windowSteps`
+are tried, and the first hit reports its `matchedOffsetStep` (`0` = the current step) and `matchedCounter`. Every
+candidate is compared with `MessageDigest.isEqual` on equal-length ASCII bytes, so the verdict leaks nothing about
+how many leading digits were right.
+
+```bash
+# RFC 6238 Appendix B: SHA-1, 8 digits, the ASCII key "12345678901234567890" at T=59
+curl -X POST http://localhost:8080/api/v1/utils/crypto/totp \
+  -H "Content-Type: application/json" \
+  -d '{"action": "GENERATE",
+       "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+       "digits": 8,
+       "timestampEpochSeconds": 59}'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "TOTP operation completed successfully",
+  "data": {
+    "action": "GENERATE",
+    "algorithm": "HmacSHA1",
+    "digits": 8,
+    "periodSeconds": 30,
+    "timestampEpochSeconds": 59,
+    "counter": 1,
+    "code": "94287082",
+    "valid": true,
+    "matchedOffsetStep": null,
+    "matchedCounter": null
+  },
+  "timestamp": "2026-12-07T00:00:00Z"
+}
+```
+
+`VERIFY` takes the same fields plus `code` and returns the same envelope with `code` empty and either
+`"valid": true` with `matchedOffsetStep` / `matchedCounter`, or `"valid": false` with both of those `null` — a
+mismatch is a verdict inside a `200`, never a failure. Tune `algorithm`, `digits` and `periodSeconds` to match the
+authenticator app: those values are echoed on every response so the client can confirm what was actually used. A
+`secret` that is not valid Base32 (or an unpadded length that no Base32 string can have), a `VERIFY` without `code`
+and a `code` that is not exactly `digits` decimal digits are rejected with HTTP `400` and error `BAD_REQUEST`. A blank
+`secret`, a `secret` over 512 characters, an unsupported `algorithm`, `digits` outside 6..8, `periodSeconds`
+outside 1..300, `windowSteps` outside 0..10, a negative `timestampEpochSeconds` or an unknown `action` are rejected
+with HTTP `400` and error `VALIDATION_ERROR` **before** the service runs, so they never reach the journal.
+
+**Journal & replay:** each call is recorded as a `CRYPTO_TOTP` entry that moves `PENDING` ->
+`SUCCEEDED`/`FAILED`. The stored request redacts `secret` as `"***"` and the stored result never contains it, so the
+shared key is not observable through `/api/v1/utils/audit/entries`. The entry is marked **non-deterministic** because
+an omitted `timestampEpochSeconds` resolves from the wall clock, so `POST /api/v1/utils/audit/entries/{id}/replay`
+refuses it with HTTP `409` and error `REPLAY_CONFLICT` ("non-deterministic") instead of fabricating a second code.
+
 ---
 
 
-#### L. PBKDF2 Key Derivation (HMAC-SHA256 / HMAC-SHA512)
+#### M. PBKDF2 Key Derivation (HMAC-SHA256 / HMAC-SHA512)
 The deterministic, journalled way to turn a password into key material: `password` and `salt` are
 non-blank and at most 8192 characters, `iterations` is required in `1..1000000`, `keyLengthBytes` is
 required in `16..128`, and the optional case-insensitive `algorithm` (`SHA-256` — the default — or
@@ -1828,6 +1904,10 @@ read-only by `GET /api/v1/utils/resilience` and driven by hand with `POST /api/v
     "probeLeaseExpiresAt": "2026-01-01T00:00:40Z",
     "auditCapacity": 1024,
     "audit": [],
+    "fingerprints": [],
+    "maxFingerprints": 256,
+    "evictedClosed": 0,
+    "rejectedAdmissions": 0,
     "fallbackCache": {
       "hits": 0,
       "misses": 3,
@@ -1847,7 +1927,22 @@ read-only by `GET /api/v1/utils/resilience` and driven by hand with `POST /api/v
 | :--- | :--- |
 | `probeInFlight` | `true` while a `HALF_OPEN` probe claim is held and its lease has not expired |
 | `probeLeaseExpiresAt` | Deadline of that claim (`null` when the breaker holds no claim) |
+| `fingerprints` | Per-fingerprint breakdown, sorted by `fingerprint`: `fingerprint` (normalised), `state`, `consecutiveFailures`, `consecutiveSuccesses`, `resetAt`, `probeInFlight`, `probeLeaseExpiresAt` and `quarantined` (`true` unless the state is `CLOSED`) |
+| `maxFingerprints` | Configured bound on tracked fingerprints (`utiltools.resilience.max-fingerprints`) |
+| `evictedClosed` | Count of `CLOSED` machines evicted by capacity pressure (only `CLOSED` machines are ever victims) |
+| `rejectedAdmissions` | Count of new-fingerprint admissions refused because every tracked machine was `OPEN` / `HALF_OPEN` |
 | `fallbackCache` | Last-known-good cache snapshot: `hits`, `misses`, `expired`, `evictions`, live `size`, and the configured `ttlMillis` / `maxEntries`. `misses` counts every opt-in lookup that found nothing usable, including expired entries |
+
+Capacity: the breaker keeps one machine per normalised fingerprint, bounded by `maxFingerprints`. When the map is
+full, the least-recently-used **`CLOSED`** machine is evicted and counted in `evictedClosed`; an `OPEN` or
+`HALF_OPEN` quarantine is never a victim, so capacity pressure can never clear a quarantine or its counters. If
+every tracked machine is `OPEN` / `HALF_OPEN`, the new fingerprint is refused instead: the guarded call fails
+closed with `503` `CIRCUIT_OPEN` and a bounded reason (`fingerprint capacity exhausted: maxFingerprints=256`),
+the delegate is never invoked, no machine is created or mutated, and exactly one `CAPACITY_EXHAUSTED` audit row
+naming the fingerprint and the bound is written. `rejectedAdmissions` counts those refusals, so sustained
+pressure is visible rather than silent. Read-only lookups (`state`, `consecutiveFailures`,
+`consecutiveSuccesses`, `resetAt`, `probeInFlight`, `probeLeaseExpiresAt`, `fingerprints`) never reorder the
+access-ordered machine map, so status polling cannot change which `CLOSED` machine is evicted next.
 
 Recovery: while a probe lease is live a concurrent caller is refused with `503` `CIRCUIT_OPEN` and reason
 `probe already in flight`. Once the lease expires the claim is superseded — the superseded generation can no
@@ -1858,6 +1953,7 @@ ignored — and the next admitted caller claims a fresh generation. The schedule
 | Property | Default | Purpose |
 | :--- | :--- | :--- |
 | `utiltools.resilience.probe-lease-seconds` | `10` | Lifetime of a `HALF_OPEN` probe claim before it may be superseded |
+| `utiltools.resilience.max-fingerprints` | `256` | Hard bound on tracked fingerprints (minimum `1`); capacity pressure may only evict a `CLOSED` machine |
 | `utiltools.resilience.probe-reaper-interval-ms` | `5000` | Fixed delay between scheduled sweeps that release expired leases |
 | `utiltools.resilience.fallback-cache-ttl-ms` | `60000` | Age after which a last-known-good fallback entry is expired and no longer served |
 | `utiltools.resilience.fallback-cache-max-entries` | `256` | Hard cap on cached fallback entries; the oldest entry is evicted first |
@@ -1932,19 +2028,75 @@ populated only when a cached result is served).
   size `fallback-cache-max-entries` against the largest result slices you query.
 - **In-process.** The cache dies with the JVM: no restart persistence, no cross-instance sharing.
 
+#### K. Document Shape Summary (root type, depth and node counts)
+
+`POST /api/v1/utils/json/summary` parses one document and reports its structural shape: the root type, the
+maximum nesting depth, the total node count, one counter per node type, the leaf count and the number of
+distinct object field names. `json` is a string holding the document and is parsed exactly once by the shared
+Jackson `ObjectMapper`, so the answer depends only on the text and the call is replay-stable. The journalled
+operation is `json/summary` (`JSON_SUMMARY`), so a successful call appears in the audit journal with `SUCCEEDED`
+state and replays as `VERIFIED`.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/json/summary \
+  -H "Content-Type: application/json" \
+  -d '{"json":"{\"a\":[1,true,null],\"b\":{\"a\":\"x\"}}"}'
+```
+
+**Response (200):**
+
+```json
+{
+  "success": true,
+  "message": "JSON summarised successfully",
+  "data": {
+    "rootType": "OBJECT",
+    "maxDepth": 3,
+    "totalNodes": 7,
+    "objectCount": 2,
+    "arrayCount": 1,
+    "stringCount": 1,
+    "numberCount": 1,
+    "booleanCount": 1,
+    "nullCount": 1,
+    "leafCount": 4,
+    "distinctKeys": 2
+  },
+  "timestamp": "2026-12-08T03:50:57.379Z"
+}
+```
+
+- **Depth.** The root counts as depth 1, so an empty object or a scalar root reports `maxDepth: 1`; every
+  nested value adds one level.
+- **Nodes and leaves.** Every visited value is a node — the root included — and `totalNodes` is the sum of the
+  five type counters. Strings, numbers, booleans and `null` are leaves; objects and arrays are containers, so
+  `leafCount` is `stringCount + numberCount + booleanCount + nullCount` and is never counted separately.
+  `{"json":"42"}` therefore reports `rootType: NUMBER`, `maxDepth: 1`, `totalNodes: 1`, `numberCount: 1` and
+  `leafCount: 1`, while `{"json":"{}"}` reports `rootType: OBJECT`, `maxDepth: 1` and `leafCount: 0`.
+- **Distinct keys.** Field names are collected across every object in the document, at every level, so a name
+  repeated at two depths counts once (`distinctKeys` is a set size, not a key total).
+- **Bounds.** Malformed `json` returns **HTTP 400** `BAD_REQUEST`; a document nested deeper than 64 levels or
+  carrying more than 100,000 nodes is rejected with **HTTP 400** `BAD_REQUEST` instead of being traversed
+  without limit; a blank or over-long field returns **HTTP 400** `VALIDATION_ERROR`. The three service-level
+  refusals are raised inside the journalling seam, so each of them leaves a `JSON_SUMMARY` entry with
+  `state = FAILED` and `errorCode = BAD_REQUEST` and appends no `SUCCEEDED` entry, which also means a refused
+  call is never replayed. Only a blank or over-long body (`VALIDATION_ERROR`, raised while Spring MVC resolves
+  the `@Valid` argument) opens no journal entry at all.
+
 ---
 
 ## 🧾 Operation Journal & Replay Verification
 
-All forty-seven journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All fifty journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
-`datetime/overlap`, `datetime/cron-next`, `crypto/hash`, `crypto/hmac/verify`,
+`datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
+`json/summary`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
-`text/diff`, `text/matches`, `text/wrap`, `text/lines` — are recorded in a **bounded
+`text/diff`, `text/matches`, `text/wrap`, `text/lines`, `text/pad` — are recorded in a **bounded
 in-memory journal** so a failed
 hash, JSON query, datetime conversion or text operation leaves a trace of what actually executed, and a retry
 can be verified against the original outcome without ever mutating the original entry.
@@ -2934,6 +3086,61 @@ built. `POST /api/v1/utils/text/lines` is journalled as `TEXT_LINES` and
 `POST /api/v1/utils/audit/entries/{id}/replay` re-executes `lines` from the stored request, reporting
 `VERIFIED` without appending a new entry or mutating the original one.
 
+#### Pad
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/text/pad \
+  -H 'Content-Type: application/json' \
+  -d '{ "text": "7", "targetLength": 4, "alignment": "right" }'
+```
+
+```json
+{
+  "success": true,
+  "message": "Text padded successfully",
+  "data": {
+    "result": "   7",
+    "alignment": "RIGHT",
+    "paddingAdded": 3,
+    "changed": true,
+    "length": 4
+  },
+  "timestamp": "2026-01-01T00:00:00Z",
+  "requestId": "b7d1e2f3-4a5b-4c6d-8e9f-0a1b2c3d4e5f"
+}
+```
+
+| Field | Type | Required | Default | Meaning |
+| :--- | :--- | :--- | :--- | :--- |
+| `text` | string | yes | — | Input text, non-blank, at most 1000000 code points |
+| `targetLength` | integer | yes | — | Target width in code points, `1..1000000` |
+| `alignment` | string | yes | — | One of `LEFT`, `RIGHT`, `CENTER`, matched **case-insensitively** and echoed upper-cased |
+| `padCharacter` | string | no | U+0020 | Exactly one well-formed Unicode code point (an astral character is allowed, a lone surrogate is not) |
+
+| Response field | Definition |
+| :--- | :--- |
+| `result` | the padded (or unchanged) text |
+| `alignment` | the canonical (upper-cased) alignment that ran |
+| `paddingAdded` | pad characters inserted, counted in code points; `0` when the text was already wide enough |
+| `changed` | `true` when `result` differs from the submitted `text` |
+| `length` | code-point length of `result` |
+
+**Alignment.** `LEFT` appends the pad character (`"7"` becomes `"7   "`), `RIGHT` prepends it (`"   7"`) and
+`CENTER` splits the pad count so the extra pad character — when the count is odd — always lands on the
+**right**: `"ab"` at `targetLength = 5` is `"-ab--"`, never `"--ab-"`. The whole operation counts code points,
+so an astral `padCharacter` such as U+1F642 adds one to `paddingAdded` and one to `length` while contributing
+two UTF-16 units, and surrogate pairs are never split. A `text` already at or past `targetLength` is returned
+verbatim with `paddingAdded = 0` and `changed = false`.
+
+**Bounds and journal.** `text` is bounded at 1,000,000 code points by bean validation, so a violation answers
+`400 VALIDATION_ERROR` and is never journalled; so do a missing `targetLength` or `alignment`, an out-of-range
+`targetLength`, and an empty or multi-code-point `padCharacter`. A padded result over 1,000,000 characters
+answers `400 BAD_REQUEST` with `padded result exceeds 1000000 characters` before the result is built, while the
+unchanged short-circuit is not subject to that result bound. `POST /api/v1/utils/text/pad` is journalled as
+`TEXT_PAD`, and `POST /api/v1/utils/audit/entries/{id}/replay` re-executes `pad` from the stored request —
+including the stored `padCharacter`, or the U+0020 default when the field was absent — reporting `VERIFIED`
+without appending a new entry or mutating the original one.
+
 #### Journal & replay
 
 All four endpoints call `AuditedOperations`, so every call is recorded as `TEXT_TRANSFORM`,
@@ -3263,12 +3470,72 @@ gets the same `429 QUEUE_FULL` as on submission, so the retry can simply be repe
 Cancellation is idempotent: repeating the same `DELETE` on an already-`CANCELLED` job returns **`200`** with the
 identical snapshot (`jobId`, `status`, `completedAt` unchanged) rather than a conflict, and repeating it on a
 `CANCELLING` job returns **`200`** with the same `CANCELLING` snapshot (the request is already recorded). A
-`COMPLETED` or `FAILED` job returns `409 JOB_CANCELLATION_CONFLICT` (see [E](#e-failure-modes)), and an unknown or
+`COMPLETED` or `FAILED` job returns `409 JOB_CANCELLATION_CONFLICT` (see [F](#f-failure-modes)), and an unknown or
 already-evicted `jobId` returns `404 JOB_NOT_FOUND`. The cancelled snapshot — and its `idempotencyKey` mapping —
 stays pollable for `utiltools.jobs.retention-seconds` and is then evicted like any other terminal job, so a
 duplicate submission with the same key observes the `CANCELLED` snapshot until the retention cutoff elapses.
 
-#### E. Failure modes
+#### E. Rehash only the failed items (202 Accepted)
+
+`POST /api/v1/utils/jobs/{jobId}/retry-failed` is the recovery path for a job that finished `FAILED` with
+`error: BATCH_ITEM_HASH_FAILED`. A plain `POST …/retry` cannot help there: both the worker (`isProcessed`,
+INV-PI-3) and the retry path deliberately skip every index already recorded as succeeded **or** failed, so the
+retried attempt has nothing left to hash and re-enters `FAILED` with the same code. The rehash route makes exactly
+the previously failed indices eligible again, without discarding the completed work.
+
+The body carries the generation the operator observed, so a stale view cannot clear the evidence of a generation
+it never saw:
+
+```bash
+curl -i -X POST http://localhost:8080/api/v1/utils/jobs/3f6b0c2e-9a54-4f01-8d47-5b2da1f0e8c3/retry-failed \
+  -H 'Content-Type: application/json' \
+  -d '{"expectedAttempt": 1}'
+```
+
+**Response — `202 Accepted`, requeued as attempt 2:**
+```json
+{
+  "success": true,
+  "message": "Job failed items requeued",
+  "data": {
+    "jobId": "3f6b0c2e-9a54-4f01-8d47-5b2da1f0e8c3",
+    "status": "QUEUED",
+    "itemCount": 3,
+    "attempt": 2,
+    "maxAttempts": 3,
+    "attempts": [
+      { "attempt": 1, "status": "FAILED", "error": "BATCH_ITEM_HASH_FAILED",
+        "succeededItems": [0, 2], "failedItems": [1] }
+    ],
+    "completedItems": 2,
+    "succeededItems": [0, 2],
+    "failedItems": []
+  },
+  "timestamp": "2026-10-31T19:12:09.004112Z"
+}
+```
+
+Admission is atomic under the job's monitor and mirrors `retry` in every guarantee: the same client's quota is
+reserved before any field is touched, the requeued attempt re-enters the same per-client lane at its tail, it
+captures the caller's request id as its generation, and its `BATCH_HASH` journal entry is opened only when a
+worker admits it and closed exactly once on `COMPLETED`/`FAILED`. The **only** state cleared is `failedItems` and
+its paired `itemErrors`; the `checkpoint` survives, so `completedItems`, `succeededItems` and every earlier digest
+are untouched and the new attempt hashes **only** the previously failed indices, publishing `results` in input
+order once every index is durably hashed. `attempt` advances by one, `status` becomes `QUEUED`, the
+`startedAt`/`completedAt`/`error`/`results`/lease stamps are cleared, any configured `deadlineSeconds` restarts
+from the rehash instant, and the attempt-1 history row is preserved unchanged — the generation fence still keeps
+the replaced worker (or any late worker) from writing into the new attempt.
+
+| Situation | HTTP | `error` | Notes |
+| :--- | :--- | :--- | :--- |
+| `FAILED` / `BATCH_ITEM_HASH_FAILED` job with failed items, `expectedAttempt` = current `attempt`, `attempt` < `maxAttempts` | `202 ACCEPTED` | — | Requeued as `QUEUED` attempt+1; only `failedItems`/`itemErrors` cleared, `checkpoint` preserved |
+| `expectedAttempt` missing, `null` or below `1` | `400 BAD_REQUEST` | `VALIDATION_ERROR` | `expectedAttempt` is required and 1-based; the job is untouched |
+| Unknown or already-evicted `jobId` | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Resubmit the batch |
+| Stale `expectedAttempt`, a non-`FAILED` job, a `FAILED` job with no failed items, a `FAILED` job with another `error` code, or `attempt` already at `maxAttempts` | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Nothing is mutated: the snapshot stays byte-identical. Resubmit if the attempt budget is spent |
+| Queue saturated | `429 TOO_MANY_REQUESTS` | `QUEUE_FULL` | The exact pre-call `FAILED` snapshot is restored (including `attempt`, `completedAt`, `error`, `deadlineAt`, `checkpoint`, `failedItems`, `itemErrors`), the request-id mapping is dropped, the reservation is released once and **no** attempt is consumed — repeat once capacity frees |
+| Client already holds `utiltools.jobs.max-active-jobs-per-client` non-terminal jobs | `429 TOO_MANY_REQUESTS` | `JOB_QUOTA_EXCEEDED` | Same restoration guarantee as `QUEUE_FULL`; retry once one of your own jobs finishes |
+
+#### F. Failure modes
 
 | Situation | HTTP | `error` | What to do |
 | :--- | :--- | :--- | :--- |
@@ -3284,7 +3551,7 @@ duplicate submission with the same key observes the `CANCELLED` snapshot until t
 | Unsupported `algorithm` | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | The rejection is per item like any other item-level failure: every index throws `Unsupported hash algorithm: …`, so `failedItems` is `0..itemCount-1`, `completedItems` stays `0`, `results` stays `null` and the job ends `FAILED`. Fix the algorithm and resubmit with a **new** `idempotencyKey` (or none) — `POST …/retry` re-runs the same rejected algorithm, and since every index is already recorded failed it has nothing left to hash and re-enters `FAILED` with this same code. Reusing the failed job's key replays its cached `FAILED` snapshot instead of re-executing |
 | Blank/empty `items` | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Send a non-empty list of non-blank strings (max 1000) |
 
-#### F. Batch job configuration
+#### G. Batch job configuration
 
 ```properties
 # Batch hash jobs (bounded async execution)
@@ -3307,12 +3574,12 @@ utiltools.jobs.max-auto-failovers=0
 | `utiltools.jobs.cleanup-interval-ms` | `60000` | Interval of the scheduled eviction pass (`@EnableScheduling`); `QUEUED`/`RUNNING`/`CANCELLING` jobs are never evicted, and `CANCELLED` jobs are evicted on the same retention cutoff as `COMPLETED`/`FAILED` |
 | `utiltools.jobs.max-attempts` | `3` | Ceiling on execution attempts per job, where the first submission is attempt `1`; a `FAILED` job at this count answers `409 JOB_RETRY_CONFLICT`. Values below `1` are clamped to `1`. Global — it is not settable per request |
 | `utiltools.jobs.default-deadline-seconds` | `0` | Server default total-life bound (seconds) applied when a request omits `deadlineSeconds`; it covers **queue wait plus execution** and, once `deadlineAt` passes, moves the job to `FAILED` with `JOB_DEADLINE_EXCEEDED` while keeping the checkpoint prefix for a retry. `0` disables the default, so a deploy that never sets it behaves exactly as before. Anything outside `0..3600` fails startup |
-| `utiltools.jobs.max-active-jobs-per-client` | `20` | Ceiling on one client's concurrent **non-terminal** jobs (`QUEUED`, `RUNNING` or `CANCELLING`), keyed by the same identity the rate limiter resolves (see [G](#g-rate-limiting-interaction-explicit-decision)); one more submission answers `429 JOB_QUOTA_EXCEEDED` with `limit` and `activeJobs` in `details`. A slot is released as each job reaches `COMPLETED`, `FAILED` or `CANCELLED` — a `DELETE` on a `RUNNING` job records the cancellation without releasing the slot, which is released once by the terminal `CANCELLED` write. Values below `1` fail startup. Set it at or above `worker-count + queue-capacity` to restore pre-quota (unbounded per client) admission |
+| `utiltools.jobs.max-active-jobs-per-client` | `20` | Ceiling on one client's concurrent **non-terminal** jobs (`QUEUED`, `RUNNING` or `CANCELLING`), keyed by the same identity the rate limiter resolves (see [I](#i-rate-limiting-interaction-explicit-decision)); one more submission answers `429 JOB_QUOTA_EXCEEDED` with `limit` and `activeJobs` in `details`. A slot is released as each job reaches `COMPLETED`, `FAILED` or `CANCELLED` — a `DELETE` on a `RUNNING` job records the cancellation without releasing the slot, which is released once by the terminal `CANCELLED` write. Values below `1` fail startup. Set it at or above `worker-count + queue-capacity` to restore pre-quota (unbounded per client) admission |
 | `utiltools.jobs.max-retained-jobs` | `1000` | Hard cap on retained **terminal** rows (`COMPLETED`, `FAILED`, `CANCELLED`) in the in-memory registry, enforced together with `retention-seconds`: once the cap is exceeded the oldest terminal job by `completedAt` is unregistered (with its idempotency key) so a fast submit/complete churn cannot grow the registry without bound. `QUEUED`, `RUNNING` and `CANCELLING` rows are never evicted, so the registry stays at or below `max-retained-jobs + worker-count + queue-capacity` rows. Values below `1` fail startup |
 
 | `utiltools.jobs.max-auto-failovers` | `0` | Bounded automatic recovery from a lapsed execution lease: `0` keeps today's behaviour (a reaped `RUNNING` job ends `FAILED` / `EXECUTION_LEASE_EXPIRED` and needs `POST …/retry`), `N` lets the reaper redrive such a job as `attempt + 1` from its checkpoint at most `N` times per job. Negative values fail startup. Global - it is not settable per request |
 
-#### F. Fair per-client queue admission (bounded starvation)
+#### H. Fair per-client queue admission (bounded starvation)
 
 Accepted jobs are **not** handed straight to the worker pool. Each submission first joins a
 per-client FIFO *lane* keyed by the same normalized client identity the rate limiter and the
@@ -3375,7 +3642,7 @@ client's queued lane depth (`queuedJobsForClient`), and the `dispatchedInFlight`
 counter serializes round-robin order in the dispatcher. No `BatchHashJobResponse` field or
 controller endpoint changed.
 
-#### G. Rate limiting interaction (explicit decision)
+#### I. Rate limiting interaction (explicit decision)
 
 All six jobs endpoints live under `/api/v1/utils/**`, so they are **not exempt** from `RateLimitFilter`
 (see [Rate Limiting](#-rate-limiting)): every `POST /api/v1/utils/jobs/hash`, every
@@ -3407,7 +3674,7 @@ route either. Consequences:
   after it becomes terminal — `COMPLETED`, `FAILED` **or** `CANCELLED` (the scheduled eviction pass runs every
   `utiltools.jobs.cleanup-interval-ms`).
 
-#### H. List jobs (200 OK, bounded & newest first)
+#### J. List jobs (200 OK, bounded & newest first)
 
 `GET /api/v1/utils/jobs` enumerates the jobs the in-memory registry currently holds, so a client that lost a
 `jobId` — or an operator inspecting the live `QUEUED` / `RUNNING` workload — can recover without guessing ids.
@@ -3599,6 +3866,28 @@ and the next submission is dispatched. The reaper never waits on the call — re
   `DELIVERED` or `FAILED` when the dispatcher returns. A repeat cancel of an already-`CANCELLED` row is
   idempotent and re-answers `200` with its snapshot. `CANCELLED` is terminal and can never retry.
 
+A submission's **total life** is bounded separately from its per-attempt lease. `deadlineSeconds`
+on `POST .../submissions` (`1..3600`; omitted falls back to
+`utiltools.contact.default-deadline-seconds`, `0` = unbounded) is resolved **once**, at admission, and
+frozen on the row as `deadlineAt = admittedAt + effectiveSeconds`. Retry, redrive and heartbeat can
+never move it, and `ContactSubmissionResponse.deadlineAt` projects it (`null`-omitted when no bound
+applies), so the bound is observable on every read route. The effective seconds are part of the
+idempotency fingerprint: the same key with the same payload **and** the same effective deadline
+replays the existing snapshot with no second dispatch, while the same key with a different deadline
+is `409` `CONTACT_IDEMPOTENCY_CONFLICT` before any row or quota change.
+
+The same guarded `reapScheduled` pass that reclaims lapsed leases now sweeps deadlines **first**, so a
+row whose lease and bound have both lapsed is failed as `CONTACT_DEADLINE_EXCEEDED` rather than as a
+lease expiry. A non-terminal row at or after `deadlineAt` transitions exactly once to `FAILED` with
+that bounded code, clears `lastHeartbeatAt`, `executionLeaseExpiresAt` and any `nextRetryAt`, closes
+its `CONTACT_SUBMIT` journal entry exactly once, releases its client quota and global dispatch slot
+and interrupts the captured worker — the existing generation fence then discards that worker's late
+completion, so the snapshot keeps its `FAILED` / `CONTACT_DEADLINE_EXCEEDED` status, error,
+timestamps and accounting. Retry, redrive and heartbeat answer their existing `409`
+`CONTACT_TRANSITION_CONFLICT` at or after the bound and mutate nothing, while the automatic retry scan
+neither queues a past-deadline row nor writes a `nextRetryAt` at or after it; a `FAILED` deadline row
+therefore carries no `nextRetryAt` and is never redispatched.
+
 Both `POST .../retry` and `POST .../redrive` reserve a dispatch slot before touching the row. When the
 bounded pool rejects that reservation (`429` `CONTACT_QUEUE_FULL`), a row-preserving rollback restores
 the exact pre-admission snapshot — status, `attempt`, `maxAttempts`, `error`, `completedAt`,
@@ -3614,6 +3903,7 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.max-redrives` | `3` | Per-submission operator redrive budget from `DEAD_LETTERED`. `0` disables redrive entirely; negative values fail startup |
 | `utiltools.contact.max-active-submissions-per-client` | `20` | Per-client ceiling on non-terminal (`QUEUED`/`DISPATCHING`) contact submissions; a caller over it gets `429` `CONTACT_QUOTA_EXCEEDED`; must be positive (startup fails otherwise) |
 | `utiltools.contact.purge-tombstone-capacity` | `100` | Capacity of the newest-first purge tombstone log written by `POST .../submissions/{id}/purge`; the oldest record is evicted first. Must be positive (startup fails otherwise) |
+| `utiltools.contact.default-deadline-seconds` | `0` | Server-side total-life bound applied when a request sends no `deadlineSeconds`. `0` disables the bound; a non-terminal row at `admittedAt + N` seconds fails with `CONTACT_DEADLINE_EXCEEDED`. Values outside `0..3600` fail startup |
 
 ---
 

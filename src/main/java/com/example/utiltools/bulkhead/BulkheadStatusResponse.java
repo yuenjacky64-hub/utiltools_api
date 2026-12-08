@@ -14,8 +14,11 @@ package com.example.utiltools.bulkhead;
  * @param waiting       admission attempts currently waiting for a permit
  * @param admittedTotal admissions granted since start-up
  * @param rejectedTotal admissions refused since start-up
+ * @param waitingClients number of client wait lanes currently queued (a count, never a client key)
+ * @param perClientFairness whether per-client round-robin admission is switched on
  */
 public record BulkheadStatusResponse(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
                                      int available, int waiting, long admittedTotal,
-                                     long rejectedTotal) {
+                                     long rejectedTotal, int waitingClients,
+                                     boolean perClientFairness) {
 }

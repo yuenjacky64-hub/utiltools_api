@@ -20,11 +20,13 @@ import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
+import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlQueryParameter;
 import com.example.utiltools.crypto.dto.UrlRequest;
 import com.example.utiltools.crypto.dto.UrlResponse;
+import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.dto.UuidV5Request;
@@ -1685,6 +1687,213 @@ class CryptoServiceTest {
                 .hasMessageContaining("signature");
     }
 
+    // ---------------------------------------------------------------- RFC 6238 TOTP
+
+    /** RFC 6238 Appendix B: SHA-1, ASCII secret "12345678901234567890", 8 digits, 30-second step. */
+    private static final String TOTP_RFC_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    @Test
+    @DisplayName("totp - should match the RFC 6238 Appendix B SHA-1 vectors")
+    void shouldMatchRfc6238AppendixBVectors() {
+        String[][] vectors = {
+                {"59", "94287082"},
+                {"1111111109", "07081804"},
+                {"1111111111", "14050471"},
+                {"1234567890", "89005924"},
+                {"2000000000", "69279037"},
+                {"20000000000", "65353130"}
+        };
+        for (String[] vector : vectors) {
+            long timestamp = Long.parseLong(vector[0]);
+            long expectedCounter = timestamp / 30L;
+            CryptoService fixed = new CryptoService(
+                    Clock.fixed(Instant.ofEpochSecond(timestamp), ZoneOffset.UTC));
+            // An absent timestamp falls back to the clock, so the vector is exercised both ways.
+            TotpResponse fromClock = fixed.totp(
+                    new TotpRequest("GENERATE", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, null));
+            assertThat(fromClock.code()).as("code at T=" + timestamp).isEqualTo(vector[1]);
+            assertThat(fromClock.counter()).as("counter at T=" + timestamp).isEqualTo(expectedCounter);
+            assertThat(fromClock.timestampEpochSeconds()).isEqualTo(timestamp);
+            assertThat(fromClock.action()).isEqualTo("GENERATE");
+            assertThat(fromClock.algorithm()).isEqualTo("HmacSHA1");
+            assertThat(fromClock.digits()).isEqualTo(8);
+            assertThat(fromClock.periodSeconds()).isEqualTo(30);
+            assertThat(fromClock.valid()).isTrue();
+            assertThat(fromClock.matchedOffsetStep()).isNull();
+            assertThat(fromClock.matchedCounter()).isNull();
+
+            TotpResponse explicit = fixed.totp(
+                    new TotpRequest("GENERATE", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, timestamp, null));
+            assertThat(explicit).isEqualTo(fromClock);
+        }
+
+        // The 6-digit default truncates the same counter rather than re-deriving it.
+        CryptoService fixed = new CryptoService(
+                Clock.fixed(Instant.ofEpochSecond(1234567890L), ZoneOffset.UTC));
+        TotpResponse sixDigits = fixed.totp(
+                new TotpRequest("GENERATE", TOTP_RFC_SECRET, null, null, null, null, null, null));
+        assertThat(sixDigits.code()).isEqualTo("005924").as("89005924 mod 10^6");
+        assertThat(sixDigits.digits()).isEqualTo(6);
+        assertThat(sixDigits.counter()).isEqualTo(41152263L);
+    }
+
+    @Test
+    @DisplayName("totp - should verify inside the window and reject a code two periods away")
+    void shouldVerifyInsideWindowAndRejectTwoPeriodsAway() {
+        long now = 1234567890L;
+        CryptoService fixed = new CryptoService(Clock.fixed(Instant.ofEpochSecond(now), ZoneOffset.UTC));
+        long counter = now / 30L;
+
+        TotpResponse current = fixed.totp(
+                new TotpRequest("GENERATE", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, null));
+        assertThat(current.code()).isEqualTo("89005924");
+        assertThat(current.counter()).isEqualTo(counter);
+
+        // A code from counter+1 verifies at offset +1 under the default window.
+        TotpResponse next = fixed.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, now + 30L, null));
+        TotpResponse nextVerified = fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, next.code()));
+        assertThat(nextVerified.valid()).isTrue();
+        assertThat(nextVerified.matchedOffsetStep()).isEqualTo(1);
+        assertThat(nextVerified.matchedCounter()).isEqualTo(counter + 1);
+        assertThat(nextVerified.counter()).isEqualTo(counter);
+        assertThat(nextVerified.matchedCounter())
+                .isEqualTo(nextVerified.counter() + nextVerified.matchedOffsetStep());
+
+        // The current step wins over its neighbours.
+        TotpResponse currentVerified = fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, current.code()));
+        assertThat(currentVerified.valid()).isTrue();
+        assertThat(currentVerified.matchedOffsetStep()).isEqualTo(0);
+        assertThat(currentVerified.matchedCounter()).isEqualTo(counter);
+
+        // A code two periods ahead is outside windowSteps=1: a well-formed mismatch, never an error.
+        TotpResponse twoAhead = fixed.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, now + 60L, null));
+        TotpResponse rejected = fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, twoAhead.code()));
+        assertThat(rejected.valid()).isFalse();
+        assertThat(rejected.matchedOffsetStep()).isNull();
+        assertThat(rejected.matchedCounter()).isNull();
+        assertThat(rejected.code()).isNull();
+        assertThat(rejected.action()).isEqualTo("VERIFY");
+
+        // Widening the window to 2 accepts the same code at offset +2.
+        TotpResponse wider = fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 2, null, twoAhead.code()));
+        assertThat(wider.valid()).isTrue();
+        assertThat(wider.matchedOffsetStep()).isEqualTo(2);
+        assertThat(wider.matchedCounter()).isEqualTo(counter + 2);
+
+        // windowSteps=0 accepts only the current step.
+        TotpResponse zeroWindow = fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 0, null, next.code()));
+        assertThat(zeroWindow.valid()).isFalse();
+        assertThat(fixed.totp(new TotpRequest(
+                "VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 0, null, current.code())).valid()).isTrue();
+
+        // A well-formed wrong code is a verdict, not a fault; a malformed one is a caller fault.
+        TotpResponse wrong = fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, "00000000"));
+        assertThat(wrong.valid()).isFalse();
+        assertThatThrownBy(() -> fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, "1234")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("code must be exactly 8 digits");
+        assertThatThrownBy(() -> fixed.totp(
+                new TotpRequest("VERIFY", TOTP_RFC_SECRET, "SHA1", 8, 30, 1, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("code must be exactly");
+    }
+
+    @Test
+    @DisplayName("totp - should decode Base32 as raw bytes without changing the base32 endpoint")
+    void shouldDecodeBase32AsBytesWithoutChangingTheEndpoint() {
+        // 0xFF 0xFE 0x01 is a well-formed Base32 body whose bytes are not valid UTF-8, so the
+        // /crypto/base32 DECODE contract keeps rejecting it while TOTP keeps the raw key bytes.
+        String binarySecret = "777AC===";
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("DECODE", binarySecret)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("invalid UTF-8");
+
+        // The code is an HMAC-SHA1 over the raw key bytes FF FE 01 at counter 1234567890/30.
+        assertThat(cryptoService.totp(new TotpRequest(
+                "GENERATE", binarySecret, "SHA1", 6, 30, 1, 1234567890L, null)).code())
+                .isEqualTo("956440");
+
+        // Any algorithm and digit count stay binary-safe.
+        assertThat(cryptoService.totp(new TotpRequest(
+                "GENERATE", binarySecret, "SHA256", 8, 30, 1, 1234567890L, null)).code())
+                .hasSize(8)
+                .isNotEqualTo("956440");
+
+        // The endpoint's own tolerance and rejections are untouched by the split.
+        assertThat(cryptoService.base32(new Base32Request("DECODE", "MZXW6YTBOI======")))
+                .isEqualTo(new Base32Response("DECODE", "foobar"));
+        assertThat(cryptoService.base32(new Base32Request("DECODE", "mzxw6ytboi")).result())
+                .isEqualTo("foobar");
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("DECODE", "MZXW6YT==")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid Base32 content");
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("DECODE", "MZXW6Y")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid Base32 content");
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("DECODE", "MZXW6YR=")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid Base32 content");
+        assertThatThrownBy(() -> cryptoService.base32(new Base32Request("DECODE", "MZXW6Y!=")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid Base32 content");
+    }
+
+    @Test
+    @DisplayName("totp - should reject out-of-range inputs supplied directly to the service")
+    void shouldBoundTotpInputsInTheService() {
+        assertThatThrownBy(() -> cryptoService.totp(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request is required");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "SIGN", TOTP_RFC_SECRET, null, null, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid action");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", "   ", null, null, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secret is required");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", "A".repeat(513), null, null, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("at most 512 characters");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", "not-base32!!", null, null, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid Base32 content");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", "====", null, null, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("incorrect padding");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, "MD5", null, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported TOTP algorithm");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, null, 5, null, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("digits must be between 6 and 8");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, null, null, 0, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("periodSeconds must be between 1 and 300");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, null, null, null, 11, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("windowSteps must be between 0 and 10");
+        assertThatThrownBy(() -> cryptoService.totp(new TotpRequest(
+                "GENERATE", TOTP_RFC_SECRET, null, null, null, null, -1L, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("timestampEpochSeconds must be non-negative");
+    }
     private static final String UUID_V5_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
     @Test

@@ -1582,6 +1582,121 @@ class JsonControllerTest {
         }
     }
 
+    @Test
+    @DisplayName("POST /api/v1/utils/json/summary - should report the shape of a nested document")
+    void shouldSummariseJsonDocument() throws Exception {
+        String body = requestBody("json", "{\"a\":[1,true,null],\"b\":{\"a\":\"x\"}}");
+
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.rootType").value("OBJECT"))
+                .andExpect(jsonPath("$.data.maxDepth").value(3))
+                .andExpect(jsonPath("$.data.totalNodes").value(7))
+                .andExpect(jsonPath("$.data.objectCount").value(2))
+                .andExpect(jsonPath("$.data.arrayCount").value(1))
+                .andExpect(jsonPath("$.data.stringCount").value(1))
+                .andExpect(jsonPath("$.data.numberCount").value(1))
+                .andExpect(jsonPath("$.data.booleanCount").value(1))
+                .andExpect(jsonPath("$.data.nullCount").value(1))
+                .andExpect(jsonPath("$.data.leafCount").value(4))
+                .andExpect(jsonPath("$.data.distinctKeys").value(2));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/summary - should summarise scalar and empty roots")
+    void shouldSummariseScalarAndEmptyRoots() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "42")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.rootType").value("NUMBER"))
+                .andExpect(jsonPath("$.data.maxDepth").value(1))
+                .andExpect(jsonPath("$.data.totalNodes").value(1))
+                .andExpect(jsonPath("$.data.numberCount").value(1))
+                .andExpect(jsonPath("$.data.leafCount").value(1));
+
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "{}")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.rootType").value("OBJECT"))
+                .andExpect(jsonPath("$.data.maxDepth").value(1))
+                .andExpect(jsonPath("$.data.totalNodes").value(1))
+                .andExpect(jsonPath("$.data.leafCount").value(0))
+                .andExpect(jsonPath("$.data.distinctKeys").value(0));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/summary - should reject blank, malformed, too deep and oversized documents")
+    void shouldRejectSummaryGuardsWithBadRequest() throws Exception {
+        int succeededBefore = succeededSummaryEntries();
+
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "   ")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "{\"a\":}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "[".repeat(65) + "]".repeat(65))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "[" + "0,".repeat(100000) + "0]")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        // None of the four refusals may leave a SUCCEEDED JSON_SUMMARY entry behind.
+        assertThat(succeededSummaryEntries()).isEqualTo(succeededBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/summary - journalled as JSON_SUMMARY and replay VERIFIED")
+    void shouldJournalJsonSummaryAndReplayVerified() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/summary")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "{\"a\":[1,true,null],\"b\":{\"a\":\"x\"}}")))
+                .andExpect(status().isOk());
+
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.operation == 'JSON_SUMMARY')]").exists())
+                .andReturn().getResponse().getContentAsString();
+        String entryId = entryIdOf(entries, "JSON_SUMMARY");
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", entryId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"));
+    }
+
+    private int succeededSummaryEntries() throws Exception {
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        int succeeded = 0;
+        for (JsonNode entry : new ObjectMapper().readTree(entries).path("data")) {
+            if ("JSON_SUMMARY".equals(entry.path("operation").asText())
+                    && "SUCCEEDED".equals(entry.path("state").asText())) {
+                succeeded++;
+            }
+        }
+        return succeeded;
+    }
+
     private void tripCircuitBreaker() {
         for (int i = 0; i < 10 && circuitBreaker.state() != CircuitState.OPEN; i++) {
             try {

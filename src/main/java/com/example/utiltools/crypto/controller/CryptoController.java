@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
+import com.example.utiltools.crypto.dto.TotpRequest;
+import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlRequest;
@@ -44,7 +46,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/utils/crypto")
-@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, UUID generation and UUIDv5 name-based derivation, and PBKDF2 password-based key derivation")
+@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, UUID generation and UUIDv5 name-based derivation, and PBKDF2 password-based key derivation")
 public class CryptoController {
 
     private final AuditedOperations auditedOperations;
@@ -163,6 +165,20 @@ public class CryptoController {
     public ApiResponse<JwtDecodeResponse> jwtDecode(@Valid @RequestBody JwtDecodeRequest request) {
         JwtDecodeResponse result = auditedOperations.jwtDecode(request);
         return ApiResponse.success(result, "JWT decoded successfully (signature not verified)");
+    }
+
+    @PostMapping("/totp")
+    @Operation(summary = "Generate or verify an RFC 6238 TOTP code",
+            description = "RFC 6238 time-based one-time passwords over a Base32 secret: counter = floor(epochSeconds / "
+                    + "periodSeconds), HMAC-SHA1/256/512 (default SHA1) over the 8-byte big-endian counter, dynamic "
+                    + "truncation of the low 31 bits and a zero-padded 6-8 digit code. GENERATE returns the code for the "
+                    + "resolved step; VERIFY compares the presented code against offsets 0, -1, +1, ... up to "
+                    + "windowSteps with a constant-time compare, so a well-formed mismatch answers valid=false instead "
+                    + "of an error. The secret is never echoed and is redacted in the audit journal; TOTP is "
+                    + "non-deterministic and therefore non-replayable.")
+    public ApiResponse<TotpResponse> totp(@Valid @RequestBody TotpRequest request) {
+        TotpResponse result = auditedOperations.totp(request);
+        return ApiResponse.success(result, "TOTP operation completed successfully");
     }
 
     @GetMapping("/uuid")

@@ -12,6 +12,7 @@ public enum OperationType {
     DATETIME_RANGE(true),
     DATETIME_OVERLAP(true),
     DATETIME_CRON_NEXT(true),
+    DATETIME_PARSE(true),
     DATETIME_CURRENT(false),
     CRYPTO_HASH(true),
     CRYPTO_HMAC_VERIFY(true),
@@ -27,6 +28,9 @@ public enum OperationType {
     CRYPTO_JWT_DECODE(true),
     CRYPTO_UUID(false),
     CRYPTO_UUID_V5(true),
+    // A TOTP step is wall-clock dependent (the default timestamp comes from the service clock), so a
+    // journalled entry can never be replayed as if it were the same live evaluation.
+    CRYPTO_TOTP(false),
     JSON_FORMAT(true),
     JSON_VALIDATE(true),
     JSON_QUERY(true),
@@ -45,6 +49,7 @@ public enum OperationType {
     JSON_POINTER(true),
     JSON_ESCAPE(true),
     JSON_UNESCAPE(true),
+    JSON_SUMMARY(true),
     TEXT_TRANSFORM(true),
     TEXT_STATS(true),
     TEXT_REPLACE(true),
@@ -57,6 +62,7 @@ public enum OperationType {
     TEXT_REGEX_MATCHES(true),
     TEXT_WRAP(true),
     TEXT_LINES(true),
+    TEXT_PAD(true),
     BATCH_HASH(false),
     // A contact submission's dispatch attempt is non-deterministic end to end: delivery has a
     // wall-clock lease, a retry budget, and an out-of-scope dispatcher seam, so the entry never
