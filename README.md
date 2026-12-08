@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1316%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1368%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1316 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1368 unit and integration tests)
 
 ---
 
@@ -185,6 +185,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/pointer` | Resolve one RFC 6901 JSON Pointer (`/a/b/0`, `~1` = `/`, `~0` = `~`, `""` = whole document) and report the addressed node with its `valueType`, journalled as `JSON_POINTER` |
 | `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |
 | `POST` | `/api/v1/utils/json/unescape` | Decode exactly one JSON string token back into the original text, rejecting non-string values, malformed escapes and trailing tokens with 400 `BAD_REQUEST`, journalled as `JSON_UNESCAPE` |
+| `POST` | `/api/v1/utils/json/summary` | Report the structural shape of one document: `rootType`, `maxDepth` (root = 1), `totalNodes`, per-node-type counts, `leafCount` and `distinctKeys`; malformed JSON, depth above 64 or more than 100,000 nodes are rejected with 400 `BAD_REQUEST`, journalled as `JSON_SUMMARY` |
 | `POST` | `/api/v1/utils/text/transform` | Apply a deterministic case/format operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`) to a string |
 | `POST` | `/api/v1/utils/text/normalize` | Compose or decompose Unicode text with `java.text.Normalizer` in form `NFC`, `NFD`, `NFKC` or `NFKD` (matched case-insensitively), echoing the form, the result, `changed` and the code-point `length`; a result that would exceed the 1,000,000-character bound is rejected with `400 BAD_REQUEST`; journalled as `TEXT_NORMALIZE` |
 | `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware); `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it); journalled as `TEXT_STATS` |
@@ -1983,17 +1984,73 @@ populated only when a cached result is served).
   size `fallback-cache-max-entries` against the largest result slices you query.
 - **In-process.** The cache dies with the JVM: no restart persistence, no cross-instance sharing.
 
+#### K. Document Shape Summary (root type, depth and node counts)
+
+`POST /api/v1/utils/json/summary` parses one document and reports its structural shape: the root type, the
+maximum nesting depth, the total node count, one counter per node type, the leaf count and the number of
+distinct object field names. `json` is a string holding the document and is parsed exactly once by the shared
+Jackson `ObjectMapper`, so the answer depends only on the text and the call is replay-stable. The journalled
+operation is `json/summary` (`JSON_SUMMARY`), so a successful call appears in the audit journal with `SUCCEEDED`
+state and replays as `VERIFIED`.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/json/summary \
+  -H "Content-Type: application/json" \
+  -d '{"json":"{\"a\":[1,true,null],\"b\":{\"a\":\"x\"}}"}'
+```
+
+**Response (200):**
+
+```json
+{
+  "success": true,
+  "message": "JSON summarised successfully",
+  "data": {
+    "rootType": "OBJECT",
+    "maxDepth": 3,
+    "totalNodes": 7,
+    "objectCount": 2,
+    "arrayCount": 1,
+    "stringCount": 1,
+    "numberCount": 1,
+    "booleanCount": 1,
+    "nullCount": 1,
+    "leafCount": 4,
+    "distinctKeys": 2
+  },
+  "timestamp": "2026-12-08T03:50:57.379Z"
+}
+```
+
+- **Depth.** The root counts as depth 1, so an empty object or a scalar root reports `maxDepth: 1`; every
+  nested value adds one level.
+- **Nodes and leaves.** Every visited value is a node — the root included — and `totalNodes` is the sum of the
+  five type counters. Strings, numbers, booleans and `null` are leaves; objects and arrays are containers, so
+  `leafCount` is `stringCount + numberCount + booleanCount + nullCount` and is never counted separately.
+  `{"json":"42"}` therefore reports `rootType: NUMBER`, `maxDepth: 1`, `totalNodes: 1`, `numberCount: 1` and
+  `leafCount: 1`, while `{"json":"{}"}` reports `rootType: OBJECT`, `maxDepth: 1` and `leafCount: 0`.
+- **Distinct keys.** Field names are collected across every object in the document, at every level, so a name
+  repeated at two depths counts once (`distinctKeys` is a set size, not a key total).
+- **Bounds.** Malformed `json` returns **HTTP 400** `BAD_REQUEST`; a document nested deeper than 64 levels or
+  carrying more than 100,000 nodes is rejected with **HTTP 400** `BAD_REQUEST` instead of being traversed
+  without limit; a blank or over-long field returns **HTTP 400** `VALIDATION_ERROR`. The three service-level
+  refusals are raised inside the journalling seam, so each of them leaves a `JSON_SUMMARY` entry with
+  `state = FAILED` and `errorCode = BAD_REQUEST` and appends no `SUCCEEDED` entry, which also means a refused
+  call is never replayed. Only a blank or over-long body (`VALIDATION_ERROR`, raised while Spring MVC resolves
+  the `@Valid` argument) opens no journal entry at all.
+
 ---
 
 ## 🧾 Operation Journal & Replay Verification
 
-All forty-eight journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All fifty journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
+`json/summary`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
 `text/diff`, `text/matches`, `text/wrap`, `text/lines`, `text/pad` — are recorded in a **bounded
 in-memory journal** so a failed
