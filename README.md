@@ -1950,6 +1950,78 @@ all return **HTTP 400** `BAD_REQUEST` with the parser message; blank `csvContent
 `VALIDATION_ERROR` (`csvContent is required`) and a two-character delimiter returns
 `delimiter must be a single character`.
 
+#### H2. CSV / TSV ⇄ JSON (RFC 4180 export and import)
+
+The pair `POST /api/v1/utils/json/to-csv` and `POST /api/v1/utils/json/from-csv` is the RFC 4180 scratch
+pad for flat tables: export writes the header row from the union of object keys in first-seen order and
+import reads it back, so `from-csv(to-csv(x))` round-trips for string-valued cells.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/json/to-csv \
+  -H "Content-Type: application/json" \
+  -d '{"json":"[{\"name\":\"Ada, Lovelace\",\"note\":\"line1\\nline2\"}]"}'
+```
+
+**Response (200):**
+
+```json
+{
+  "success": true,
+  "message": "JSON converted to CSV successfully",
+  "data": {
+    "csv": "name,note\r\n\"Ada, Lovelace\",\"line1\nline2\"",
+    "rowCount": 1,
+    "columnCount": 2,
+    "headers": ["name", "note"],
+    "sizeBytes": 40
+  },
+  "timestamp": "2026-12-08T22:51:42.003114Z"
+}
+```
+
+`delimiter` is optional and defaults to comma (a single character, `\t` or a literal tab for TSV); records are
+separated by CRLF, and any cell carrying the delimiter, a quote, CR or LF is quoted with doubled quotes. Nested
+objects or arrays, a non-array document and more than 10000 rows or columns are rejected with **HTTP 400**
+`BAD_REQUEST`.
+
+Import mirrors it. `hasHeader` defaults to `true`, the first record names the properties (blank names become
+`columnN`), every cell stays a JSON string, and `headerMapping` renames a resolved column to a different
+property name — the same rule the legacy `csv-to-json` route uses:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/json/from-csv \
+  -H "Content-Type: application/json" \
+  -d '{"csv":"name,age\r\nAda,36","headerMapping":{"name":"full_name"}}'
+```
+
+**Response (200):**
+
+```json
+{
+  "success": true,
+  "message": "CSV converted to JSON successfully",
+  "data": {
+    "resultJson": [ { "full_name": "Ada", "age": "36" } ],
+    "rowCount": 1,
+    "columnCount": 2,
+    "columns": ["full_name", "age"],
+    "sizeBytes": 32
+  },
+  "timestamp": "2026-12-08T22:51:42.003114Z"
+}
+```
+
+`columns` reports the *post-mapping* names and `sizeBytes` is the UTF-8 length of the serialized
+`resultJson`, so callers can budget downstream storage without re-serializing. Every `headerMapping` key must
+match a resolved column (a blank header counts as `columnN`), its value must be non-blank and the renamed set
+must stay unique.
+
+**Errors:** nested values on export, a non-array document, an unterminated quote, text after a closing quote,
+duplicate header names, an unresolvable or colliding `headerMapping`, a row wider than the header, and more
+than 10000 rows or columns (or 1000000 cells) all return **HTTP 400** `BAD_REQUEST` with the service message;
+blank `csv` returns **HTTP 400** `VALIDATION_ERROR` (`csv content is required`). Both directions are journalled
+as `JSON_TO_CSV` / `JSON_FROM_CSV` and replay as `VERIFIED`.
+
 #### I. Circuit breaker & probe lease recovery
 
 The JSONPath query path runs behind a per-caller `CLOSED` / `OPEN` / `HALF_OPEN` circuit breaker, exposed

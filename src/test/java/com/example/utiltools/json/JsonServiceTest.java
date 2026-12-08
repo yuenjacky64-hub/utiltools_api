@@ -51,6 +51,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.IntStream;
 
@@ -1247,6 +1248,89 @@ class JsonServiceTest {
         // Short rows are padded with empty cells so every object carries every column.
         JsonFromCsvResponse ragged = jsonService.fromCsv(new JsonFromCsvRequest("1,2\n3", ",", false));
         assertThat(ragged.resultJson().get(1).get("column2").asText()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Should rename imported CSV columns through headerMapping")
+    void shouldRenameCsvImportHeadersViaHeaderMapping() {
+        JsonFromCsvResponse mapped = jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b\r\n1,2", null, null, Map.of("a", "alpha", "b", "beta")));
+
+        assertThat(mapped.columns()).containsExactly("alpha", "beta");
+        assertThat(mapped.columnCount()).isEqualTo(2);
+        assertThat(mapped.rowCount()).isEqualTo(1);
+        assertThat(mapped.resultJson().get(0).fieldNames()).toIterable().containsExactly("alpha", "beta");
+        assertThat(mapped.resultJson().get(0).get("alpha").asText()).isEqualTo("1");
+        assertThat(mapped.resultJson().get(0).get("a")).isNull();
+
+        // Blank headers resolve to columnN before the mapping runs, so columnN is a legal key.
+        JsonFromCsvResponse blankHeader = jsonService.fromCsv(
+                new JsonFromCsvRequest(",age\r\nAda,36", null, null, Map.of("column1", "name")));
+        assertThat(blankHeader.columns()).containsExactly("name", "age");
+        assertThat(blankHeader.resultJson().get(0).get("name").asText()).isEqualTo("Ada");
+
+        // Positional columns without a header row are renamable too.
+        JsonFromCsvResponse headerless = jsonService.fromCsv(
+                new JsonFromCsvRequest("1,2", null, false, Map.of("column2", "second")));
+        assertThat(headerless.columns()).containsExactly("column1", "second");
+        assertThat(headerless.resultJson().get(0).get("second").asText()).isEqualTo("2");
+
+        // A partial mapping leaves the remaining headers untouched.
+        assertThat(jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b,c\r\n1,2,3", null, null, Map.of("b", "beta"))).columns())
+                .containsExactly("a", "beta", "c");
+
+        // Omitting the mapping keeps the raw header names.
+        assertThat(jsonService.fromCsv(new JsonFromCsvRequest("a,b\r\n1,2", null, null)).columns())
+                .containsExactly("a", "b");
+    }
+
+    @Test
+    @DisplayName("Should reject invalid headerMapping on CSV import")
+    void shouldRejectInvalidCsvImportHeaderMapping() {
+        assertThatThrownBy(() -> jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b\r\n1,2", null, null, Map.of("c", "gamma"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("headerMapping key 'c' does not match any header");
+
+        assertThatThrownBy(() -> jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b\r\n1,2", null, null, Map.of("a", " "))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("headerMapping value for 'a' must not be blank");
+
+        assertThatThrownBy(() -> jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b\r\n1,2", null, null, Map.of("a", "b"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("headerMapping renames header 'a' to duplicate key 'b'");
+
+        // A mapping cannot launder a duplicate header into a legal document.
+        assertThatThrownBy(() -> jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b,a\r\n1,2,3", null, null, Map.of("a", "z"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("duplicate header name: a");
+    }
+
+    @Test
+    @DisplayName("Should report the UTF-8 byte size of the imported JSON document")
+    void shouldReportUtf8SizeBytesForCsvImport() {
+        JsonFromCsvResponse ascii = jsonService.fromCsv(new JsonFromCsvRequest("a,b\r\n1,2", null, null));
+        assertThat(ascii.sizeBytes())
+                .isEqualTo(ascii.resultJson().toString().getBytes(StandardCharsets.UTF_8).length);
+
+        // Multi-byte cells count their UTF-8 bytes, not their character count.
+        JsonFromCsvResponse multiByte = jsonService.fromCsv(
+                new JsonFromCsvRequest("näme,note\r\nZoë,naïve", null, null));
+        assertThat(multiByte.resultJson().get(0).get("näme").asText()).isEqualTo("Zoë");
+        assertThat(multiByte.sizeBytes())
+                .isEqualTo(multiByte.resultJson().toString().getBytes(StandardCharsets.UTF_8).length)
+                .isGreaterThan(multiByte.resultJson().toString().length());
+
+        // Header renames change the serialized document, and therefore sizeBytes, deterministically.
+        JsonFromCsvResponse mapped = jsonService.fromCsv(
+                new JsonFromCsvRequest("a,b\r\n1,2", null, null, Map.of("a", "a_longer_name")));
+        assertThat(mapped.sizeBytes())
+                .isEqualTo(mapped.resultJson().toString().getBytes(StandardCharsets.UTF_8).length)
+                .isGreaterThan(ascii.sizeBytes());
     }
 
     @Test
