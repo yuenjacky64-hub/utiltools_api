@@ -2301,4 +2301,199 @@ class CryptoControllerTest {
                 .count();
         assertThat(afterSucceeded).isEqualTo(beforeSucceeded);
     }
+
+    // --- POST /api/v1/utils/crypto/pbkdf2 ------------------------------------------------------
+
+    private static final String PBKDF2_SHA256_VECTOR =
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b";
+
+    private static String pbkdf2Body(String password, String salt, Object iterations, Object keyLengthBytes,
+                                     String algorithm) {
+        StringBuilder body = new StringBuilder("{\"password\":").append(quote(password))
+                .append(",\"salt\":").append(quote(salt))
+                .append(",\"iterations\":").append(iterations == null ? "null" : iterations)
+                .append(",\"keyLengthBytes\":").append(keyLengthBytes == null ? "null" : keyLengthBytes);
+        if (algorithm != null) {
+            body.append(",\"algorithm\":").append(quote(algorithm));
+        }
+        return body.append('}').toString();
+    }
+
+    private static String quote(String value) {
+        return value == null ? "null" : "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/pbkdf2 - should return the documented vector in the envelope and repeat it")
+    void pbkdf2ShouldReturnEnvelopeAndBeDeterministic() throws Exception {
+        String body = pbkdf2Body("password", "salt", 1, 32, "SHA-256");
+
+        mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("PBKDF2WithHmacSHA256"))
+                .andExpect(jsonPath("$.data.iterations").value(1))
+                .andExpect(jsonPath("$.data.keyLengthBytes").value(32))
+                .andExpect(jsonPath("$.data.derivedKeyHex").value(PBKDF2_SHA256_VECTOR));
+
+        String first = mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(pbkdf2Body("password", "salt", 2, 16, null)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.iterations").value(2))
+                .andExpect(jsonPath("$.data.keyLengthBytes").value(16))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String second = mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(pbkdf2Body("password", "salt", 2, 16, null)))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode data = objectMapper.readTree(first).path("data");
+        assertThat(data.path("derivedKeyHex").asText()).hasSize(32);
+        // identical requests reproduce identical output
+        assertThat(objectMapper.readTree(second).path("data")).isEqualTo(data);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/pbkdf2 - should select the JCE algorithm per request")
+    void pbkdf2ShouldSelectJceAlgorithmPerRequest() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(pbkdf2Body("password", "salt", 1, 64, "SHA-512")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("PBKDF2WithHmacSHA512"))
+                .andExpect(jsonPath("$.data.iterations").value(1))
+                .andExpect(jsonPath("$.data.keyLengthBytes").value(64))
+                .andExpect(jsonPath("$.data.derivedKeyHex").value("867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513"
+                        + "554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"));
+
+        // lowercase alias resolves to the same transform
+        mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(pbkdf2Body("password", "salt", 1, 32, "sha-512")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("PBKDF2WithHmacSHA512"));
+
+        // omitted algorithm defaults to SHA-256
+        mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(pbkdf2Body("password", "salt", 1, 32, null)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("PBKDF2WithHmacSHA256"))
+                .andExpect(jsonPath("$.data.derivedKeyHex").value(PBKDF2_SHA256_VECTOR));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/pbkdf2 - should answer 400 VALIDATION_ERROR for every invalid row")
+    void pbkdf2ShouldReturnValidationErrorForInvalidInput() throws Exception {
+        List<String> invalidBodies = new ArrayList<>();
+        // 1-2: blank / null password and salt
+        invalidBodies.add(pbkdf2Body("   ", "salt", 1, 32, null));
+        invalidBodies.add(pbkdf2Body(null, "salt", 1, 32, null));
+        invalidBodies.add(pbkdf2Body("password", " ", 1, 32, null));
+        invalidBodies.add(pbkdf2Body("password", null, 1, 32, null));
+        // 3-4: overlong password / salt
+        invalidBodies.add(pbkdf2Body("a".repeat(8193), "salt", 1, 32, null));
+        invalidBodies.add(pbkdf2Body("password", "a".repeat(8193), 1, 32, null));
+        // 5: missing / out-of-range iterations
+        invalidBodies.add("{\"password\":\"password\",\"salt\":\"salt\",\"keyLengthBytes\":32}");
+        invalidBodies.add(pbkdf2Body("password", "salt", 0, 32, null));
+        invalidBodies.add(pbkdf2Body("password", "salt", 1000001, 32, null));
+        // 6: missing / out-of-range keyLengthBytes
+        invalidBodies.add("{\"password\":\"password\",\"salt\":\"salt\",\"iterations\":1}");
+        invalidBodies.add(pbkdf2Body("password", "salt", 1, 15, null));
+        invalidBodies.add(pbkdf2Body("password", "salt", 1, 129, null));
+        // 7: unsupported algorithm (and the present-but-empty value)
+        invalidBodies.add(pbkdf2Body("password", "salt", 1, 32, "MD5"));
+        invalidBodies.add(pbkdf2Body("password", "salt", 1, 32, ""));
+        // nothing at all
+        invalidBodies.add("{}");
+
+        int before = journal.list(200, null).size();
+        for (String body : invalidBodies) {
+            mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.message").value("Validation failed"));
+        }
+        // rejected at the HTTP boundary: no derivation ran, so nothing was journalled
+        assertThat(journal.list(200, null).size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/pbkdf2 - should journal CRYPTO_PBKDF2 redacted and replay VERIFIED")
+    void pbkdf2ShouldJournalRedactAndReplay() throws Exception {
+        Set<String> before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_PBKDF2)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+
+        mockMvc.perform(post("/api/v1/utils/crypto/pbkdf2")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(pbkdf2Body("password", "salt", 1, 32, "SHA-256")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.derivedKeyHex").value(PBKDF2_SHA256_VECTOR));
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_PBKDF2)
+                .filter(e -> !before.contains(e.id()))
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        // The journalled result keeps the shape but masks the key: the derived key is a password verifier, so
+        // it must never be readable from the audit API (REQ-04 / DOD-14). The HTTP response above is the only
+        // place the real key appears.
+        assertThat(entry.result().path("derivedKeyHex").asText()).isEqualTo("***");
+        assertThat(entry.result().path("algorithm").asText()).isEqualTo("PBKDF2WithHmacSHA256");
+        assertThat(entry.result().path("iterations").asInt()).isEqualTo(1);
+        assertThat(entry.result().path("keyLengthBytes").asInt()).isEqualTo(32);
+        // the password is redacted in the retained request, the salt is not sensitive
+        assertThat(entry.request().path("password").asText()).isEqualTo("***");
+        assertThat(entry.request().path("salt").asText()).isEqualTo("salt");
+        assertThat(entry.request().path("iterations").asInt()).isEqualTo(1);
+
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).contains("CRYPTO_PBKDF2");
+        assertThat(listing).contains("\"password\":\"***\"");
+        assertThat(listing).doesNotContain("\"password\":\"password\"");
+        // The derived key never reaches the audit read API either — neither in the listing nor in the entry.
+        assertThat(listing).doesNotContain(PBKDF2_SHA256_VECTOR);
+        assertThat(objectMapper.writeValueAsString(journal.find(entry.id()).orElseThrow().result()))
+                .doesNotContain(PBKDF2_SHA256_VECTOR);
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        // Replay reports the same masked projection the entry stored — it re-derives the key (that is why the
+        // outcome is VERIFIED) but publishes no more than the write path did.
+        assertThat(replayed.path("result").path("derivedKeyHex").asText()).isEqualTo("***");
+        assertThat(replayed.path("result").path("algorithm").asText()).isEqualTo("PBKDF2WithHmacSHA256");
+        assertThat(replayBody).doesNotContain(PBKDF2_SHA256_VECTOR);
+        // Replay re-derives from the retained original request and must not append a second entry.
+        assertThat(journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_PBKDF2)
+                .count()).isEqualTo(before.size() + 1L);
+    }
 }

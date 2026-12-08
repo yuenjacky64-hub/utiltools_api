@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1368%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1382%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1368 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1382 unit and integration tests)
 
 ---
 
@@ -169,6 +169,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
+| `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
 | `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col |
 | `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes |
@@ -1424,6 +1425,49 @@ an omitted `timestampEpochSeconds` resolves from the wall clock, so `POST /api/v
 refuses it with HTTP `409` and error `REPLAY_CONFLICT` ("non-deterministic") instead of fabricating a second code.
 
 ---
+
+
+#### M. PBKDF2 Key Derivation (HMAC-SHA256 / HMAC-SHA512)
+The deterministic, journalled way to turn a password into key material: `password` and `salt` are
+non-blank and at most 8192 characters, `iterations` is required in `1..1000000`, `keyLengthBytes` is
+required in `16..128`, and the optional case-insensitive `algorithm` (`SHA-256` — the default — or
+`SHA-512`) selects the PRF.
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/utils/crypto/pbkdf2" \
+  -H "Content-Type: application/json" \
+  -d '{"password":"password","salt":"salt","iterations":1,"keyLengthBytes":32}'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "Operation successful",
+  "data": {
+    "derivedKeyHex": "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+    "algorithm": "PBKDF2WithHmacSHA256",
+    "iterations": 1,
+    "keyLengthBytes": 32
+  },
+  "timestamp": "2026-10-30T16:50:38.954060989Z"
+}
+```
+
+`derivedKeyHex` is lowercase hex and always twice `keyLengthBytes` characters long; identical requests
+reproduce identical output, and `"algorithm":"sha-512"` selects `PBKDF2WithHmacSHA512` (32-byte key over
+the same inputs yields `867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252`).
+
+A blank `password` or `salt`, a value longer than 8192 characters, a missing `iterations` or
+`keyLengthBytes`, an `iterations` outside `1..1000000`, a `keyLengthBytes` outside `16..128`, or an
+`algorithm` other than `SHA-256`/`SHA-512` answers HTTP `400` with error `VALIDATION_ERROR` **before** any
+derivation runs, so a rejected call never reaches `SecretKeyFactory` and never reaches the journal. The
+service re-checks the same bounds, so a direct service call cannot bypass them.
+
+The call is journalled as `CRYPTO_PBKDF2`: the stored request has `password` masked, and the stored
+result keeps `algorithm`, `iterations` and `keyLengthBytes` with `derivedKeyHex` masked, so the derived key
+(a password verifier) is returned only in the HTTP response and never from the audit read API. Replay
+re-derives the key from the retained request and reports `VERIFIED` without appending a second entry.
 
 ### 3. JSON & Data Processor Utility
 

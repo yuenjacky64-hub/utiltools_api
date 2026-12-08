@@ -20,6 +20,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.Pbkdf2Request;
+import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -34,6 +36,7 @@ import com.example.utiltools.crypto.service.CryptoService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -43,7 +46,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/utils/crypto")
-@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, and UUID generation")
+@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, UUID generation and UUIDv5 name-based derivation, and PBKDF2 password-based key derivation")
 public class CryptoController {
 
     private final AuditedOperations auditedOperations;
@@ -66,6 +69,12 @@ public class CryptoController {
     public ApiResponse<HmacVerifyResponse> hmacVerify(@Valid @RequestBody HmacVerifyRequest request) {
         HmacVerifyResponse result = auditedOperations.hmacVerify(request);
         return ApiResponse.success(result, "HMAC verification complete");
+    }
+
+    @PostMapping("/pbkdf2")
+    @Operation(summary = "Derive a key from a password with PBKDF2", description = "Deterministic PBKDF2-HMAC-SHA256 or PBKDF2-HMAC-SHA512 derivation (iterations 1..1000000, key 16..128 bytes) returning the lowercase hex key and the effective JCE algorithm")
+    public ResponseEntity<ApiResponse<Pbkdf2Response>> pbkdf2(@Valid @RequestBody Pbkdf2Request request) {
+        return ResponseEntity.ok(ApiResponse.success(auditedOperations.pbkdf2(request)));
     }
 
     @PostMapping("/base64")
