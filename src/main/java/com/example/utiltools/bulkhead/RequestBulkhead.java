@@ -1,124 +1,294 @@
 package com.example.utiltools.bulkhead;
 
+import java.util.ArrayDeque;
 import java.util.Optional;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.springframework.stereotype.Component;
 
+import com.example.utiltools.ratelimit.ClientKeyResolver;
+
 /**
- * The single process-wide admission primitive for inbound {@code /api/v1/utils/*} requests.
+ * Process-wide inbound request bulkhead with client-fair admission.
  *
- * <p>All mutable bulkhead state lives here so the filter and the status endpoint can never
- * disagree: one fair {@link Semaphore} sized to {@code maxConcurrent}, one {@code waiting} gauge and
- * the {@code admittedTotal}/{@code rejectedTotal} counters. A fair semaphore is deliberate — a fresh
- * request may not barge past an already-waiting one, so a released permit is handed to a waiter
- * instead of the next arrival.</p>
+ * <p>Admission decisions depend on <em>which</em> client is waiting, so a {@link java.util.concurrent.Semaphore}
+ * cannot be the decision point: {@code release()} hands the permit to a waiter chosen by the
+ * semaphore's own queue, and a single caller holding every permit could then keep a deep global
+ * backlog in front of every other caller. Instead this class owns one {@link ReentrantLock}, an
+ * explicit {@code active} permit count, bounded per-client FIFO wait lanes and a round-robin selector
+ * that is the sole author of every grant.</p>
  *
- * <p>{@code INV-BULKHEAD-1}: at no instant may more than {@code maxConcurrent} admitted requests hold
- * a permit, every admitted request releases exactly once ({@link Permit#release()} is idempotent),
- * and a rejected attempt never acquires or leaks a permit.</p>
+ * <p>Invariant INV-BULKHEAD-FAIR: a served lane is rotated to the tail, so while two or more client
+ * lanes are waiting no client gets a second admission before every other waiting client has had a
+ * turn; when it is the only non-empty lane it is always the head, so one active client may hold every
+ * free permit (work-conserving). A lane exists only while its queue is non-empty, so per-client state
+ * is bounded by the number of threads actually waiting, never by caller-supplied keys.</p>
+ *
+ * <p>With {@code utiltools.bulkhead.per-client-fairness=false} every caller is enqueued in a single
+ * arrival-ordered lane, which reproduces the previous global FIFO ordering exactly, using the same
+ * accounting.</p>
  */
 @Component
 public class RequestBulkhead {
 
-    /** Stable error code carried by every bulkhead rejection. */
+    /** Stable error code published on the 429 rejection envelope. */
     public static final String BULKHEAD_FULL = "BULKHEAD_FULL";
+
+    /**
+     * Lane key used when per-client fairness is disabled: one arrival-ordered lane for every caller,
+     * i.e. the previous global FIFO admission order.
+     */
+    static final String LEGACY_LANE_KEY = "*";
 
     private final BulkheadProperties properties;
     private final int maxConcurrent;
-    private final Semaphore permits;
-    private final AtomicInteger waiting = new AtomicInteger();
+    private final boolean perClientFairness;
+    private final ReentrantLock lock = new ReentrantLock();
+    private final ArrayDeque<Lane> lanes = new ArrayDeque<>();
+    private int active;
+    private int waiting;
     private final AtomicLong admittedTotal = new AtomicLong();
     private final AtomicLong rejectedTotal = new AtomicLong();
 
     public RequestBulkhead(BulkheadProperties properties) {
         this.properties = properties;
         this.maxConcurrent = properties.maxConcurrent();
-        this.permits = new Semaphore(maxConcurrent, true);
+        this.perClientFairness = properties.perClientFairness();
     }
 
     /**
-     * Read-only view of the bulkhead, as of the call. Values are not a transactional snapshot.
+     * Admission attempt without a client identity: treated as {@link ClientKeyResolver#UNKNOWN_CLIENT}.
      *
-     * @param enabled       whether the bulkhead gate is switched on
-     * @param maxConcurrent configured instantaneous admission bound
-     * @param maxWaitMs     configured bounded wait for a permit
-     * @param active        permits currently held ({@code maxConcurrent - available})
-     * @param available     permits free right now
-     * @param waiting       attempts currently waiting for a permit
-     * @param admittedTotal admissions granted since start-up
-     * @param rejectedTotal admissions refused since start-up
-     */
-    public record Snapshot(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
-                           int available, int waiting, long admittedTotal, long rejectedTotal) {
-    }
-
-    /**
-     * Attempts to admit one request, waiting at most {@code maxWaitMs}.
-     *
-     * @return a {@link Permit} the caller must release exactly once, or empty when the attempt was
-     *         rejected (timeout or interruption). A rejected attempt holds no permit.
+     * @return a permit when admitted, or empty when rejected or timed out
      */
     public Optional<Permit> tryAdmit() {
-        long maxWaitMs = properties.maxWaitMs();
-        waiting.incrementAndGet();
-        boolean acquired;
+        return tryAdmit(ClientKeyResolver.UNKNOWN_CLIENT);
+    }
+
+    /**
+     * Client-fair admission attempt.
+     *
+     * @param clientKey identity of the caller, resolved from the same rule the rate limiter uses; a
+     *                  {@code null} or blank key is normalized to {@link ClientKeyResolver#UNKNOWN_CLIENT}
+     * @return a permit when admitted, or empty when the bounded wait expires, the caller is
+     *         interrupted, or the bulkhead is full and does not queue
+     */
+    public Optional<Permit> tryAdmit(String clientKey) {
+        String laneKey = laneKey(clientKey);
+        long maxWaitNanos = TimeUnit.MILLISECONDS.toNanos(properties.maxWaitMs());
+        lock.lock();
         try {
-            // maxWaitMs == 0 takes the non-timed path: it rejects immediately and never queues.
-            acquired = maxWaitMs <= 0L ? permits.tryAcquire() : acquireWithin(maxWaitMs);
+            if (maxWaitNanos <= 0L) {
+                // Reject-instead-of-park path: never inserts a lane, never queues.
+                if (active < maxConcurrent) {
+                    active++;
+                    admittedTotal.incrementAndGet();
+                    return Optional.of(new Permit(this));
+                }
+                rejectedTotal.incrementAndGet();
+                return Optional.empty();
+            }
+
+            Waiter waiter = new Waiter(laneFor(laneKey), lock.newCondition());
+            waiter.lane.queue.addLast(waiter);
+            waiting++;
+            drain();
+            if (waiter.state == State.GRANTED) {
+                return Optional.of(new Permit(this));
+            }
+
+            long remainingNanos = maxWaitNanos;
+            for (;;) {
+                // A grant that lands exactly at the deadline wins: state is tested before the clock.
+                if (waiter.state == State.GRANTED) {
+                    return Optional.of(new Permit(this));
+                }
+                if (remainingNanos <= 0L) {
+                    cancel(waiter);
+                    return Optional.empty();
+                }
+                try {
+                    remainingNanos = waiter.signal.awaitNanos(remainingNanos);
+                } catch (InterruptedException ex) {
+                    if (waiter.state == State.GRANTED) {
+                        // The grant won the race: the permit is ours, so never remove the waiter.
+                        Thread.currentThread().interrupt();
+                        return Optional.of(new Permit(this));
+                    }
+                    cancel(waiter);
+                    Thread.currentThread().interrupt();
+                    return Optional.empty();
+                }
+            }
         } finally {
-            waiting.decrementAndGet();
-        }
-        if (!acquired) {
-            rejectedTotal.incrementAndGet();
-            return Optional.empty();
-        }
-        admittedTotal.incrementAndGet();
-        return Optional.of(new Permit(permits));
-    }
-
-    /** Read-only counters and gauge; never acquires, releases or mutates anything. */
-    public Snapshot snapshot() {
-        int available = Math.min(maxConcurrent, Math.max(0, permits.availablePermits()));
-        int active = maxConcurrent - available;
-        return new Snapshot(properties.enabled(), maxConcurrent, properties.maxWaitMs(), active,
-                available, waiting.get(), admittedTotal.get(), rejectedTotal.get());
-    }
-
-    private boolean acquireWithin(long maxWaitMs) {
-        try {
-            return permits.tryAcquire(maxWaitMs, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException ex) {
-            // Restore the flag so the interruption is not swallowed, and leak no permit.
-            Thread.currentThread().interrupt();
-            return false;
+            lock.unlock();
         }
     }
 
     /**
-     * Handle for one held permit. {@link #release()} is idempotent: only the winning compare-and-set
-     * returns the permit to the semaphore, so the synchronous path, the async listener and the
-     * registration-race fallback may all call it at most once effectively.
+     * Read-only snapshot of the bulkhead.
+     *
+     * @return current counters plus the number of client lanes currently waiting
+     */
+    public Snapshot snapshot() {
+        lock.lock();
+        try {
+            int available = Math.max(0, maxConcurrent - active);
+            return new Snapshot(properties.enabled(), maxConcurrent, properties.maxWaitMs(), active,
+                    available, waiting, admittedTotal.get(), rejectedTotal.get(), lanes.size(),
+                    perClientFairness);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private String laneKey(String clientKey) {
+        if (!perClientFairness) {
+            return LEGACY_LANE_KEY;
+        }
+        return clientKey == null || clientKey.isBlank()
+                ? ClientKeyResolver.UNKNOWN_CLIENT
+                : clientKey;
+    }
+
+    private Lane laneFor(String key) {
+        for (Lane lane : lanes) {
+            if (lane.key.equals(key)) {
+                return lane;
+            }
+        }
+        Lane lane = new Lane(key);
+        lanes.addLast(lane);
+        return lane;
+    }
+
+    /**
+     * The single grant site: called only under {@link #lock}.
+     *
+     * <p>One iteration admits at most one waiter, so one release can never admit two waiters for the
+     * same permit, and the loop stops the moment {@code active} reaches {@code maxConcurrent}.</p>
+     */
+    private void drain() {
+        while (active < maxConcurrent && !lanes.isEmpty()) {
+            Lane lane = lanes.pollFirst();
+            Waiter waiter = lane.queue.pollFirst();
+            if (waiter == null) {
+                // Empty lanes never live in `lanes`; defensive only.
+                continue;
+            }
+            waiter.state = State.GRANTED;
+            active++;
+            admittedTotal.incrementAndGet();
+            waiting--;
+            if (!lane.queue.isEmpty()) {
+                // Rotate: a served lane cannot be selected again until every other lane had a turn.
+                lanes.addLast(lane);
+            }
+            waiter.signal.signal();
+        }
+    }
+
+    /** Removes a still-waiting waiter from its lane exactly once; called only under {@link #lock}. */
+    private void cancel(Waiter waiter) {
+        if (waiter.state != State.WAITING) {
+            // A granted waiter is already out of its lane and owns a permit: never remove it.
+            return;
+        }
+        waiter.state = State.CANCELLED;
+        Lane lane = waiter.lane;
+        lane.queue.remove(waiter);
+        if (lane.queue.isEmpty()) {
+            lanes.remove(lane);
+        }
+        waiting--;
+        rejectedTotal.incrementAndGet();
+    }
+
+    /** Releases one held permit and lets the selector admit the next eligible client. */
+    private void releasePermit() {
+        lock.lock();
+        try {
+            if (active > 0) {
+                active--;
+            }
+            drain();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private enum State {
+        WAITING, GRANTED, CANCELLED
+    }
+
+    /** One client's FIFO wait lane; exists in {@code lanes} only while its queue is non-empty. */
+    private static final class Lane {
+
+        private final String key;
+        private final ArrayDeque<Waiter> queue = new ArrayDeque<>();
+
+        private Lane(String key) {
+            this.key = key;
+        }
+    }
+
+    /** One queued admission attempt. {@code GRANTED} and {@code CANCELLED} are terminal. */
+    private static final class Waiter {
+
+        private final Lane lane;
+        private final Condition signal;
+        private State state = State.WAITING;
+
+        private Waiter(Lane lane, Condition signal) {
+            this.lane = lane;
+            this.signal = signal;
+        }
+    }
+
+    /**
+     * Aggregate, identity-free view of the bulkhead.
+     *
+     * @param enabled          whether the gate is switched on
+     * @param maxConcurrent    configured instantaneous admission bound
+     * @param maxWaitMs        configured bounded wait for a permit
+     * @param active           permits held right now
+     * @param available        permits free right now ({@code maxConcurrent - active})
+     * @param waiting          admission attempts currently waiting for a permit
+     * @param admittedTotal    admissions granted since start-up
+     * @param rejectedTotal    admissions refused since start-up
+     * @param waitingClients   number of client lanes currently waiting (a count, never keys)
+     * @param perClientFairness whether the round-robin selector is active
+     */
+    public record Snapshot(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
+                           int available, int waiting, long admittedTotal, long rejectedTotal,
+                           int waitingClients, boolean perClientFairness) {
+    }
+
+    /**
+     * A granted admission. {@link #release()} is idempotent: at most one {@code active--} and at most
+     * one selector wake-up happen per permit, whatever the completion path.
      */
     public static final class Permit {
 
-        private final Semaphore permits;
+        private final RequestBulkhead bulkhead;
         private final AtomicBoolean released = new AtomicBoolean();
 
-        private Permit(Semaphore permits) {
-            this.permits = permits;
+        private Permit(RequestBulkhead bulkhead) {
+            this.bulkhead = bulkhead;
         }
 
+        /** Releases the permit; later calls are no-ops. */
         public void release() {
             if (released.compareAndSet(false, true)) {
-                permits.release();
+                bulkhead.releasePermit();
             }
         }
 
+        /** @return whether this permit has already been released */
         public boolean isReleased() {
             return released.get();
         }

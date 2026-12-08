@@ -3,6 +3,7 @@ package com.example.utiltools.bulkhead;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -12,6 +13,8 @@ import java.util.function.BooleanSupplier;
 
 import com.example.utiltools.common.ApiResponse;
 import com.example.utiltools.common.RequestIdFilter;
+import com.example.utiltools.ratelimit.ClientKeyResolver;
+import com.example.utiltools.ratelimit.RateLimitProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -49,16 +52,32 @@ class RequestBulkheadFilterTest {
         return new BulkheadProperties(enabled, maxConcurrent, maxWaitMs);
     }
 
+    /** The rate limiter's own trust rule; false unless a trusted proxy terminates traffic. */
+    private static RateLimitProperties rateLimit(boolean trustForwardedHeader) {
+        return new RateLimitProperties(true, 60, 60_000L, 30_000L, 1_000, trustForwardedHeader);
+    }
+
     private RequestBulkheadFilter filter(BulkheadProperties properties) {
-        return new RequestBulkheadFilter(new RequestBulkhead(properties), properties, objectMapper);
+        return filter(new RequestBulkhead(properties), properties);
     }
 
     private RequestBulkheadFilter filter(RequestBulkhead bulkhead, BulkheadProperties properties) {
-        return new RequestBulkheadFilter(bulkhead, properties, objectMapper);
+        return new RequestBulkheadFilter(bulkhead, properties, rateLimit(false), objectMapper);
+    }
+
+    private RequestBulkheadFilter filter(RequestBulkhead bulkhead, BulkheadProperties properties,
+                                         RateLimitProperties rateLimitProperties) {
+        return new RequestBulkheadFilter(bulkhead, properties, rateLimitProperties, objectMapper);
     }
 
     private MockHttpServletRequest request(String path) {
         return new MockHttpServletRequest("GET", path);
+    }
+
+    private MockHttpServletRequest forwarded(String path, String clientIp) {
+        MockHttpServletRequest request = request(path);
+        request.addHeader("X-Forwarded-For", clientIp);
+        return request;
     }
 
     private static void awaitTrue(String what, BooleanSupplier condition) {
@@ -500,5 +519,134 @@ class RequestBulkheadFilterTest {
             calls.incrementAndGet();
             return ApiResponse.success("ok");
         }
+    }
+
+    // ---- per-client fair admission wiring -------------------------------------------------------
+
+    @Test
+    @DisplayName("the filter admits under the key ClientKeyResolver resolves and releases async permits once")
+    void filterUsesResolvedClientKeyAndReleasesAsyncPermitExactlyOnce() throws Exception {
+        RateLimitProperties trusted = rateLimit(true);
+        BulkheadProperties properties = properties(true, 1, 5_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties, trusted);
+
+        String resolvedKey = ClientKeyResolver.resolve(forwarded(UTILS_PATH, "203.0.113.5"), trusted);
+        assertThat(resolvedKey).isEqualTo("203.0.113.5");
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit(resolvedKey).orElseThrow();
+
+        AtomicBoolean firstRan = new AtomicBoolean();
+        AtomicBoolean secondRan = new AtomicBoolean();
+        CountDownLatch queued = new CountDownLatch(2);
+        startFilterRun(filter, "203.0.113.5", firstRan, queued);
+        startFilterRun(filter, "203.0.113.5", secondRan, queued);
+        awaitTrue("both requests to queue", () -> bulkhead.snapshot().waiting() == 2);
+        assertThat(bulkhead.snapshot().waitingClients())
+                .as("one request, one lane, whatever the depth").isEqualTo(1);
+
+        holder.release();
+        assertThat(queued.await(10, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(firstRan).isTrue();
+        assertThat(secondRan).isTrue();
+        RequestBulkhead.Snapshot drained = bulkhead.snapshot();
+        assertThat(drained.active()).isZero();
+        assertThat(drained.waiting()).isZero();
+        assertThat(drained.waitingClients()).isZero();
+        assertThat(drained.admittedTotal()).isEqualTo(3);
+        assertThat(drained.rejectedTotal()).isZero();
+
+        BulkheadProperties asyncProperties = properties(true, 1, 5_000L);
+        RequestBulkhead asyncBulkhead = new RequestBulkhead(asyncProperties);
+        RequestBulkheadFilter asyncFilter = filter(asyncBulkhead, asyncProperties, trusted);
+        AsyncMockRequest asyncRequest = new AsyncMockRequest(UTILS_PATH);
+        RecordingAsyncContext asyncContext = asyncRequest.asyncContext();
+
+        asyncFilter.doFilter(asyncRequest, new MockHttpServletResponse(),
+                (req, res) -> ((jakarta.servlet.http.HttpServletRequest) req).startAsync());
+        assertThat(asyncBulkhead.snapshot().active()).isEqualTo(1);
+
+        AtomicBoolean asyncQueuedRan = new AtomicBoolean();
+        CountDownLatch asyncQueued = new CountDownLatch(1);
+        startFilterRun(asyncFilter, "203.0.113.5", asyncQueuedRan, asyncQueued);
+        awaitTrue("the async waiter to queue", () -> asyncBulkhead.snapshot().waiting() == 1);
+
+        asyncContext.complete();
+        assertThat(asyncQueued.await(10, TimeUnit.SECONDS)).isTrue();
+        RequestBulkhead.Snapshot afterAsync = asyncBulkhead.snapshot();
+        assertThat(afterAsync.active()).isZero();
+        assertThat(afterAsync.admittedTotal()).isEqualTo(2);
+        assertThat(afterAsync.waitingClients()).isZero();
+
+        asyncContext.complete();
+        assertThat(asyncBulkhead.snapshot().admittedTotal()).as("one permit, one release").isEqualTo(2);
+        assertThat(asyncBulkhead.snapshot().active()).isZero();
+    }
+
+    private static void startFilterRun(RequestBulkheadFilter filter, String clientIp, AtomicBoolean ran,
+                                       CountDownLatch done) {
+        Thread thread = new Thread(() -> {
+            try {
+                filter.doFilter(forwardedFor(clientIp), new MockHttpServletResponse(),
+                        (req, res) -> ran.set(true));
+            } catch (Exception ex) {
+                throw new IllegalStateException("the filter run failed", ex);
+            } finally {
+                done.countDown();
+            }
+        }, "bulkhead-filter-run");
+        thread.start();
+    }
+
+    private static MockHttpServletRequest forwardedFor(String clientIp) {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", UTILS_PATH);
+        request.addHeader("X-Forwarded-For", clientIp);
+        return request;
+    }
+
+    @Test
+    @DisplayName("the status path stays exempt and a failing selector still fails open")
+    void statusPathIsExemptAndSelectorFailureFailsOpen() throws Exception {
+        RateLimitProperties trusted = rateLimit(true);
+        BulkheadProperties saturatedProperties = properties(true, 1, 0L);
+        RequestBulkhead saturated = new RequestBulkhead(saturatedProperties);
+        RequestBulkheadFilter saturatedFilter = filter(saturated, saturatedProperties, trusted);
+        RequestBulkhead.Permit only = saturated.tryAdmit("198.51.100.7").orElseThrow();
+
+        AtomicBoolean statusRan = new AtomicBoolean();
+        MockHttpServletResponse statusResponse = new MockHttpServletResponse();
+        saturatedFilter.doFilter(request("/api/v1/utils/bulkhead/status"), statusResponse,
+                (req, res) -> statusRan.set(true));
+
+        assertThat(statusRan)
+                .as("the exempt status call is never admitted, so it never queues or counts")
+                .isTrue();
+        assertThat(statusResponse.getStatus()).isEqualTo(200);
+        assertThat(saturated.snapshot().admittedTotal()).isEqualTo(1);
+        assertThat(saturated.snapshot().rejectedTotal()).isZero();
+        assertThat(saturated.snapshot().waiting()).isZero();
+        assertThat(saturated.snapshot().waitingClients())
+                .as("the status call never inserts a lane").isZero();
+        only.release();
+        assertThat(saturated.snapshot().active()).isZero();
+
+        BulkheadProperties explodingProperties = properties(true, 2, 0L);
+        RequestBulkhead exploding = new RequestBulkhead(explodingProperties) {
+            @Override
+            public Optional<RequestBulkhead.Permit> tryAdmit(String clientKey) {
+                throw new IllegalStateException("selector exploded");
+            }
+        };
+        RequestBulkheadFilter explodingFilter = filter(exploding, explodingProperties, trusted);
+        AtomicBoolean failOpenRan = new AtomicBoolean();
+        MockHttpServletResponse failOpenResponse = new MockHttpServletResponse();
+        explodingFilter.doFilter(forwarded(UTILS_PATH, "198.51.100.7"), failOpenResponse,
+                (req, res) -> failOpenRan.set(true));
+
+        assertThat(failOpenRan).as("a bulkhead failure must not fail the request").isTrue();
+        assertThat(failOpenResponse.getStatus()).isEqualTo(200);
+        assertThat(exploding.snapshot().admittedTotal()).isZero();
+        assertThat(exploding.snapshot().rejectedTotal()).isZero();
+        assertThat(exploding.snapshot().waitingClients()).isZero();
     }
 }
