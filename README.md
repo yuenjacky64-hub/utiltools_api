@@ -172,7 +172,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
 | `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col |
-| `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes |
+| `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes; the optional `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) selects the isolated circuit breaker machine and an absent, blank or malformed header uses the `default` machine (never a `400`), so one caller's `OPEN` machine fast-fails only that fingerprint |
 | `POST` | `/api/v1/utils/json/patch` | Apply an ordered RFC 6902-style patch atomically, with reverse-order rollback and audit |
 | `POST` | `/api/v1/utils/json/merge-patch` | Apply an RFC 7396 merge-patch document (`null` deletes, objects merge recursively, arrays/scalars replace) as a journalled `JSON_MERGE_PATCH` |
 | `POST` | `/api/v1/utils/json/to-ndjson` | Export a JSON array as NDJSON / JSON Lines: one compact value per line, `lineCount` and `sizeBytes`, journalled as `JSON_TO_NDJSON` |
@@ -1888,8 +1888,28 @@ all return **HTTP 400** `BAD_REQUEST` with the parser message; blank `csvContent
 
 #### I. Circuit breaker & probe lease recovery
 
-The JSONPath query path runs behind a single `CLOSED` / `OPEN` / `HALF_OPEN` circuit breaker, exposed
+The JSONPath query path runs behind a per-caller `CLOSED` / `OPEN` / `HALF_OPEN` circuit breaker, exposed
 read-only by `GET /api/v1/utils/resilience` and driven by hand with `POST /api/v1/utils/resilience/probe`.
+
+`POST /api/v1/utils/json/query` selects its machine from the optional `X-Client-Fingerprint` header
+(`[A-Za-z0-9_.:-]{1,64}`, caller-declared and not authenticated). An absent, blank or malformed header
+normalises to `default` — exactly like `/resilience/probe`, so a bad header is never a `400` — and the query
+then runs on that machine alone. Repeated failing or expensive JSONPath queries under one fingerprint trip only
+that fingerprint: its own calls get `503` `CIRCUIT_OPEN` while every other fingerprint and the `default`
+machine keep serving, which is the machine the operator reset and probe endpoints act on:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/json/query \
+  -H 'Content-Type: application/json' \
+  -H 'X-Client-Fingerprint: fp-a' \
+  -d '{"json": "{\"users\":[{\"name\":\"Alice\"}]}", "jsonPath": "$.users[*].name"}'
+```
+
+The fingerprint never travels in the body: `JsonQueryRequest` still accepts only `json`, `jsonPath` and
+`allowStaleFallback`. The effective normalised fingerprint is journalled with the `JSON_QUERY` /
+`JSON_QUERY_FALLBACK` entry (see the audit journal section), and a journalled `JSON_QUERY` replays through the
+query engine directly — an `OPEN` fingerprint at replay time cannot rewrite a `SUCCEEDED` entry to `FAILED`,
+and a replay moves no breaker counter and populates no fallback cache entry.
 
 ```json
 {
@@ -1961,7 +1981,9 @@ ignored — and the next admitted caller claims a fresh generation. The schedule
 
 #### J. Last-known-good fallback for circuit-broken JSON queries
 
-`POST /api/v1/utils/json/query` fails closed with `503` `CIRCUIT_OPEN` while the breaker is `OPEN`. A
+`POST /api/v1/utils/json/query` fails closed with `503` `CIRCUIT_OPEN` while the breaker is `OPEN`. The
+`OPEN` machine is the one selected by the request's `X-Client-Fingerprint` header (`default` when the header
+is absent, blank or malformed), so a fallback only ever fires for the caller whose own machine is open. A
 caller that would rather receive a clearly marked stale answer can opt in:
 
 ```bash
@@ -2012,6 +2034,7 @@ populated only when a cached result is served).
   `jsonPath` pair, so only a byte-identical request can read it. A different caller therefore sees
   another caller's *body* only when it submitted the identical deterministic query — but the cache
   is not caller-partitioned, so treat it as a shared, content-addressed cache, not a per-tenant one.
+  The `X-Client-Fingerprint` header selects the breaker machine only; it never enters the cache key.
 - **The fallback never touches the breaker.** Serving a stale answer makes no breaker call, changes
   no counter, does not extend or shorten the cooldown, and does not claim or release the `HALF_OPEN`
   probe lease — the `GET /api/v1/utils/resilience` snapshot is identical before and after, except for
@@ -2023,7 +2046,9 @@ populated only when a cached result is served).
   into an error and never masks the original `CIRCUIT_OPEN` exception.
 - **Non-replayable audit.** An opt-in call is journalled as `JSON_QUERY_FALLBACK`, which is
   non-deterministic: replaying it answers `409` `REPLAY_CONFLICT` (`NON_DETERMINISTIC`). A journalled
-  `JSON_QUERY` entry replays with the opt-in flag stripped, so a replay can never serve stale data.
+  `JSON_QUERY` entry replays with the opt-in flag stripped and through the query engine directly — never
+  through the live breaker — so a replay can never serve stale data, never moves a breaker counter and never
+  fails because the entry's fingerprint is `OPEN` at replay time.
 - **Bounded by count, not bytes.** The entry cap bounds the number of cached answers, not their size;
   size `fallback-cache-max-entries` against the largest result slices you query.
 - **In-process.** The cache dies with the JVM: no restart persistence, no cross-instance sharing.
@@ -4311,8 +4336,10 @@ available while suspended.
 ### Fingerprint reset endpoint (operator)
 
 The per-fingerprint JSONPath circuit breaker quarantines a caller after its consecutive-failure
-threshold and then refuses every request under that fingerprint until its 30-second cooldown
-expires. That cooldown is a built-in default (`CircuitBreakerConfig.defaults()`), not a configurable
+threshold and then refuses every request _under that fingerprint_ until its 30-second cooldown
+expires. `POST /api/v1/utils/json/query` joins that same machine map: the caller's
+`X-Client-Fingerprint` header selects the machine and an absent header uses `default`, so an operator
+reset or probe of `fp-a` acts on exactly the machine the live query route consults for `fp-a`. That cooldown is a built-in default (`CircuitBreakerConfig.defaults()`), not a configurable
 property — nothing in `application.properties` changes it. Once the root cause is repaired, an
 operator closes exactly one quarantined fingerprint without waiting out the cooldown or restarting
 the process:
@@ -4518,6 +4545,7 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 - **`JsonQueryCircuitOpenTest`**: End-to-end proof that an `OPEN` breaker maps to a `503` `CIRCUIT_OPEN` envelope on `/api/v1/utils/json/query`.
 - **`JsonQueryFallbackCacheTest`**: Clock-driven unit coverage of the last-known-good cache — key normalization and SHA-256 collision-free separation of `json`/`jsonPath` pairs, `remember`/`serve` round-trip, TTL expiry on a mutable `Clock`, oldest-first eviction under `max-entries`, the scheduled sweep, and the bounded hit/miss/expired/eviction counters.
 - **`JsonQueryStaleFallbackTest`**: Service-level fallback proof — a warmed cache plus an `OPEN` breaker returns the cached result with `staleFallback=true`, the original `cachedAt` and a correct `cacheAgeMillis` while breaker state, counters and `resetAt` stay byte-identical; a miss, an expired TTL entry, a different `jsonPath` and `allowStaleFallback=false` all still raise the original `CIRCUIT_OPEN`; a live failure keeps the previous cached value; a fallback is never re-inserted; and an opt-in call appends a non-deterministic `JSON_QUERY_FALLBACK` entry that is rejected for replay with `NON_DETERMINISTIC`.
+- **`JsonQueryFingerprintIsolationTest`**: MockMvc proof that `X-Client-Fingerprint` reaches the breaker — `fp-a` tripped `OPEN` returns `503` `CIRCUIT_OPEN` while the same body under `fp-b` still returns `200` and the `/resilience` snapshot shows `fp-a` quarantined with `fp-b` and `default` `CLOSED`; an operator reset of `fp-a` recovers only `fp-a` and leaves `fp-b` state, counters and probe lease byte-identical; the `JSON_QUERY` entry stores only the normalised fingerprint (`" fp-a "` -> `fp-a`, a malformed header -> `default`, at most 64 characters); `JsonQueryRequest` keeps exactly `json`/`jsonPath`/`allowStaleFallback`; the one-arg `JsonService.query(request)` still targets the default machine; and replaying a `SUCCEEDED` query returns `VERIFIED` while its fingerprint is `OPEN`, with no breaker counter and no fallback-cache entry touched.
 - **`UtiltoolsApiApplicationTests`**: Spring ApplicationContext loading verification.
 
 ---

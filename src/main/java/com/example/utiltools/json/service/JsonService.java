@@ -41,6 +41,7 @@ import com.example.utiltools.resilience.AuditTrail;
 import com.example.utiltools.resilience.CircuitBreaker;
 import com.example.utiltools.resilience.CircuitBreakerConfig;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
+import com.example.utiltools.resilience.Fingerprints;
 import com.fasterxml.jackson.core.JsonLocation;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.PrettyPrinter;
@@ -258,10 +259,26 @@ public class JsonService {
         }
     }
 
+    /** Queries through the {@link Fingerprints#DEFAULT default} breaker machine. */
     public JsonQueryResponse query(JsonQueryRequest request) {
+        return query(request, Fingerprints.DEFAULT);
+    }
+
+    /**
+     * Queries through the breaker machine of {@code fingerprint}: while that machine is
+     * {@code OPEN} only this caller's queries are fast-failed with {@code 503 CIRCUIT_OPEN}; every
+     * other fingerprint and the default machine keep serving.
+     *
+     * <p>The key is re-normalized here (idempotent on an already-normalized key) so a direct caller
+     * can never reach the breaker with a value the controller would have narrowed. The last-known-good
+     * cache stays content-addressed on {@code (json, jsonPath)}: the fingerprint never enters the
+     * cache key.</p>
+     */
+    public JsonQueryResponse query(JsonQueryRequest request, String fingerprint) {
+        String key = Fingerprints.normalize(fingerprint);
         JsonQueryResponse live;
         try {
-            live = circuitBreaker.execute(() -> queryInternal(request));
+            live = circuitBreaker.execute(key, () -> queryInternal(request));
         } catch (CircuitBreakerOpenException open) {
             if (request == null || !request.staleFallbackRequested()) {
                 throw open;
@@ -272,6 +289,16 @@ public class JsonService {
         }
         rememberQuietly(request, live);
         return live;
+    }
+
+    /**
+     * Replay entry point: runs a stored query directly through the query engine, never through the
+     * live {@link CircuitBreaker}. A fingerprint that is {@code OPEN} at replay time therefore cannot
+     * turn a previously {@code SUCCEEDED} entry into {@code FAILED}, and a replay moves no breaker
+     * counter, takes no probe lease and populates no fallback cache entry.
+     */
+    public JsonQueryResponse queryForReplay(JsonQueryRequest request) {
+        return queryInternal(request.liveOnly());
     }
 
     /**
