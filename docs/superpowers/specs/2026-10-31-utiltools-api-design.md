@@ -122,6 +122,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/maintenance/passes` → `MaintenancePassesResponse`, no journalled operation.
    - `POST /api/v1/utils/maintenance/passes/{pass}/reset` → `MaintenancePassesResponse.Row`, no journalled operation.
    - `POST /api/v1/utils/maintenance/passes/{pass}/detach` → `MaintenancePassesResponse.Row`, no journalled operation.
+   - A refused submission to the shared pool is journalled as `MAINTENANCE_SCHEDULER_REJECT` even though none of these routes submits work; see §4.4.
 
 10. **Contact Intake (`/api/v1/utils/contact/submissions`)**:
    - Idempotent submission intake with retry, redrive and quarantine release.
@@ -407,9 +408,12 @@ com.example.utiltools/
     ├── MaintenancePassGuard.java
     ├── MaintenancePassSuspensionResponse.java
     ├── MaintenancePassesResponse.java
+    ├── MaintenanceRejectionRecorder.java
+    ├── MaintenanceSchedulerRejectHandler.java
     ├── MaintenanceSchedulingConfig.java
     ├── MaintenanceSchedulingProperties.java
     ├── MaintenanceSuspensionResponse.java
+    ├── MaintenanceTaskRejection.java
     ├── MaintenanceTaskScheduler.java
     ├── PassDetachRequest.java
     ├── PassResetRequest.java
@@ -911,6 +915,12 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions/{id}/retry` |
 | `CONTACT_SUBMIT` | false | `POST /api/v1/utils/contact/submissions/{id}/redrive` |
 | `CONTACT_HEARTBEAT` | false | `POST /api/v1/utils/contact/submissions/{id}/heartbeat` |
+| `CRYPTO_HMAC_VERIFY` | true | `POST /api/v1/utils/crypto/hmac/verify` |
+| `CRYPTO_IDN` | true | `POST /api/v1/utils/crypto/idn` |
+| `CRYPTO_UUID_V5` | true | `POST /api/v1/utils/crypto/uuid/v5` |
+| `JSON_ESCAPE` | true | `POST /api/v1/utils/json/escape` |
+| `JSON_UNESCAPE` | true | `POST /api/v1/utils/json/unescape` |
+| `MAINTENANCE_SCHEDULER_REJECT` | false | defined, not routed — emitted by `MaintenanceSchedulerRejectHandler.rejectedExecution` on the submitting thread when the shared `MaintenanceTaskScheduler` pool refuses a task; no controller route submits to that pool today, and the caller still sees the refusal as `429 RESOURCE_EXHAUSTED` with the same `requestId` as the journal entry |
 
 ---
 
