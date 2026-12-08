@@ -57,6 +57,45 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p>Every timestamp comes from the injected {@link Clock} (INV-7), which keeps cooldown and probe
  * behaviour testable without sleeping.</p>
+ *
+ * <h2>Concurrency invariants</h2>
+ *
+ * <p>Five numbered invariants govern both operator gate maps and the attempt-slot budget. Gate state
+ * is published by reference replacement under the single {@link #gateLock} monitor, counters are
+ * {@link AtomicLong}s, and no second lock exists — so the ordering below is the whole contract.</p>
+ *
+ * <ul>
+ *   <li><strong>INV-GATE-1 (gate mutual exclusion, process-wide first).</strong> At most one
+ *       process-wide gate and, per pass, at most one per-pass gate exist; both maps are only ever
+ *       replaced by a fresh immutable map under {@code gateLock}. While the process-wide gate is
+ *       active it governs all eight passes: {@code suspend(pass, reason)} and a per-pass
+ *       {@code resume} with no local gate refuse with
+ *       {@link PassSuspensionConflictException.Kind#PROCESS_WIDE_GATE_ACTIVE}, reported <em>before</em>
+ *       any per-pass check. The asymmetry is deliberate: releasing an <em>already registered</em>
+ *       per-pass gate is still allowed while the global gate is up, so a pass can never be stranded
+ *       once the global gate is released.</li>
+ *   <li><strong>INV-GATE-2 (no silent gate replacement).</strong> A gate is only ever installed where
+ *       none exists and only ever removed by echoing its exact {@code suspensionId}. A second
+ *       process-wide {@code suspend} refuses with {@code ALREADY_SUSPENDED}, a second per-pass one
+ *       with {@code PASS_ALREADY_SUSPENDED}, and a foreign or stale token refuses with
+ *       {@code TOKEN_MISMATCH} — the newer gate stays in place and no id is reissued.</li>
+ *   <li><strong>INV-GATE-3 (validation precedes conflict).</strong> {@code reason} is validated
+ *       before the gate monitor is entered and before any attempt-slot check, so a blank, oversized
+ *       or non-printable reason raises {@link IllegalArgumentException} even when a conflict
+ *       ({@code PROCESS_WIDE_GATE_ACTIVE}, {@code NO_ABANDONED_ATTEMPT}, …) also applies.</li>
+ *   <li><strong>INV-GATE-4 (attempt-slot release, exactly once).</strong> One slot unit is taken
+ *       before an attempt is admitted ({@link #liveAttemptThreads()} never exceeds
+ *       {@value #MAX_ATTEMPT_THREADS}); each unit is released exactly once — by the attempt thread as
+ *       it dies, by the tick that never handed the slot over, or by {@link #detachAbandoned} — and
+ *       the counter never goes below zero. A detached thread's later exit therefore drifts
+ *       nothing.</li>
+ *   <li><strong>INV-GATE-5 (dead-slot recovery).</strong> {@link #reset} refuses with
+ *       {@code ATTEMPT_ALIVE} whenever the abandoned slot is non-null, alive or not, and
+ *       {@link #detachAbandoned} refuses with {@code NO_ABANDONED_ATTEMPT} once that attempt has
+ *       exited. A dead slot is therefore cleared only by the next tick's compare-and-clear: operators
+ *       recover it by waiting one tick, never by detaching. Allowing detach to free a dead slot would
+ *       double-release the unit the tick already reclaimed.</li>
+ * </ul>
  */
 public final class MaintenancePassGuard {
 
@@ -321,6 +360,11 @@ public final class MaintenancePassGuard {
      * other precondition is the breaker's ({@link CircuitBreaker#reset}); a refusal therefore never
      * moves state, a counter, a timestamp or an audit row.</p>
      *
+     * <p><strong>INV-GATE-5.</strong> The abandoned slot is checked unconditionally: a slot whose
+     * attempt has already exited is still a dead slot and still refuses {@code ATTEMPT_ALIVE}, because
+     * only the next tick's compare-and-clear may reclaim that unit. Operators recover a dead slot by
+     * waiting one tick — never by detaching it, which refuses {@code NO_ABANDONED_ATTEMPT}.</p>
+     *
      * @throws PassResetConflictException when the reset is refused; nothing has been mutated
      */
     public PassSnapshot reset(MaintenancePass pass, CircuitState expectedState,
@@ -350,6 +394,13 @@ public final class MaintenancePassGuard {
      * the probe deadline, every failure counter and the guard's audit trail are untouched, so the
      * operator's audited step stays the following {@link #reset} ({@code OPERATOR_RESET}). The
      * {@code reason} is validated but never stored or echoed.</p>
+     *
+     * <p><strong>INV-GATE-3</strong> validates {@code reason} before the slot is even read, so a blank
+     * reason is an {@link IllegalArgumentException} even when there is nothing to detach.
+     * <strong>INV-GATE-4</strong> releases the slot unit exactly once: the compare-and-clear is the
+     * single winner, so a replayed token cannot double-release and the detached thread's own late exit
+     * drifts nothing. <strong>INV-GATE-5</strong> refuses a dead slot with
+     * {@code NO_ABANDONED_ATTEMPT}.</p>
      *
      * @throws PassResetConflictException when there is no live abandoned attempt
      *         ({@code NO_ABANDONED_ATTEMPT}) or the token does not match
@@ -420,6 +471,10 @@ public final class MaintenancePassGuard {
      * <p>In-flight work is untouched — no attempt is signalled, interrupted or joined. The call
      * writes only the gate; the breaker, the counters and the audit trail are unchanged.</p>
      *
+     * <p><strong>INV-GATE-1</strong> makes this the single process-wide gate that governs all eight
+     * passes; <strong>INV-GATE-2</strong> forbids replacing it ({@code ALREADY_SUSPENDED}) and
+     * <strong>INV-GATE-3</strong> validates {@code reason} before {@code gateLock} is entered.</p>
+     *
      * @throws PassSuspensionConflictException when a gate is already active; nothing has been written
      * @throws IllegalArgumentException when {@code reason} is blank or longer than
      *         {@value #MAX_REASON_LENGTH} characters (defensive; the route validates first)
@@ -448,6 +503,10 @@ public final class MaintenancePassGuard {
      * <p>The success path writes only {@code suspension = null} — no breaker call, no reset, no
      * counter, no audit row — so a pass that was {@code OPEN} before the suspension is still
      * {@code OPEN} with the same {@code consecutiveFailures} and probe timing afterwards.</p>
+     *
+     * <p><strong>INV-GATE-2:</strong> only the exact active {@code suspensionId} releases the gate; a
+     * stale token is {@code TOKEN_MISMATCH} and no id is ever reissued. Per-pass gates are untouched —
+     * they are released only through {@link #resume(MaintenancePass, String)} (INV-GATE-1).</p>
      *
      * @throws PassSuspensionConflictException when no gate is active or the token does not match
      *         exactly; the gate and every pass row are left byte-identical
@@ -488,6 +547,11 @@ public final class MaintenancePassGuard {
      * <p>Only the named pass's map entry is written. The process-wide gate stays exactly as it was
      * (and, while it is active, it governs every pass and this call is refused), the breaker, every
      * counter of every pass and the audit trail are untouched.</p>
+     *
+     * <p><strong>INV-GATE-3</strong> validates {@code reason} first, then <strong>INV-GATE-1</strong>
+     * reports the process-wide gate, then the attempt slot is checked and only then the local gate
+     * ({@code PROCESS_WIDE_GATE_ACTIVE} → {@code PASS_ATTEMPT_ALIVE} → {@code PASS_ALREADY_SUSPENDED};
+     * INV-GATE-2). A refused move writes nothing at all.</p>
      *
      * @throws PassSuspensionConflictException when the process-wide gate is active
      *         ({@code PROCESS_WIDE_GATE_ACTIVE}), the pass still has a live abandoned attempt
@@ -531,6 +595,12 @@ public final class MaintenancePassGuard {
      * no cooldown move, no probe-lease release, no counter, no audit row — so a pass that was
      * {@code OPEN} before the suspension is still {@code OPEN} with the same
      * {@code consecutiveFailures} and probe timing afterwards.</p>
+     *
+     * <p><strong>INV-GATE-1 asymmetry:</strong> an already registered per-pass gate can be released
+     * while the process-wide gate is up — otherwise a pass would be stranded after the global gate is
+     * released. The global gate is reported ({@code PROCESS_WIDE_GATE_ACTIVE}) only when there is no
+     * local gate to release; <strong>INV-GATE-2</strong> then requires the exact
+     * {@code suspensionId} ({@code TOKEN_MISMATCH} otherwise).</p>
      *
      * @throws PassSuspensionConflictException when no per-pass gate is registered for the pass
      *         ({@code PROCESS_WIDE_GATE_ACTIVE} while the global gate is up, otherwise

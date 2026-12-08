@@ -34,6 +34,23 @@ public final class MaintenanceSchedulerRejectHandler implements RejectedExecutio
         this.recorder = recorder == null ? MaintenanceRejectionRecorder.NO_OP : recorder;
     }
 
+    /**
+     * Records one refusal and then lets the pool's own abort policy throw.
+     *
+     * <p><strong>INV-POOL-4 (the handler never throws its own exception).</strong> Everything this
+     * method does before the abort-policy delegation is best-effort: the counter increment and the
+     * recorder call sit inside a {@code catch (Throwable)} that swallows their failure, so no
+     * bookkeeping exception can replace, add to, or suppress the caller's refusal. Whatever the
+     * journal does, the caller sees exactly the
+     * {@link java.util.concurrent.RejectedExecutionException} the pool would have raised without a
+     * handler, and {@link #rejectionCount()} — incremented <em>before</em> the write — remains the
+     * independent witness that the refusal was counted. The corresponding pool-side statement lives
+     * on {@link MaintenanceTaskScheduler}.</p>
+     *
+     * @param task the task the pool refused to accept
+     * @param executor the pool that refused it; read only for the journalled scalars
+     * @throws java.util.concurrent.RejectedExecutionException always, from the abort policy
+     */
     @Override
     public void rejectedExecution(Runnable task, ThreadPoolExecutor executor) {
         try {
