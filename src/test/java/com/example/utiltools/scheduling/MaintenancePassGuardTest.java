@@ -32,6 +32,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 final class MaintenancePassGuardTest {
 
     private static final MaintenancePass PASS = MaintenancePass.AUDIT_JOURNAL_REAP;
+    private static final MaintenancePass OTHER = MaintenancePass.JOBS_EVICT_EXPIRED_JOBS;
     private static final Instant START = Instant.parse("2026-01-01T00:00:00Z");
     private static final long COOLDOWN_MS = 60_000L;
 
@@ -394,6 +395,171 @@ final class MaintenancePassGuardTest {
                 throw new IllegalStateException("pass " + pass + " failed");
             })).isInstanceOf(IllegalStateException.class);
         }
+    }
+
+    @Test
+    @DisplayName("DOD-05: one pass can be suspended on its own without touching any other pass")
+    void shouldSuspendOnePassWithoutTouchingOtherPassesOrTheProcessWideGate() {
+        AtomicInteger suspendedBody = new AtomicInteger();
+        AtomicInteger otherBody = new AtomicInteger();
+        MaintenancePassGuard.PassSnapshot otherBefore = row(OTHER);
+
+        MaintenancePassGuard.PassSuspensionSnapshot gate =
+                guard.suspend(PASS, "incident: reaper runaway");
+
+        assertThat(gate.pass()).isEqualTo(PASS);
+        assertThat(gate.suspended()).isTrue();
+        assertThat(gate.suspensionId()).isNotBlank();
+        assertThat(gate.suspendedAt()).isEqualTo(START);
+        assertThat(gate.reason()).isEqualTo("incident: reaper runaway");
+        assertThat(guard.passSuspension(PASS)).isEqualTo(gate);
+        assertThat(guard.suspension().suspended())
+                .as("the process-wide gate is a separate machine and stays open")
+                .isFalse();
+        assertThat(row(OTHER))
+                .as("a per-pass suspend writes exactly one map entry")
+                .isEqualTo(otherBefore);
+
+        guard.run(PASS, suspendedBody::incrementAndGet);
+        guard.run(OTHER, otherBody::incrementAndGet);
+        assertThat(suspendedBody.get()).isZero();
+        assertThat(otherBody.get())
+                .as("the sibling pass keeps executing normally")
+                .isEqualTo(1);
+
+        MaintenancePassGuard.PassSnapshot suspendedRow = row(PASS);
+        assertThat(suspendedRow.lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SUSPENDED);
+        assertThat(suspendedRow.passSuspended()).isTrue();
+        assertThat(suspendedRow.passSuspensionId()).isEqualTo(gate.suspensionId());
+        assertThat(suspendedRow.passSuspendedAt()).isEqualTo(START);
+        assertThat(suspendedRow.passSuspensionReason()).isEqualTo("incident: reaper runaway");
+        assertThat(suspendedRow.passSuspendedTicks()).isEqualTo(1);
+        assertThat(suspendedRow.lastPassSuspendedAt()).isEqualTo(START);
+        // per-pass refusal moves neither the process-wide counter nor the circuit
+        assertThat(suspendedRow.suspended()).isZero();
+        assertThat(suspendedRow.state()).isEqualTo(CircuitState.CLOSED);
+        assertThat(suspendedRow.consecutiveFailures()).isZero();
+        assertThat(suspendedRow.failed()).isZero();
+        assertThat(suspendedRow.skipped()).isZero();
+
+        MaintenancePassGuard.PassSnapshot otherRow = row(OTHER);
+        assertThat(otherRow.succeeded()).isEqualTo(1);
+        assertThat(otherRow.passSuspended()).isFalse();
+        assertThat(otherRow.passSuspensionId()).isNull();
+        assertThat(otherRow.passSuspendedTicks()).isZero();
+        assertThat(otherRow.lastPassSuspendedAt()).isNull();
+
+        // the process-wide gate still works while a per-pass gate is active
+        MaintenancePassGuard.SuspensionSnapshot global = guard.suspend("deploy: rolling restart");
+        assertThat(global.suspended()).isTrue();
+        clock.advanceMillis(1_000L);
+        guard.run(PASS, suspendedBody::incrementAndGet);
+        guard.run(OTHER, otherBody::incrementAndGet);
+        assertThat(suspendedBody.get()).isZero();
+        assertThat(otherBody.get())
+                .as("the process-wide gate governs every pass, including the suspended one")
+                .isEqualTo(1);
+        assertThat(row(PASS).passSuspendedTicks()).isEqualTo(1);
+        assertThat(row(PASS).suspended()).isEqualTo(1);
+        assertThat(row(OTHER).suspended()).isEqualTo(1);
+        guard.resume(global.suspensionId());
+
+        clock.advanceMillis(1_000L);
+        guard.run(PASS, suspendedBody::incrementAndGet);
+        assertThat(suspendedBody.get()).isZero();
+        assertThat(row(PASS).passSuspendedTicks()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("DOD-06: the exact per-pass token resumes that pass and nothing else")
+    void shouldResumeOnlyTheNamedPassWithItsExactToken() {
+        MaintenancePassGuard.PassSuspensionSnapshot gate = guard.suspend(PASS, "incident");
+        guard.suspend(OTHER, "sibling incident");
+        AtomicInteger touched = new AtomicInteger();
+        guard.run(PASS, touched::incrementAndGet);
+        guard.run(OTHER, touched::incrementAndGet);
+        MaintenancePassGuard.PassSnapshot otherBefore = row(OTHER);
+        int auditBefore = guard.auditSize();
+
+        MaintenancePassGuard.PassSuspensionSnapshot released =
+                guard.resume(PASS, gate.suspensionId());
+
+        assertThat(released.pass()).isEqualTo(PASS);
+        assertThat(released.suspended()).isFalse();
+        assertThat(released.suspensionId())
+                .as("the released interval is echoed back")
+                .isEqualTo(gate.suspensionId());
+        assertThat(released.suspendedAt()).isEqualTo(START);
+        assertThat(released.reason()).isEqualTo("incident");
+        assertThat(guard.passSuspension(PASS).suspended()).isFalse();
+        assertThat(guard.passSuspension(PASS).suspensionId()).isNull();
+        assertThat(guard.suspension().suspended()).isFalse();
+
+        MaintenancePassGuard.PassSnapshot resumedRow = row(PASS);
+        assertThat(resumedRow.passSuspended()).isFalse();
+        assertThat(resumedRow.passSuspensionId()).isNull();
+        assertThat(resumedRow.passSuspendedAt()).isNull();
+        assertThat(resumedRow.passSuspensionReason()).isNull();
+        assertThat(resumedRow.passSuspendedTicks())
+                .as("resume resets no counter, it only reopens the gate")
+                .isEqualTo(1);
+        assertThat(resumedRow.lastPassSuspendedAt()).isEqualTo(START);
+        assertThat(resumedRow.state()).isEqualTo(CircuitState.CLOSED);
+        assertThat(resumedRow.consecutiveFailures()).isZero();
+        assertThat(resumedRow.suspended()).isZero();
+        assertThat(guard.auditSize())
+                .as("gates never write to the guard's bounded AuditTrail")
+                .isEqualTo(auditBefore);
+
+        MaintenancePassGuard.PassSnapshot otherRow = row(OTHER);
+        assertThat(otherRow.passSuspended())
+                .as("the sibling pass keeps its own gate")
+                .isTrue();
+        assertThat(otherRow.passSuspensionReason()).isEqualTo("sibling incident");
+        assertThat(otherRow.passSuspendedTicks()).isEqualTo(otherBefore.passSuspendedTicks());
+        assertThat(guard.passSuspension(OTHER).suspended()).isTrue();
+
+        clock.advanceMillis(1_000L);
+        guard.run(PASS, touched::incrementAndGet);
+        guard.run(OTHER, touched::incrementAndGet);
+        assertThat(touched.get())
+                .as("only the resumed pass executes again")
+                .isEqualTo(1);
+        assertThat(row(PASS).succeeded()).isEqualTo(1);
+        assertThat(row(PASS).lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SUCCEEDED);
+        assertThat(row(OTHER).passSuspendedTicks()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("DOD-07: a stale or blank per-pass token is a conflict that changes nothing")
+    void shouldRefuseBlankOrStalePerPassTokenWithoutMutatingState() {
+        MaintenancePassGuard.PassSuspensionSnapshot gate = guard.suspend(PASS, "incident");
+        java.util.List<MaintenancePassGuard.PassSnapshot> before = guard.snapshot();
+        int auditBefore = guard.auditSize();
+
+        for (String token : new String[] {"stale-token", "",
+                gate.suspensionId().toUpperCase(java.util.Locale.ROOT),
+                " " + gate.suspensionId()}) {
+            assertThatThrownBy(() -> guard.resume(PASS, token))
+                    .as("token [%s] is not the active per-pass token", token)
+                    .isInstanceOf(PassSuspensionConflictException.class)
+                    .satisfies(thrown -> assertThat(
+                            ((PassSuspensionConflictException) thrown).kind())
+                            .isEqualTo(PassSuspensionConflictException.Kind.TOKEN_MISMATCH));
+        }
+        // a pass with no gate of its own reports NOT_SUSPENDED, never the sibling's token
+        assertThatThrownBy(() -> guard.resume(OTHER, gate.suspensionId()))
+                .isInstanceOf(PassSuspensionConflictException.class)
+                .satisfies(thrown -> assertThat(
+                        ((PassSuspensionConflictException) thrown).kind())
+                        .isEqualTo(PassSuspensionConflictException.Kind.NOT_SUSPENDED));
+
+        assertThat(guard.passSuspension(PASS)).isEqualTo(gate);
+        assertThat(guard.suspension().suspended()).isFalse();
+        assertThat(guard.snapshot())
+                .as("every pass row is byte-identical after each refusal")
+                .isEqualTo(before);
+        assertThat(guard.auditSize()).isEqualTo(auditBefore);
     }
 
     private MaintenancePassGuard.PassSnapshot row(MaintenancePass pass) {
