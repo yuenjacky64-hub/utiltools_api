@@ -248,6 +248,32 @@ class TextControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/text/stats - text at the 1,000,000-character bound returns 200 and over it returns 400 VALIDATION_ERROR")
+    void shouldRejectOversizedStatsText() throws Exception {
+        String atBound = objectMapper.writeValueAsString(
+                java.util.Map.of("text", "a".repeat(TextService.MAX_TEXT_CHARS)));
+        String overBound = objectMapper.writeValueAsString(
+                java.util.Map.of("text", "a".repeat(TextService.MAX_TEXT_CHARS + 1)));
+
+        mockMvc.perform(post("/api/v1/utils/text/stats")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(atBound))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.characters").value(TextService.MAX_TEXT_CHARS))
+                .andExpect(jsonPath("$.data.words").value(1))
+                .andExpect(jsonPath("$.data.lines").value(1));
+
+        mockMvc.perform(post("/api/v1/utils/text/stats")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(overBound))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 characters")));
+    }
+
+    @Test
     @DisplayName("a transform call is journalled as TEXT_TRANSFORM and replays as VERIFIED")
     void shouldJournalAndReplayTextTransform() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/transform")
@@ -600,6 +626,31 @@ class TextControllerTest {
                 .andExpect(jsonPath("$.data.result").value("<p> & 'q' A"))
                 .andExpect(jsonPath("$.data.changed").value(true))
                 .andExpect(jsonPath("$.data.length").value(11));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/html-entities - text at the 1,000,000-character bound returns 200 and over it returns 400 VALIDATION_ERROR")
+    void shouldRejectOversizedHtmlEntitiesText() throws Exception {
+        String atBound = objectMapper.writeValueAsString(java.util.Map.of(
+                "action", "ENCODE", "text", "a".repeat(TextService.MAX_TEXT_CHARS)));
+        String overBound = objectMapper.writeValueAsString(java.util.Map.of(
+                "action", "ENCODE", "text", "a".repeat(TextService.MAX_TEXT_CHARS + 1)));
+
+        mockMvc.perform(post("/api/v1/utils/text/html-entities")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(atBound))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.changed").value(false))
+                .andExpect(jsonPath("$.data.length").value(TextService.MAX_TEXT_CHARS));
+
+        mockMvc.perform(post("/api/v1/utils/text/html-entities")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(overBound))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("text must be at most 1000000 characters")));
     }
 
     @Test

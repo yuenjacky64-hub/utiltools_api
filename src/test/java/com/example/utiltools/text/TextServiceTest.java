@@ -242,6 +242,38 @@ class TextServiceTest {
     }
 
     @Test
+    @DisplayName("stats - text at the 1,000,000-character bound is accepted")
+    void shouldAcceptStatsTextAtExactlyOneMillionCharacters() {
+        TextStatsResponse response = service.stats(new TextStatsRequest("a".repeat(TextService.MAX_TEXT_CHARS)));
+
+        assertThat(response.characters()).isEqualTo(TextService.MAX_TEXT_CHARS);
+        assertThat(response.charactersNoWhitespace()).isEqualTo(TextService.MAX_TEXT_CHARS);
+        assertThat(response.words()).isEqualTo(1);
+        assertThat(response.lines()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("stats - text over the 1,000,000-character bound is rejected before tokenizing")
+    void shouldRejectStatsTextOverOneMillionCharacters() {
+        String oversized = "a".repeat(TextService.MAX_TEXT_CHARS + 1);
+
+        assertThatThrownBy(() -> service.stats(new TextStatsRequest(oversized)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must be at most 1000000 characters");
+
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            assertThat(validator.validate(new TextStatsRequest(oversized)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("text must be at most 1000000 characters");
+
+            assertThat(validator.validate(new TextStatsRequest("a".repeat(TextService.MAX_TEXT_CHARS))))
+                    .isEmpty();
+        }
+    }
+
+    @Test
     @DisplayName("blank text is rejected by the request contract")
     void shouldRejectBlankText() {
         try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
@@ -588,6 +620,42 @@ class TextServiceTest {
 
         assertThat(service.htmlEntities(new TextHtmlEntitiesRequest("ENCODE", "&".repeat(200_000))).length())
                 .isEqualTo(1_000_000);
+    }
+
+    @Test
+    @DisplayName("html-entities - text at the 1,000,000-character bound is accepted")
+    void shouldAcceptHtmlEntitiesTextAtExactlyOneMillionCharacters() {
+        TextHtmlEntitiesResponse response = service.htmlEntities(
+                new TextHtmlEntitiesRequest("ENCODE", "a".repeat(TextService.MAX_TEXT_CHARS)));
+
+        assertThat(response.length()).isEqualTo(TextService.MAX_TEXT_CHARS);
+        assertThat(response.changed()).isFalse();
+        assertThat(response.result()).hasSize(TextService.MAX_TEXT_CHARS);
+    }
+
+    @Test
+    @DisplayName("html-entities - text over the 1,000,000-character bound is rejected before any work")
+    void shouldRejectHtmlEntitiesTextOverOneMillionCharacters() {
+        String oversized = "a".repeat(TextService.MAX_TEXT_CHARS + 1);
+
+        assertThatThrownBy(() -> service.htmlEntities(new TextHtmlEntitiesRequest("ENCODE", oversized)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must be at most 1000000 characters");
+
+        assertThatThrownBy(() -> service.htmlEntities(new TextHtmlEntitiesRequest("DECODE", oversized)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("text must be at most 1000000 characters");
+
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            assertThat(validator.validate(new TextHtmlEntitiesRequest("ENCODE", oversized)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("text must be at most 1000000 characters");
+
+            assertThat(validator.validate(
+                    new TextHtmlEntitiesRequest("ENCODE", "a".repeat(TextService.MAX_TEXT_CHARS)))).isEmpty();
+        }
     }
 
     @Test
