@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import com.example.utiltools.common.ApiResponse;
+import com.example.utiltools.ratelimit.ClientKeyResolver;
+import com.example.utiltools.ratelimit.RateLimitProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import jakarta.servlet.AsyncContext;
@@ -32,6 +34,11 @@ import org.springframework.web.filter.OncePerRequestFilter;
  * released in a {@code finally} block, but when the chain returns with
  * {@link HttpServletRequest#isAsyncStarted()} the permit is handed to an {@link AsyncListener} and
  * released only when that {@link AsyncContext} completes, errors or times out.</p>
+ *
+ * <p>The client identity is resolved <em>once</em> per request through
+ * {@link ClientKeyResolver#resolve} with the rate limiter's own {@link RateLimitProperties}, so a
+ * request is admitted, limited and (when saturated) refused under the same key, and the bulkhead can
+ * never trust a {@code X-Forwarded-For} header the rate limiter does not trust.</p>
  */
 public class RequestBulkheadFilter extends OncePerRequestFilter {
 
@@ -45,12 +52,15 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
 
     private final RequestBulkhead bulkhead;
     private final BulkheadProperties properties;
+    private final RateLimitProperties rateLimitProperties;
     private final ObjectMapper objectMapper;
 
     public RequestBulkheadFilter(RequestBulkhead bulkhead, BulkheadProperties properties,
+                                 RateLimitProperties rateLimitProperties,
                                  ObjectMapper objectMapper) {
         this.bulkhead = bulkhead;
         this.properties = properties;
+        this.rateLimitProperties = rateLimitProperties;
         this.objectMapper = objectMapper;
     }
 
@@ -78,7 +88,12 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
 
         Optional<RequestBulkhead.Permit> admitted;
         try {
-            admitted = bulkhead.tryAdmit();
+            // Resolved once, before admission: the same identity the rate limiter used for this
+            // request. Resolution lives INSIDE the guard on purpose, exactly like
+            // RateLimitFilter's own resolve, so a throwing resolver fails open instead of turning
+            // every /api/v1/utils/* request into a 500.
+            String clientKey = ClientKeyResolver.resolve(request, rateLimitProperties);
+            admitted = bulkhead.tryAdmit(clientKey);
         } catch (RuntimeException ex) {
             // Totality: a broken bulkhead must never take the utility endpoints down.
             log.warn("request bulkhead failed, failing open: {}", ex.toString());
