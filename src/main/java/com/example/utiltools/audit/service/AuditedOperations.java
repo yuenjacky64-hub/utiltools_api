@@ -44,6 +44,8 @@ import com.example.utiltools.datetime.dto.DateTimeCronResponse;
 import com.example.utiltools.datetime.dto.DateTimeDiffRequest;
 import com.example.utiltools.datetime.dto.DateTimeDiffResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
@@ -184,6 +186,10 @@ public class AuditedOperations {
 
     public DateTimeCronResponse cronNext(DateTimeCronRequest request) {
         return record(OperationType.DATETIME_CRON_NEXT, request, () -> dateTimeService.cronNext(request));
+    }
+
+    public DateTimeParseResponse parseDateTime(DateTimeParseRequest request) {
+        return record(OperationType.DATETIME_PARSE, request, () -> dateTimeService.parseDateTime(request));
     }
 
     public DateTimeDurationResponse duration(DateTimeDurationRequest request) {
@@ -406,6 +412,7 @@ public class AuditedOperations {
             case DATETIME_RANGE -> dateTimeService.range((DateTimeRangeRequest) request);
             case DATETIME_OVERLAP -> dateTimeService.overlap((DateTimeOverlapRequest) request);
             case DATETIME_CRON_NEXT -> dateTimeService.cronNext((DateTimeCronRequest) request);
+            case DATETIME_PARSE -> dateTimeService.parseDateTime((DateTimeParseRequest) request);
             case DATETIME_CURRENT -> dateTimeService.getCurrentTime(timeZoneOf(request));
             case CRYPTO_HASH -> cryptoService.hash((HashRequest) request);
             case CRYPTO_HMAC_VERIFY -> cryptoService.hmacVerify((HmacVerifyRequest) request);
