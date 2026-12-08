@@ -28,6 +28,48 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
  * {@code MAINTENANCE_SCHEDULER_REJECT} <em>and</em> still thrown to the caller. The pool itself is
  * unchanged — same size, same queue, same naming, same shutdown — and the handler can only ever
  * record, never admit or drop a task.</p>
+ *
+ * <h2>Concurrency invariants</h2>
+ *
+ * <p>Four numbered invariants hold for every state this pool can reach. They are stated in their
+ * <em>enforceable</em> form: the unbounded {@code DelayedWorkQueue} legitimately holds more pending
+ * delayed tasks than there are lanes, so a literal {@code activeCount + queueDepth +
+ * completedTaskCount <= poolSize} bound is falsifiable by any burst of delayed submissions and is
+ * not the contract. INV-POOL-1 (the lane budget) and INV-POOL-2 (counter conservation) are the two
+ * provable halves of that bound.</p>
+ *
+ * <ul>
+ *   <li><strong>INV-POOL-1 (lane budget).</strong> At most {@code poolSize()} tasks run
+ *       concurrently: for every observation {@code activeCount() <= poolSize()}. Lanes are only
+ *       added by {@code initialize()} from {@code utiltools.scheduling.pool-size}
+ *       ({@code 1..64}) and never grow at runtime, because the class exposes no scheduling or
+ *       cancellation surface of its own.</li>
+ *   <li><strong>INV-POOL-2 (counter conservation).</strong> For any instant and any number
+ *       {@code n} of submissions made so far, {@code activeCount() + queueDepth() +
+ *       completedTaskCount() <= n}. A task is counted in exactly one of the three buckets, and a
+ *       <em>refused</em> submission is counted in none of them, so refusals can never make the sum
+ *       exceed the number of admitted tasks. Once every admitted task has returned the three
+ *       counters account for all of them.</li>
+ *   <li><strong>INV-POOL-3 (no silent refusal).</strong> The pool has exactly one refusal cause —
+ *       the executor no longer accepts work (shutdown; the unbounded queue cannot overflow). Every
+ *       such refusal is journalled exactly once as
+ *       {@link com.example.utiltools.audit.model.OperationType#MAINTENANCE_SCHEDULER_REJECT} and
+ *       {@link #rejectionCount()} increases by exactly one, while the caller still observes a
+ *       {@link java.util.concurrent.RejectedExecutionException} — surfaced by
+ *       {@code GlobalExceptionHandler} as {@code 429 RESOURCE_EXHAUSTED} carrying the same
+ *       {@code requestId} as the journalled entry. Refusal is a capacity answer, never a silent
+ *       drop and never a server fault.</li>
+ *   <li><strong>INV-POOL-4 (the handler never throws its own exception).</strong>
+ *       {@code MaintenanceSchedulerRejectHandler.rejectedExecution} swallows every {@link Throwable}
+ *       raised by its counter or recorder, so bookkeeping can never replace, add to, or suppress the
+ *       caller's rejection. The only exception a caller can see from a refused submission is the
+ *       abort-policy {@link java.util.concurrent.RejectedExecutionException} the pool itself would
+ *       have raised; a failing journal is invisible to the caller and leaves
+ *       {@link #rejectionCount()} as the independent witness of the refusal.</li>
+ * </ul>
+ *
+ * <p>INV-POOL-4 is owned by the declaring class and restated here for the caller's sake; see
+ * {@link MaintenanceSchedulerRejectHandler#rejectedExecution(Runnable, java.util.concurrent.ThreadPoolExecutor)}.</p>
  */
 public class MaintenanceTaskScheduler extends ThreadPoolTaskScheduler {
 
