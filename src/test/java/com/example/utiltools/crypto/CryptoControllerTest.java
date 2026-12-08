@@ -32,8 +32,11 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -91,6 +94,106 @@ class CryptoControllerTest {
                 .andExpect(jsonPath("$.data.algorithm").value("SHA-256"))
                 .andExpect(jsonPath("$.data.digest").value("a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e"))
                 .andExpect(jsonPath("$.data.isHmac").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hash - should bound content at 8192 characters")
+    void shouldBoundHashContent() throws Exception {
+        String atCap = "a".repeat(8192);
+        String overCap = "a".repeat(8193);
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", overCap))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details")
+                        .value(org.hamcrest.Matchers.hasItem("content must be at most 8192 characters")));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", atCap))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("SHA-256"))
+                .andExpect(jsonPath("$.data.isHmac").value(false))
+                .andExpect(jsonPath("$.data.digest").value(sha256Hex(atCap)));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hash - should bound secretKey at 8192 characters")
+    void shouldBoundHashSecretKey() throws Exception {
+        String atCap = "k".repeat(8192);
+        String overCap = "k".repeat(8193);
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", "abc", "secretKey", overCap))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details")
+                        .value(org.hamcrest.Matchers.hasItem("secretKey must be at most 8192 characters")));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", "abc", "secretKey", atCap))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("HmacSHA256"))
+                .andExpect(jsonPath("$.data.isHmac").value(true));
+
+        // An omitted secretKey still selects the plain digest.
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", "abc"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.isHmac").value(false));
+
+        // A blank secretKey still selects the plain digest.
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", "abc", "secretKey", "   "))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.isHmac").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hash - should not journal over-cap hash requests")
+    void shouldNotJournalOverCapHashRequests() throws Exception {
+        int before = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HASH)
+                .count();
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", "a".repeat(8193)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("algorithm", "SHA-256", "content", "abc", "secretKey", "k".repeat(8193)))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        int after = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_HASH)
+                .count();
+        assertThat(after).isEqualTo(before);
+    }
+
+    private static String sha256Hex(String value) throws Exception {
+        return HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
     }
 
     @Test
