@@ -22,6 +22,8 @@ import com.example.utiltools.json.dto.JsonPatchRequest;
 import com.example.utiltools.json.dto.JsonPointerRequest;
 import com.example.utiltools.json.dto.JsonPointerResponse;
 import com.example.utiltools.json.dto.JsonQueryRequest;
+import com.example.utiltools.json.dto.JsonSummaryRequest;
+import com.example.utiltools.json.dto.JsonSummaryResponse;
 import com.example.utiltools.json.dto.JsonQueryResponse;
 import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
@@ -1825,6 +1827,121 @@ class JsonServiceTest {
         // Failures surface as the unchecked IllegalArgumentException that GlobalExceptionHandler maps to 400.
         assertThatThrownBy(() -> jsonService.unescape(new JsonUnescapeRequest("   ")))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("Should summarise a nested mixture of objects, arrays and scalars")
+    void shouldSummariseNestedMixedDocument() {
+        // {"a":[1,true,null],"b":{"a":"x"}} -> 2 objects, 1 array, 4 leaves, keys {a,b}
+        JsonSummaryResponse response = jsonService.summary(
+                new JsonSummaryRequest("{\"a\":[1,true,null],\"b\":{\"a\":\"x\"}}"));
+
+        assertThat(response.rootType()).isEqualTo("OBJECT");
+        assertThat(response.maxDepth()).isEqualTo(3);
+        assertThat(response.totalNodes()).isEqualTo(7);
+        assertThat(response.objectCount()).isEqualTo(2);
+        assertThat(response.arrayCount()).isEqualTo(1);
+        assertThat(response.stringCount()).isEqualTo(1);
+        assertThat(response.numberCount()).isEqualTo(1);
+        assertThat(response.booleanCount()).isEqualTo(1);
+        assertThat(response.nullCount()).isEqualTo(1);
+        assertThat(response.leafCount()).isEqualTo(4);
+        assertThat(response.distinctKeys()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("Should summarise scalar roots and the empty object")
+    void shouldSummariseScalarAndEmptyRoots() {
+        JsonSummaryResponse number = jsonService.summary(new JsonSummaryRequest("42"));
+        assertThat(number.rootType()).isEqualTo("NUMBER");
+        assertThat(number.maxDepth()).isEqualTo(1);
+        assertThat(number.totalNodes()).isEqualTo(1);
+        assertThat(number.objectCount()).isZero();
+        assertThat(number.arrayCount()).isZero();
+        assertThat(number.stringCount()).isZero();
+        assertThat(number.numberCount()).isEqualTo(1);
+        assertThat(number.booleanCount()).isZero();
+        assertThat(number.nullCount()).isZero();
+        assertThat(number.leafCount()).isEqualTo(1);
+        assertThat(number.distinctKeys()).isZero();
+
+        JsonSummaryResponse emptyObject = jsonService.summary(new JsonSummaryRequest("{}"));
+        assertThat(emptyObject.rootType()).isEqualTo("OBJECT");
+        assertThat(emptyObject.maxDepth()).isEqualTo(1);
+        assertThat(emptyObject.totalNodes()).isEqualTo(1);
+        assertThat(emptyObject.objectCount()).isEqualTo(1);
+        assertThat(emptyObject.leafCount()).isZero();
+        assertThat(emptyObject.distinctKeys()).isZero();
+
+        JsonSummaryResponse emptyArray = jsonService.summary(new JsonSummaryRequest("[]"));
+        assertThat(emptyArray.rootType()).isEqualTo("ARRAY");
+        assertThat(emptyArray.maxDepth()).isEqualTo(1);
+        assertThat(emptyArray.totalNodes()).isEqualTo(1);
+        assertThat(emptyArray.arrayCount()).isEqualTo(1);
+        assertThat(emptyArray.leafCount()).isZero();
+
+        assertThat(jsonService.summary(new JsonSummaryRequest("null")).rootType()).isEqualTo("NULL");
+        assertThat(jsonService.summary(new JsonSummaryRequest("true")).rootType()).isEqualTo("BOOLEAN");
+        assertThat(jsonService.summary(new JsonSummaryRequest("\"s\"")).rootType()).isEqualTo("STRING");
+    }
+
+    @Test
+    @DisplayName("Should count duplicate key names once across nesting levels")
+    void shouldCountDistinctKeysAcrossLevels() {
+        JsonSummaryResponse response = jsonService.summary(
+                new JsonSummaryRequest("{\"a\":{\"a\":{\"a\":1}},\"b\":1}"));
+
+        assertThat(response.objectCount()).isEqualTo(3);
+        assertThat(response.leafCount()).isEqualTo(2);
+        assertThat(response.maxDepth()).isEqualTo(4);
+        assertThat(response.distinctKeys()).isEqualTo(2);
+        assertThat(response.totalNodes()).isEqualTo(5);
+    }
+
+    @Test
+    @DisplayName("Should reject malformed, too deep and oversized documents when summarising")
+    void shouldRejectSummaryGuards() {
+        assertThatThrownBy(() -> jsonService.summary(new JsonSummaryRequest("{\"a\":}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("malformed JSON");
+        assertThatThrownBy(() -> jsonService.summary(new JsonSummaryRequest("{\"a\":1} {\"b\":2}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("malformed JSON");
+
+        // Depth 64 is accepted, depth 65 is refused before the recursion can go any deeper.
+        String tooDeep = "[".repeat(65) + "]".repeat(65);
+        assertThat(jsonService.summary(new JsonSummaryRequest("[".repeat(64) + "]".repeat(64)))
+                .maxDepth()).isEqualTo(64);
+        assertThatThrownBy(() -> jsonService.summary(new JsonSummaryRequest(tooDeep)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maximum nesting depth of 64 exceeded");
+
+        // 100001 array elements + the array itself = 100002 nodes, just past the 100000 budget.
+        String oversized = "[" + "0,".repeat(100000) + "0]";
+        assertThat(jsonService.summary(new JsonSummaryRequest("[" + "0,".repeat(99998) + "0]"))
+                .totalNodes()).isEqualTo(100000);
+        assertThatThrownBy(() -> jsonService.summary(new JsonSummaryRequest(oversized)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("document exceeds the maximum of 100000 nodes");
+    }
+
+    @Test
+    @DisplayName("Should validate the summary request field")
+    void shouldValidateSummaryRequest() {
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            assertThat(validator.validate(new JsonSummaryRequest("{}"))).isEmpty();
+            assertThat(validator.validate(new JsonSummaryRequest(" ")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("json must not be blank");
+
+            String oversized = "[" + "0,".repeat(500000) + "0]";
+            assertThat(oversized.length()).isGreaterThan(1000000);
+            assertThat(validator.validate(new JsonSummaryRequest(oversized)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("json must not exceed 1000000 characters");
+        }
     }
 
     private static final int MAX_KEYS = 10000;

@@ -24,6 +24,8 @@ import com.example.utiltools.json.dto.JsonPointerRequest;
 import com.example.utiltools.json.dto.JsonPointerResponse;
 import com.example.utiltools.json.dto.JsonQueryRequest;
 import com.example.utiltools.json.dto.JsonQueryResponse;
+import com.example.utiltools.json.dto.JsonSummaryRequest;
+import com.example.utiltools.json.dto.JsonSummaryResponse;
 import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
 import com.example.utiltools.json.dto.JsonToNdjsonRequest;
@@ -228,5 +230,17 @@ public class JsonController {
     public ApiResponse<JsonDiffResponse> diff(@Valid @RequestBody JsonDiffRequest request) {
         JsonDiffResponse result = auditedOperations.diff(request);
         return ApiResponse.success(result, "JSON documents diffed successfully");
+    }
+
+    @PostMapping("/summary")
+    @Operation(summary = "Summarise JSON document shape",
+            description = "Parses one JSON document and reports its root type (OBJECT, ARRAY, STRING, NUMBER, "
+                    + "BOOLEAN or NULL), maximum nesting depth (the root counts as depth 1), total node count, "
+                    + "per-node-type counts, leaf count (strings, numbers, booleans and nulls) and the number of "
+                    + "distinct object field names across the whole document. Malformed JSON, a document deeper "
+                    + "than 64 and a document with more than 100000 nodes are rejected with 400 BAD_REQUEST.")
+    public ApiResponse<JsonSummaryResponse> summary(@Valid @RequestBody JsonSummaryRequest request) {
+        JsonSummaryResponse result = auditedOperations.summary(request);
+        return ApiResponse.success(result, "JSON summarised successfully");
     }
 }
