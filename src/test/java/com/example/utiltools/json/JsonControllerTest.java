@@ -19,6 +19,11 @@ import com.example.utiltools.resilience.CircuitState;
 import com.example.utiltools.resilience.ResilienceConfig;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -926,6 +931,30 @@ class JsonControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/json/from-csv - should rename imported columns through headerMapping")
+    void shouldRenameHeadersOnFromCsvEndpoint() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        ObjectNode body = mapper.createObjectNode();
+        body.put("csv", "a,b\r\n1,2");
+        body.set("headerMapping", mapper.createObjectNode().put("a", "alpha").put("b", "beta"));
+
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("CSV converted to JSON successfully"))
+                .andExpect(jsonPath("$.data.columns[0]").value("alpha"))
+                .andExpect(jsonPath("$.data.columns[1]").value("beta"))
+                .andExpect(jsonPath("$.data.columnCount").value(2))
+                .andExpect(jsonPath("$.data.rowCount").value(1))
+                .andExpect(jsonPath("$.data.resultJson[0].alpha").value("1"))
+                .andExpect(jsonPath("$.data.resultJson[0].beta").value("2"))
+                .andExpect(jsonPath("$.data.resultJson[0].a").doesNotExist())
+                .andExpect(jsonPath("$.data.sizeBytes").isNumber());
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/json/to-csv|from-csv - should return the 400 envelope for invalid payloads")
     void shouldReturnBadRequestEnvelopeForInvalidCsvPayloads() throws Exception {
         mockMvc.perform(post("/api/v1/utils/json/to-csv")
@@ -979,6 +1008,17 @@ class JsonControllerTest {
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.details[0]", containsString("must be at most 1000000 characters")));
 
+        ObjectNode badMapping = new ObjectMapper().createObjectNode();
+        badMapping.put("csv", "a,b\r\n1,2");
+        badMapping.set("headerMapping", new ObjectMapper().createObjectNode().put("zz", "alpha"));
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(badMapping.toString()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value("headerMapping key 'zz' does not match any header"));
+
         assertThat(new JsonToCsvRequest("[]", null).json()).isNotBlank();
         assertThat(new JsonFromCsvRequest("a", null, null).csv()).isNotBlank();
     }
@@ -1023,6 +1063,42 @@ class JsonControllerTest {
                 .andReturn().getResponse().getContentAsString();
         JsonNode afterEntries = new ObjectMapper().readTree(afterReplay).path("data");
         assertThat(afterEntries.size()).isEqualTo(entryCount);
+
+        // A from-csv entry carrying headerMapping must also replay as VERIFIED.
+        Set<String> idsBefore = entryIds(afterEntries);
+        ObjectMapper mapper = new ObjectMapper();
+        ObjectNode mappedBody = mapper.createObjectNode();
+        mappedBody.put("csv", csv);
+        mappedBody.set("headerMapping", mapper.createObjectNode().put("a", "alpha"));
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mappedBody.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.columns[0]").value("alpha"))
+                .andExpect(jsonPath("$.data.resultJson[0].alpha").value("x,y"));
+
+        String mappedEntries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        List<String> newFromCsvIds = new ArrayList<>();
+        for (JsonNode entry : new ObjectMapper().readTree(mappedEntries).path("data")) {
+            if (!idsBefore.contains(entry.path("id").asText())
+                    && "JSON_FROM_CSV".equals(entry.path("operation").asText())) {
+                newFromCsvIds.add(entry.path("id").asText());
+            }
+        }
+        assertThat(newFromCsvIds).hasSize(1);
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", newFromCsvIds.get(0)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"));
+    }
+
+    private static Set<String> entryIds(JsonNode entries) {
+        Set<String> ids = new LinkedHashSet<>();
+        for (JsonNode entry : entries) {
+            ids.add(entry.path("id").asText());
+        }
+        return ids;
     }
 
     @Test
