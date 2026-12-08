@@ -47,7 +47,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, custom-pattern parsing, current global time |
-| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`); `hash` `content` and `secretKey` are capped at 8192 characters |
+| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 random batch generation, RFC 4122 UUID v1 / RFC 9562 UUID v6 time-based generation with a random per-service multicast node and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V1|V4|V6|V7|V8`); `hash` `content` and `secretKey` are capped at 8192 characters |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, code-point padding/alignment, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
@@ -166,7 +166,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/jwt/decode` | Decode a compact JWT into `algorithm`, `type`, `header` and `payload` without verifying the signature (`verified` is always `false`) |
 | `POST` | `/api/v1/utils/crypto/hmac/verify` | Verify a presented HMAC signature in constant time (`MessageDigest.isEqual`) and return the JCE `algorithm` (`HmacSHA256`, …) plus a deterministic `valid` flag; `signature` is even-length hex, case-insensitive, `400 BAD_REQUEST` for malformed hex and `400 VALIDATION_ERROR` for blank or oversized fields |
 | `POST` | `/api/v1/utils/crypto/totp` | Generate or verify an RFC 6238 time-based one-time password (`GENERATE` / `VERIFY`); Base32 `secret` is the raw HMAC key, `algorithm` is `SHA1` (default), `SHA256` or `SHA512`, `digits` 6..8 (default 6), `periodSeconds` 1..300 (default 30) and `windowSteps` 0..10 (default 1); `400 BAD_REQUEST` for malformed Base32 or code, `400 VALIDATION_ERROR` for out-of-range fields; `secret` is never echoed and is journalled as `***` on a non-replayable `CRYPTO_TOTP` entry |
-| `GET` | `/api/v1/utils/crypto/uuid` | Generate random UUID v4 list (standard or compact 32-hex) |
+| `GET` | `/api/v1/utils/crypto/uuid` | Generate UUIDs: random v4 (default), RFC 4122 v1 / RFC 9562 v6 time-based with a random per-service multicast node, or time-ordered RFC 9562 v7 / v8 (standard `8-4-4-4-12` or compact 32-hex); `version=V1|V4|V6|V7|V8` |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
@@ -887,7 +887,12 @@ curl -X POST http://localhost:8080/api/v1/utils/crypto/base58 \
 Query parameters:
 - `count` (optional, default `1`, max `100`)
 - `compact` (optional, default `false`; when `true`, removes hyphens into 32-hex chars)
-- `version` (optional, default `V4`; values `V4|V7|V8`, case-insensitive). `V4` is random; `V7` is
+- `version` (optional, default `V4`; values `V1|V4|V6|V7|V8`, case-insensitive). `V4` is random; `V1` is
+  RFC 4122 UUIDv1 — 60-bit Gregorian 100-ns timestamp, version nibble `1`, RFC 4122 variant bits, a 14-bit
+  clock sequence and a random 48-bit node with the multicast bit set (never the host MAC address), so ids
+  sort by creation time; `V6` is RFC 9562 UUIDv6 — the reordered 60-bit timestamp with version nibble `6` and
+  the same random multicast node, keeping lexicographic time ordering within the 14-bit clock-sequence and
+  48-bit node fields; `V7` is
   time-ordered RFC 9562 UUIDv7 — 48-bit unix-millisecond prefix plus a per-process monotonic counter,
   so ids sort lexicographically and stay unique under concurrent generation. `V8` is a time-ordered
   RFC 9562 UUIDv8 with the same 48-bit unix-millisecond prefix and version nibble `8`, and the last 16
@@ -904,6 +909,12 @@ curl "http://localhost:8080/api/v1/utils/crypto/uuid?version=V7&count=2"
 
 # time-ordered v8
 curl "http://localhost:8080/api/v1/utils/crypto/uuid?version=V8&count=2"
+
+# RFC 4122 time-based v1 (random multicast node)
+curl "http://localhost:8080/api/v1/utils/crypto/uuid?version=V1&count=2"
+
+# RFC 9562 time-ordered v6, compact 32-hex
+curl "http://localhost:8080/api/v1/utils/crypto/uuid?version=V6&count=2&compact=true"
 ```
 
 **Deterministic UUIDv5 (RFC 9562 name-based, SHA-1):**
@@ -967,6 +978,46 @@ per-process monotonic counter:
       "017f22e2-79b0-8000-8000-000000000002"
     ],
     "version": "V8"
+  },
+  "timestamp": "2026-10-30T16:50:38.954060989Z"
+}
+```
+
+**Response (`version=V1`):** the 17th hex char (start of the timestamp-mid field) is the version nibble `1`
+and the 20th hex char is an RFC 4122 variant digit (`8`, `9`, `a` or `b`); the trailing 48 bits are the
+random multicast node, so `/uuid/inspect` recovers the same unix-millisecond timestamp from both halves:
+
+```json
+{
+  "success": true,
+  "message": "UUIDs generated successfully",
+  "data": {
+    "count": 2,
+    "uuids": [
+      "01f2e2a4-79b0-13a2-9a1d-2f5b6c7d8e9f",
+      "01f2e2a4-79b0-13a2-a4c1-2d8e9f0a1b2c"
+    ],
+    "version": "V1"
+  },
+  "timestamp": "2026-10-30T16:50:38.954060989Z"
+}
+```
+
+**Response (`version=V6&compact=true`):** 32-hex values with the 13th hex char as the version nibble `6` and
+the 17th as an RFC 4122 variant digit; inspecting each value recovers the same `unixTimestampMillis` as the
+time-ordered UUIDv7 minted in the same window:
+
+```json
+{
+  "success": true,
+  "message": "UUIDs generated successfully",
+  "data": {
+    "count": 2,
+    "uuids": [
+      "017f22e279b061a29a1d2f5b6c7d8e9f",
+      "017f22e279b061a38b2e4d6f7a8b9c0d"
+    ],
+    "version": "V6"
   },
   "timestamp": "2026-10-30T16:50:38.954060989Z"
 }
@@ -4542,8 +4593,8 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 
 - **`DateTimeServiceTest`**: Epoch parsing, timezone shifts, duration math, DST-aware shift arithmetic (month-end clamping, spring-forward, fall-back), boundary checks.
 - **`DateTimeControllerTest`**: Full HTTP endpoint testing with MockMvc, including shift validation and error envelopes.
-- **`CryptoServiceTest`**: Standard hashing vectors, HMAC calculations, Base64 encode/decode, Base58 known vector (`"Hello World!"` ⇄ `2NEpo7TZRRrLZSi2U`), leading-zero/NUL preservation, Unicode round-trip, invalid-alphabet and non-UTF-8 rejection, URL percent-encoding across `COMPONENT`/`PATH`/`FORM` (round-trip, mode-specific `+`, malformed escape and undecodable UTF-8 rejection), UUID v4 generation, UUIDv7 fixed-clock vector, UUIDv8 fixed-clock vector and counter-modulo-65536 masking, `version=V4|V7|V8` parsing, clock-regression monotonicity, UUID inspection with the UUIDv1 (`f81d4fae-7dec-11d0-a765-00a0c91e6bf6` → `854991792216`) and UUIDv6 (`1EC9414C-232A-6B00-B3C8-9F6BDECED846` → `1645557742000`) Gregorian vectors, `floorDiv` flooring for pre-epoch identifiers, and `null` timestamps for every other version including v4 and v8, and an 8-thread x 10000 duplicate-free concurrency invariant.
-- **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` journal/replay (`VERIFIED`), including `version=V4|V7|V8` selection, compact UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, the 400 unified envelope for an unknown `version`, and `uuid/inspect` with the UUIDv1 and UUIDv6 Gregorian-millisecond vectors plus the `null` timestamp for v4 and v8.
+- **`CryptoServiceTest`**: Standard hashing vectors, HMAC calculations, Base64 encode/decode, Base58 known vector (`"Hello World!"` ⇄ `2NEpo7TZRRrLZSi2U`), leading-zero/NUL preservation, Unicode round-trip, invalid-alphabet and non-UTF-8 rejection, URL percent-encoding across `COMPONENT`/`PATH`/`FORM` (round-trip, mode-specific `+`, malformed escape and undecodable UTF-8 rejection), UUID v4 generation, UUIDv7 fixed-clock vector, UUIDv8 fixed-clock vector and counter-modulo-65536 masking, fixed-clock UUIDv1 and UUIDv6 vectors, `version=V1|V4|V6|V7|V8` parsing, clock-regression monotonicity, UUID inspection with the UUIDv1 (`f81d4fae-7dec-11d0-a765-00a0c91e6bf6` → `854991792216`) and UUIDv6 (`1EC9414C-232A-6B00-B3C8-9F6BDECED846` → `1645557742000`) Gregorian vectors, `floorDiv` flooring for pre-epoch identifiers, and `null` timestamps for every other version including v4 and v8, and 8-thread x 2000 duplicate-free V1/V6 concurrency invariants alongside 8-thread x 10000 duplicate-free V7/V8 concurrency invariants.
+- **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` journal/replay (`VERIFIED`), including `version=V1|V4|V6|V7|V8` selection, compact UUIDv6, UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, the 400 unified envelope for an unknown `version`, and `uuid/inspect` with the UUIDv1 and UUIDv6 Gregorian-millisecond vectors plus the `null` timestamp for v4 and v8.
 - **`JsonServiceTest`**: Formatting, minification, Jackson parsing error positions, JSONPath queries, six-op patch success, rollback to byte-identical original, missing paths, malformed pointers, `-` append, dry runs, input-not-mutated.
 - **`JsonControllerTest`**: JSON endpoints MockMvc test suite, including the 200 patch envelope, the 422 `PATCH_ROLLBACK` audit payload, empty-`operations` validation rejection, and the stale-fallback envelopes: an opt-in request served from the cache with `staleFallback`/`cachedAt`/`cacheAgeMillis` on an `OPEN` breaker, plus the unchanged `503` `CIRCUIT_OPEN` envelope for a miss, a different `jsonPath` and a non-opt-in caller.
 - **`TextServiceTest`**: Every operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`, including code-point reversal of multi-byte emoji/char-4 characters), sentence-case idempotence and `[.!?]`-run boundaries, diacritic slugging over NFD, emoji/surrogate-pair and multiline statistics, blank-text constraint violations, unknown-operation rejection, and `changed`/`length` measured in code points; plus replace coverage: `$n` group expansion, literal metacharacters, `all=false` first-match-only, case-insensitive matching, no-match results, invalid-regex rejection, code-point `length`, every request constraint bound, and the 1000000-character result bound; plus `text/wrap` coverage: greedy wrapping at a code-point width, whitespace-run collapsing to a single space, `breakLongWords=false` keeping an overlong word intact on its own line, `breakLongWords=true` chunking an overlong word at `maxLineLength` while never splitting an astral pair, `longestLineLength`/`lineCount`/`changed`/`length` accounting, and the oversized-result rejection; plus `text/lines` coverage: every operation (`TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`), CRLF/CR input normalisation, trailing-empty-line handling, case-insensitive deduplication and folding-aware stable sorting (both with `caseSensitive=false` and `true`), the `inputLineCount`/`outputLineCount`/`removedEmptyLines`/`removedDuplicates`/`changed`/code-point-`length` accounting, every bean constraint on the request and the oversized-result rejection.

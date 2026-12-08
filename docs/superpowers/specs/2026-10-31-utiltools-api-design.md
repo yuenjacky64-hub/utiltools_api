@@ -544,6 +544,11 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
      }
      ```
 3. `GET /api/v1/utils/crypto/uuid`
+   - Optional `version` accepts `V1|V4|V6|V7|V8` (default `V4`): `V4` is random; `V1` is RFC 4122
+     time-based (60-bit Gregorian 100-ns timestamp, version nibble `1`, RFC 4122 variant, 14-bit clock
+     sequence and a random 48-bit multicast node — never the host MAC address), and `V6` is the RFC 9562
+     reordered layout of the same timestamp with version nibble `6`, so V1/V6 ids sort by creation time
+     while V7/V8 are 48-bit unix-millisecond prefixed; `compact=true` returns 32-hex values.
    - Response:
      ```json
      {
