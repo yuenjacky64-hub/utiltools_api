@@ -90,6 +90,8 @@ import com.example.utiltools.json.dto.JsonToNdjsonResponse;
 import com.example.utiltools.json.dto.JsonValidateRequest;
 import com.example.utiltools.json.dto.JsonValidateResponse;
 import com.example.utiltools.json.service.JsonService;
+import com.example.utiltools.scheduling.MaintenanceRejectionRecorder;
+import com.example.utiltools.scheduling.MaintenanceTaskRejection;
 import com.example.utiltools.text.dto.TextDiffRequest;
 import com.example.utiltools.text.dto.TextDiffResponse;
 import com.example.utiltools.text.dto.TextHtmlEntitiesRequest;
@@ -135,7 +137,7 @@ import java.util.function.Supplier;
  * without journalling, so replay can never append an entry.</p>
  */
 @Service
-public class AuditedOperations {
+public class AuditedOperations implements MaintenanceRejectionRecorder {
 
     private static final String BAD_REQUEST = "BAD_REQUEST";
     private static final String INTERNAL_SERVER_ERROR = "INTERNAL_SERVER_ERROR";
@@ -436,6 +438,22 @@ public class AuditedOperations {
     }
 
     /**
+     * UTILTOOLS-198 / REQ-01: journals one refused maintenance submission as
+     * {@code MAINTENANCE_SCHEDULER_REJECT}.
+     *
+     * <p>Called on the submitting thread by {@code MaintenanceSchedulerRejectHandler}, so the entry
+     * inherits the caller's {@code requestId}. The stored request is the bounded
+     * {@link MaintenanceTaskRejection} snapshot (five scalars, no payload) and the stored result is
+     * the same snapshot, so the entry is payload-free like every other journalled row. Journalling
+     * failures are swallowed by the handler, which is why this method may simply throw the journal's
+     * own exceptions.</p>
+     */
+    @Override
+    public void recordRejection(MaintenanceTaskRejection rejection) {
+        record(OperationType.MAINTENANCE_SCHEDULER_REJECT, rejection, () -> rejection);
+    }
+
+    /**
      * Re-runs a stored operation without journalling; the single entry point used by replay.
      */
     public Object replayInvoke(OperationType operation, Object request) {
@@ -518,6 +536,10 @@ public class AuditedOperations {
                     "a last-known-good fallback is non-replayable");
             case BATCH_HASH -> throw new ReplayConflictException(null,
                     "batch hashing runs asynchronously and is non-replayable");
+            // A refusal is an observation of saturation at one instant, with no retained request to
+            // re-run. Defence in depth: claimReplay already refuses non-deterministic entries.
+            case MAINTENANCE_SCHEDULER_REJECT -> throw new ReplayConflictException(null,
+                    "a maintenance scheduler refusal is journalled for visibility only and is non-replayable");
             case CONTACT_SUBMIT -> throw new ReplayConflictException(null,
                     "a contact submission is queued, fenced and non-replayable");
             // A lease renewal is wall-clock state on a live attempt: replaying it would extend a

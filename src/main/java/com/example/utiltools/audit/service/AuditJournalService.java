@@ -727,6 +727,21 @@ public class AuditJournalService {
      * Newest-first snapshot, clamped to {@code [1, maxEntries]}; a null state means all states.
      */
     public List<AuditEntry> list(int limit, JournalState state) {
+        return list(limit, state, null);
+    }
+
+    /**
+     * Newest-first projection, optionally narrowed by entry state and by operation type.
+     *
+     * <p>Filtering happens under the same lock as the snapshot, so a burst cannot slip an
+     * out-of-filter entry into the page. A {@code null} filter means "no filter", which keeps the
+     * pre-operation call sites byte-for-byte equivalent.</p>
+     *
+     * @param limit     page size, clamped to {@code 1..max-entries}
+     * @param state     entry state filter ({@code null} = any state)
+     * @param operation operation filter ({@code null} = any operation)
+     */
+    public List<AuditEntry> list(int limit, JournalState state, OperationType operation) {
         int effectiveLimit = Math.min(Math.max(1, limit), maxEntries);
         synchronized (lock) {
             List<AuditEntry> snapshot = new ArrayList<>();
@@ -735,7 +750,8 @@ public class AuditJournalService {
             it.forEachRemaining(ordered::add);
             for (int i = ordered.size() - 1; i >= 0 && snapshot.size() < effectiveLimit; i--) {
                 AuditEntry entry = ordered.get(i).base;
-                if (state == null || entry.state() == state) {
+                if ((state == null || entry.state() == state)
+                        && (operation == null || entry.operation() == operation)) {
                     snapshot.add(entry);
                 }
             }
