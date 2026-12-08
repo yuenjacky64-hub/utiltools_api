@@ -182,8 +182,10 @@ public class JsonController {
             description = "Imports RFC 4180 CSV or TSV into a JSON array of string-valued objects. Quoted fields may carry "
                     + "the delimiter, LF, CRLF or CR newlines and doubled quotes; a UTF-8 BOM is tolerated. hasHeader=true "
                     + "(the default) uses the first record for property names, mapping blank names to columnN, while "
-                    + "hasHeader=false uses column1..N. Duplicate header names, an unterminated quote, malformed text and "
-                    + "more than 10000 rows or columns are rejected with 400 BAD_REQUEST.")
+                    + "hasHeader=false uses column1..N. headerMapping optionally renames a header to a different JSON "
+                    + "property name (keys must match a header, values must be non-blank and the renamed set must stay "
+                    + "unique). Duplicate header names, an unterminated quote, malformed text and more than 10000 rows "
+                    + "or columns are rejected with 400 BAD_REQUEST.")
     public ApiResponse<JsonFromCsvResponse> fromCsv(@Valid @RequestBody JsonFromCsvRequest request) {
         JsonFromCsvResponse result = auditedOperations.fromCsv(request);
         return ApiResponse.success(result, "CSV converted to JSON successfully");

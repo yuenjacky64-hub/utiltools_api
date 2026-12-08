@@ -702,6 +702,7 @@ public class JsonService {
             }
             dataStart = 0;
         }
+        applyHeaderMapping(columns, request.headerMapping());
         int rowCount = records.size() - dataStart;
         int columnCount = columns.size();
         enforceCsvBounds(rowCount, columnCount);
