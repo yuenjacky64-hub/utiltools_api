@@ -28,6 +28,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.RejectedExecutionException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -237,5 +238,23 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleGeneralException(Exception ex) {
         ApiResponse<Void> response = ApiResponse.error("An unexpected error occurred: " + ex.getMessage(), "INTERNAL_SERVER_ERROR", null);
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(response);
+    }
+
+    /**
+     * UTILTOOLS-198: a refused maintenance submission is a capacity answer, not a server fault.
+     *
+     * <p>One arm covers both shapes: a direct {@code ScheduledThreadPoolExecutor} submission throws
+     * the JDK {@link RejectedExecutionException}, and Spring's {@code TaskRejectedException} (what
+     * {@code ThreadPoolTaskScheduler.execute} throws) is a subclass of it. The body is a fixed
+     * string — the executor's own message carries pool internals — and the journalled
+     * {@code MAINTENANCE_SCHEDULER_REJECT} entry named by the echoed {@code requestId} is where the
+     * detail lives.</p>
+     */
+    @ExceptionHandler(RejectedExecutionException.class)
+    public ResponseEntity<ApiResponse<Void>> handleRejectedExecution(RejectedExecutionException ex) {
+        ApiResponse<Void> response = ApiResponse.error(
+                "Maintenance scheduler rejected the submission",
+                "RESOURCE_EXHAUSTED", null);
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
     }
 }

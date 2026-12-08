@@ -22,13 +22,26 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
  * passes finish up to {@code await-termination-seconds} before forcing termination. The
  * {@code *Count}/{@code *Depth} accessors are read-only views of the live executor for the
  * status route; the class exposes no scheduling or cancellation surface.</p>
+ *
+ * <p>A refused submission is no longer silent: the pool is built with a
+ * {@link MaintenanceSchedulerRejectHandler}, so the submission is journalled as
+ * {@code MAINTENANCE_SCHEDULER_REJECT} <em>and</em> still thrown to the caller. The pool itself is
+ * unchanged — same size, same queue, same naming, same shutdown — and the handler can only ever
+ * record, never admit or drop a task.</p>
  */
 public class MaintenanceTaskScheduler extends ThreadPoolTaskScheduler {
 
     private final MaintenanceSchedulingProperties properties;
+    private final MaintenanceSchedulerRejectHandler rejectHandler;
 
     public MaintenanceTaskScheduler(MaintenanceSchedulingProperties properties) {
+        this(properties, MaintenanceRejectionRecorder.NO_OP);
+    }
+
+    public MaintenanceTaskScheduler(MaintenanceSchedulingProperties properties,
+            MaintenanceRejectionRecorder rejectionRecorder) {
         this.properties = properties;
+        this.rejectHandler = new MaintenanceSchedulerRejectHandler(rejectionRecorder);
         setPoolSize(properties.poolSize());
         setThreadNamePrefix(properties.threadNamePrefix());
         setWaitForTasksToCompleteOnShutdown(true);
@@ -39,10 +52,20 @@ public class MaintenanceTaskScheduler extends ThreadPoolTaskScheduler {
     /** The base class's executor-creation hook: always use the daemon maintenance thread factory. */
     @Override
     protected ScheduledExecutorService createExecutor(int poolSize, ThreadFactory threadFactory,
-            RejectedExecutionHandler rejectedExecutionHandler) {
+            RejectedExecutionHandler ignored) {
         ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(
-                poolSize, new MaintenanceThreadFactory(properties.threadNamePrefix()), rejectedExecutionHandler);
+                poolSize, new MaintenanceThreadFactory(properties.threadNamePrefix()), rejectHandler);
         return pool;
+    }
+
+    /** The registered refusal handler; the same instance the pool invokes on every refusal. */
+    public MaintenanceSchedulerRejectHandler rejectHandler() {
+        return rejectHandler;
+    }
+
+    /** Refusals counted by the pool's handler since this scheduler was built ({@code >= 0}). */
+    public long rejectionCount() {
+        return rejectHandler.rejectionCount();
     }
 
     // --- read-only config views (status route) ---

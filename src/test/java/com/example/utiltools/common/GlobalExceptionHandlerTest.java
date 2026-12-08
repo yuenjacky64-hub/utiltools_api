@@ -1,5 +1,6 @@
 package com.example.utiltools.common;
 
+import com.example.utiltools.jobs.JobQueueFullException;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
 import com.example.utiltools.resilience.CircuitState;
 import jakarta.validation.Valid;
@@ -21,6 +22,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import java.time.Instant;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -53,6 +55,16 @@ class GlobalExceptionHandlerTest {
         @GetMapping("/test/illegal-argument")
         public ApiResponse<Void> illegalArgument() {
             throw new IllegalArgumentException("Invalid input argument");
+        }
+
+        @GetMapping("/test/rejected-execution")
+        public ApiResponse<Void> rejectedExecution() {
+            throw new RejectedExecutionException("Task rejected from ThreadPoolExecutor@1[Terminated]");
+        }
+
+        @GetMapping("/test/job-queue-full")
+        public ApiResponse<Void> jobQueueFull() {
+            throw new JobQueueFullException("job queue is full");
         }
 
         @GetMapping("/test/circuit-open")
@@ -112,5 +124,26 @@ class GlobalExceptionHandlerTest {
                 .andExpect(jsonPath("$.details.state").value("OPEN"))
                 .andExpect(jsonPath("$.details.resetAt").exists())
                 .andExpect(jsonPath("$.details.reason").value("probe failed"));
+    }
+
+    @Test
+    @DisplayName("UTILTOOLS-198 DOD-04: RejectedExecutionException maps to 429 RESOURCE_EXHAUSTED")
+    void rejectedExecutionMapsTo429ResourceExhausted() throws Exception {
+        mockMvc.perform(get("/test/rejected-execution").header("X-Request-Id", "reject-429-01"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("RESOURCE_EXHAUSTED"))
+                .andExpect(jsonPath("$.message").value("Maintenance scheduler rejected the submission"));
+        // requestId is attached by the correlation filter, which this @WebMvcTest slice does not load;
+        // the end-to-end requestId/entry correlation is asserted in MaintenanceSchedulerRejectionAuditTest.
+    }
+
+    @Test
+    @DisplayName("UTILTOOLS-198 DOD-04: JobQueueFullException keeps its more specific QUEUE_FULL code")
+    void jobQueueFullKeepsItsOwnCode() throws Exception {
+        mockMvc.perform(get("/test/job-queue-full"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
     }
 }

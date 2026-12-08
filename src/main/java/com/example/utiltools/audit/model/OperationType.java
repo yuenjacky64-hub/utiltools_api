@@ -70,7 +70,10 @@ public enum OperationType {
     CONTACT_SUBMIT(false),
     // A heartbeat only extends a wall-clock execution lease that the reaper already owns; a
     // replayed renewal would extend a lease that no longer exists, so it is non-replayable.
-    CONTACT_HEARTBEAT(false);
+    CONTACT_HEARTBEAT(false),
+    // A refusal is an observation of pool saturation at one instant, not a deterministic operation
+    // with a retained request, so it is journalled for visibility only and never replayable.
+    MAINTENANCE_SCHEDULER_REJECT(false);
 
     private final boolean deterministic;
 
