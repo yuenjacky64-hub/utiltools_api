@@ -1902,4 +1902,168 @@ class DateTimeControllerTest {
         assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
         assertThat(after.result()).isEqualTo(journalEntry.result());
     }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/parse - should parse custom pattern in UTC and return instant")
+    void shouldParseDateTimeWithCustomPatternInUtc() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "input": "2026-01-02 03:04:05",
+                                    "pattern": "yyyy-MM-dd HH:mm:ss",
+                                    "timeZone": "UTC"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.epochMillis").value(1767323045000L))
+                .andExpect(jsonPath("$.data.epochSeconds").value(1767323045L))
+                .andExpect(jsonPath("$.data.isoUtc").value("2026-01-02T03:04:05Z"))
+                .andExpect(jsonPath("$.data.timeZone").value("UTC"))
+                .andExpect(jsonPath("$.data.localDateTime").value("2026-01-02T03:04:05+00:00"))
+                .andExpect(jsonPath("$.data.offset").value("+00:00"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/parse - should resolve date-only midnight and DST-observing zone")
+    void shouldParseDateOnlyAndDstZone() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"input": "2026-01-02", "pattern": "yyyy-MM-dd", "timeZone": "UTC"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.isoUtc").value("2026-01-02T00:00:00Z"))
+                .andExpect(jsonPath("$.data.localDateTime").value("2026-01-02T00:00:00+00:00"));
+
+        mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"input": "2026-01-02 12:00:00", "pattern": "yyyy-MM-dd HH:mm:ss",
+                                 "timeZone": "America/New_York"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.isoUtc").value("2026-01-02T17:00:00Z"))
+                .andExpect(jsonPath("$.data.localDateTime").value("2026-01-02T12:00:00-05:00"))
+                .andExpect(jsonPath("$.data.offset").value("-05:00"));
+
+        mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"input": "2026-07-04 12:00:00", "pattern": "yyyy-MM-dd HH:mm:ss",
+                                 "timeZone": "America/New_York"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.isoUtc").value("2026-07-04T16:00:00Z"))
+                .andExpect(jsonPath("$.data.localDateTime").value("2026-07-04T12:00:00-04:00"))
+                .andExpect(jsonPath("$.data.offset").value("-04:00"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/parse - should return 400 BAD_REQUEST for bad pattern, input or zone")
+    void shouldRejectInvalidParseRequestsWith400() throws Exception {
+        String[] bodies = {
+                """
+                {"input": "2026-01-02 03:04:05", "pattern": "yyyy-MM-dd HH:mm:ss [", "timeZone": "UTC"}
+                """,
+                """
+                {"input": "not-a-date", "pattern": "yyyy-MM-dd", "timeZone": "UTC"}
+                """,
+                """
+                {"input": "2026-01-02 03:04:05", "pattern": "yyyy-MM-dd HH:mm:ss", "timeZone": "Mars/Olympus"}
+                """,
+                """
+                {"input": "03:04:05", "pattern": "HH:mm:ss", "timeZone": "UTC"}
+                """
+        };
+
+        for (String body : bodies) {
+            mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/parse - should reject blank and oversized fields with 400 VALIDATION_ERROR")
+    void shouldRejectBlankAndOversizedParseFields() throws Exception {
+        String[] bodies = {
+                """
+                {"input": "  ", "pattern": "yyyy-MM-dd", "timeZone": "UTC"}
+                """,
+                """
+                {"input": "2026-01-02", "pattern": " ", "timeZone": "UTC"}
+                """,
+                """
+                {"input": "%s", "pattern": "yyyy-MM-dd", "timeZone": "UTC"}
+                """.formatted("1".repeat(257)),
+                """
+                {"input": "2026-01-02", "pattern": "%s", "timeZone": "UTC"}
+                """.formatted("y".repeat(129)),
+                """
+                {"input": "2026-01-02", "pattern": "yyyy-MM-dd", "timeZone": "%s"}
+                """.formatted("Z".repeat(65))
+        };
+
+        for (String body : bodies) {
+            mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/parse - is journalled as DATETIME_PARSE and replays identically")
+    void shouldJournalAndReplayDateTimeParse() throws Exception {
+        String body = """
+                {
+                    "input": "2026-01-02 03:04:05",
+                    "pattern": "yyyy-MM-dd HH:mm:ss",
+                    "timeZone": "America/New_York"
+                }
+                """;
+
+        mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.isoUtc").value("2026-01-02T08:04:05Z"));
+
+        MvcResult entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("DATETIME_PARSE"))
+                .andExpect(jsonPath("$.data[0].state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data[0].result.timeZone").value("America/New_York"))
+                .andReturn();
+
+        JsonNode entry = objectMapper.readTree(entries.getResponse().getContentAsString()).get("data").get(0);
+        String id = entry.get("id").asText();
+        JsonNode storedResult = entry.get("result");
+        AuditEntry before = auditJournal.find(id).orElseThrow();
+        Instant completedAt = before.completedAt();
+
+        MvcResult replay = mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("DATETIME_PARSE"))
+                .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.replay.detail").value("results match"))
+                .andReturn();
+
+        JsonNode replayedResult = objectMapper.readTree(replay.getResponse().getContentAsString())
+                .get("data").get("result");
+        assertThat(replayedResult).isEqualTo(storedResult);
+
+        AuditEntry after = auditJournal.find(id).orElseThrow();
+        assertThat(after.operation()).isEqualTo(OperationType.DATETIME_PARSE);
+        assertThat(after.completedAt()).isEqualTo(completedAt);
+        assertThat(after.result()).isEqualTo(before.result());
+    }
 }

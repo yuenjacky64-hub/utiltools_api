@@ -12,6 +12,8 @@ import com.example.utiltools.datetime.dto.DateTimeConvertResponse;
 import com.example.utiltools.datetime.dto.DateTimeDiffRequest;
 import com.example.utiltools.datetime.dto.DateTimeDiffResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseRequest;
+import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
@@ -31,6 +33,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -1486,5 +1489,119 @@ class DateTimeServiceTest {
         assertThatThrownBy(() -> between("2026-01-01", "2026-01-07", null, List.of(" ")))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("holiday entries must not be blank");
+    }
+
+    @Test
+    @DisplayName("Should parse a custom-pattern wall-clock input in UTC")
+    void shouldParseDateTimeInUtcWithCustomPattern() {
+        DateTimeParseResponse response = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05", "yyyy-MM-dd HH:mm:ss", "UTC"));
+
+        assertThat(response.epochMillis()).isEqualTo(Instant.parse("2026-01-02T03:04:05Z").toEpochMilli());
+        assertThat(response.epochSeconds()).isEqualTo(1767323045L);
+        assertThat(response.isoUtc()).isEqualTo("2026-01-02T03:04:05Z");
+        assertThat(response.timeZone()).isEqualTo("UTC");
+        assertThat(response.localDateTime()).isEqualTo("2026-01-02T03:04:05+00:00");
+        assertThat(response.offset()).isEqualTo("+00:00");
+    }
+
+    @Test
+    @DisplayName("Should default the parse timezone to UTC when timeZone is null or blank")
+    void shouldParseDateTimeWithDefaultUtcTimeZone() {
+        DateTimeParseResponse nullZone = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05", "yyyy-MM-dd HH:mm:ss", null));
+        DateTimeParseResponse blankZone = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05", "yyyy-MM-dd HH:mm:ss", "  "));
+
+        assertThat(nullZone.timeZone()).isEqualTo("UTC");
+        assertThat(blankZone.timeZone()).isEqualTo("UTC");
+        assertThat(nullZone.epochMillis()).isEqualTo(blankZone.epochMillis()).isEqualTo(1767323045000L);
+    }
+
+    @Test
+    @DisplayName("Should resolve a date-only pattern at midnight and the same wall clock across a DST boundary")
+    void shouldParseDateOnlyPatternAtMidnightAndResolveDstZone() {
+        DateTimeParseResponse dateOnly = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02", "yyyy-MM-dd", "UTC"));
+
+        assertThat(dateOnly.epochMillis()).isEqualTo(Instant.parse("2026-01-02T00:00:00Z").toEpochMilli());
+        assertThat(dateOnly.epochMillis()).isEqualTo(1767312000000L);
+        assertThat(dateOnly.isoUtc()).isEqualTo("2026-01-02T00:00:00Z");
+        assertThat(dateOnly.localDateTime()).isEqualTo("2026-01-02T00:00:00+00:00");
+        assertThat(dateOnly.offset()).isEqualTo("+00:00");
+
+        // America/New_York is -05:00 (EST) in January and -04:00 (EDT) in July.
+        DateTimeParseResponse winter = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05", "yyyy-MM-dd HH:mm:ss", "America/New_York"));
+        LocalDateTime winterLocal = LocalDateTime.parse("2026-01-02T03:04:05");
+        assertThat(winter.epochMillis())
+                .isEqualTo(winterLocal.atZone(ZoneId.of("America/New_York")).toInstant().toEpochMilli());
+        assertThat(winter.isoUtc()).isEqualTo("2026-01-02T08:04:05Z");
+        assertThat(winter.offset()).isEqualTo("-05:00");
+        assertThat(winter.localDateTime()).isEqualTo("2026-01-02T03:04:05-05:00");
+        assertThat(winter.timeZone()).isEqualTo("America/New_York");
+
+        DateTimeParseResponse summer = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-07-04 12:00:00", "yyyy-MM-dd HH:mm:ss", "America/New_York"));
+        assertThat(summer.isoUtc()).isEqualTo("2026-07-04T16:00:00Z");
+        assertThat(summer.epochMillis())
+                .isEqualTo(LocalDateTime.parse("2026-07-04T12:00:00")
+                        .atZone(ZoneId.of("America/New_York")).toInstant().toEpochMilli());
+        assertThat(summer.offset()).isEqualTo("-04:00");
+        assertThat(summer.localDateTime()).isEqualTo("2026-07-04T12:00:00-04:00");
+    }
+
+    @Test
+    @DisplayName("Should honour the caller pattern shape and always answer in ISO offset form")
+    void shouldHonourCallerPatternShapeAndIsoOffsetOutput() {
+        DateTimeParseResponse response = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("02/01/2026 03:04", "dd/MM/yyyy HH:mm", "Asia/Tokyo"));
+
+        assertThat(response.isoUtc()).isEqualTo("2026-01-01T18:04:00Z");
+        assertThat(response.timeZone()).isEqualTo("Asia/Tokyo");
+        assertThat(response.localDateTime()).isEqualTo("2026-01-02T03:04:00+09:00");
+        assertThat(response.offset()).isEqualTo("+09:00");
+    }
+
+    @Test
+    @DisplayName("Should reject a malformed pattern, unparseable input and unknown timezone")
+    void shouldRejectBadPatternInputAndTimeZone() {
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05", "yyyy-MM-dd HH:mm:ss b", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid date-time pattern");
+
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-13-45 99:99:99", "yyyy-MM-dd HH:mm:ss", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unable to parse input datetime");
+
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05", "yyyy-MM-dd HH:mm:ss", "Mars/Olympus")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unknown or invalid timezone");
+
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request body is required");
+    }
+
+    @Test
+    @DisplayName("Should reject time-only and offset/zone-bearing patterns so timeZone stays authoritative")
+    void shouldRejectTimeOnlyAndOffsetBearingPatterns() {
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("03:04:05", "HH:mm:ss", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("time-only patterns are not supported");
+
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05 +08:00", "yyyy-MM-dd HH:mm:ss XXX", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("pattern must not contain an offset");
+
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05 UTC", "yyyy-MM-dd HH:mm:ss z", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("pattern must not contain a zone");
     }
 }

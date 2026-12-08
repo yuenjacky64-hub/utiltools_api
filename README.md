@@ -46,7 +46,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
-| **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, current global time |
+| **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, custom-pattern parsing, current global time |
 | **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
@@ -149,6 +149,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/datetime/range` | Enumerate a bounded, ordered list of `yyyy-MM-dd` dates between two dates with a `DAYS`/`WEEKS`/`MONTHS`/`YEARS` unit, positive `step` (1–1000) and inclusive/exclusive end (max 1000 points) |
 | `POST` | `/api/v1/utils/datetime/overlap` | Report whether two half-open intervals `[startA, endA)` and `[startB, endB)` overlap and by how much: `overlap`, UTC `overlapStart`/`overlapEnd` (null when disjoint) and `overlapMillis` (0 when disjoint); bounds use the same auto-detect grammar as `diff` |
 | `POST` | `/api/v1/utils/datetime/cron/next` | Expand a cron expression (5-field, 6-field with seconds, or a Spring `@` macro such as `@daily`) into exactly `count` (1–100, default 5) occurrences strictly after `from` in the requested IANA `timeZone` (default UTC); each run carries its UTC ISO instant, ISO-offset local date-time and `epochMillis`, ordered and DST-aware |
+| `POST` | `/api/v1/utils/datetime/parse` | Parse an `input` date-time string with a caller-supplied `pattern` (`java.time` syntax, SMART resolver) in the requested IANA `timeZone` (default UTC); date-time and date-only patterns are accepted and a date-only pattern resolves at midnight, while time-only or offset/zone-bearing patterns are a `400 BAD_REQUEST` so `timeZone` stays authoritative. Returns `epochMillis`, `epochSeconds`, `isoUtc`, `timeZone`, ISO offset `localDateTime` and `offset` (`+HH:MM`); journalled as `DATETIME_PARSE` |
 | `GET` | `/api/v1/utils/datetime/current` | Fetch current time in UTC and target timezone |
 | `GET` | `/api/v1/utils/datetime/timezones` | List IANA timezones with current UTC offsets, optionally filtered by `prefix` |
 | `GET` | `/api/v1/utils/datetime/week` | Resolve a yyyy-MM-dd date to ISO week-year, week, day of week, day of year and weekend flag (2024-12-30 is 2025-W01); read-only, not journalled |
@@ -1965,9 +1966,9 @@ populated only when a cached result is served).
 
 ## 🧾 Operation Journal & Replay Verification
 
-All forty-seven journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All forty-eight journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
-`datetime/overlap`, `datetime/cron-next`, `crypto/hash`, `crypto/hmac/verify`,
+`datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,

@@ -12,6 +12,7 @@ public enum OperationType {
     DATETIME_RANGE(true),
     DATETIME_OVERLAP(true),
     DATETIME_CRON_NEXT(true),
+    DATETIME_PARSE(true),
     DATETIME_CURRENT(false),
     CRYPTO_HASH(true),
     CRYPTO_HMAC_VERIFY(true),
