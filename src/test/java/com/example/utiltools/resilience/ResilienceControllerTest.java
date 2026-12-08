@@ -12,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -93,6 +94,103 @@ class ResilienceControllerTest {
         for (int i = 0; i < 10 && circuitBreaker.state() != CircuitState.OPEN; i++) {
             try {
                 circuitBreaker.execute(() -> {
+                    throw new IllegalStateException("forced failure");
+                });
+            } catch (RuntimeException expected) {
+                // expected: the delegate's own exception is rethrown (or the breaker fast-fails)
+            }
+        }
+    }
+
+    /**
+     * Capacity pressure is exercised on the shared bean: every tracked machine is quarantined, so a
+     * new fingerprint is refused rather than evicting one. The operator reset of the default
+     * fingerprint stays a single {@code OPERATOR_RESET} row while that pressure is live.
+     */
+    @Test
+    @DisplayName("GET /api/v1/utils/resilience exposes capacity pressure and reset stays a single row")
+    void shouldExposeCapacityPressureAndKeepOperatorResetSingle() throws Exception {
+        int bound = circuitBreaker.maxFingerprints();
+
+        // The context (and therefore the machine map) is shared with the other tests of this class,
+        // so keep admitting fingerprints until the bound is reached *and* every machine is
+        // quarantined: while a CLOSED leftover remains, admission evicts it instead of growing.
+        for (int i = 0; i < bound * 2; i++) {
+            if (circuitBreaker.fingerprintStates().size() == bound
+                    && circuitBreaker.fingerprintStates().stream()
+                            .allMatch(CircuitBreaker.FingerprintStateView::quarantined)) {
+                break;
+            }
+            tripFingerprint("cap-" + i);
+        }
+        assertThat(circuitBreaker.fingerprintStates())
+                .hasSize(bound)
+                .allMatch(CircuitBreaker.FingerprintStateView::quarantined);
+
+        long rejectedBefore = circuitBreaker.rejectedAdmissions();
+        long evictedBefore = circuitBreaker.evictedClosed();
+        assertThatThrownBy(() -> circuitBreaker.execute("cap-overflow", () -> "reached"))
+                .isInstanceOf(CircuitBreakerOpenException.class);
+        long rejectedAfter = rejectedBefore + 1;
+        assertThat(circuitBreaker.rejectedAdmissions()).isEqualTo(rejectedAfter);
+        assertThat(circuitBreaker.evictedClosed()).isEqualTo(evictedBefore);
+
+        mockMvc.perform(get("/api/v1/utils/resilience"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.maxFingerprints").value(bound))
+                .andExpect(jsonPath("$.data.evictedClosed").value(evictedBefore))
+                .andExpect(jsonPath("$.data.rejectedAdmissions").value(rejectedAfter))
+                .andExpect(jsonPath("$.data.fingerprints.length()").value(bound));
+
+        tripBreaker(); // order-independent: the default machine is OPEN for the operator reset
+        int openFailures = circuitBreaker.consecutiveFailures();
+        assertThat(openFailures).isPositive();
+        long defaultResetsBefore = defaultOperatorResets();
+        String body = """
+                {
+                    "expectedState": "OPEN",
+                    "expectedConsecutiveFailures": %d
+                }
+                """.formatted(openFailures);
+
+        mockMvc.perform(post("/api/v1/utils/resilience/reset")
+                        .header("X-Client-Fingerprint", Fingerprints.DEFAULT)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.fingerprint").value(Fingerprints.DEFAULT))
+                .andExpect(jsonPath("$.data.transition.trigger").value("OPERATOR_RESET"));
+
+        // The audit ring is shared with the other tests of this context, so count the operator
+        // resets of the fingerprint this request named: the POST must book exactly one row.
+        assertThat(defaultOperatorResets()).isEqualTo(defaultResetsBefore + 1);
+        assertThat(circuitBreaker.rejectedAdmissions()).isEqualTo(rejectedAfter);
+
+        // Leave the shared machine map evictable again: the quarantine proved above is done with,
+        // so reset the fingerprints this test opened back to CLOSED.
+        for (CircuitBreaker.FingerprintStateView view : circuitBreaker.fingerprintStates()) {
+            if (view.fingerprint().startsWith("cap-") && view.state() == CircuitState.OPEN
+                    && !view.probeInFlight()) {
+                circuitBreaker.reset(view.fingerprint(), CircuitState.OPEN,
+                        view.consecutiveFailures());
+            }
+        }
+    }
+
+    /** Counts the {@code OPERATOR_RESET} rows booked for the default fingerprint. */
+    private long defaultOperatorResets() {
+        return circuitBreaker.auditTrail()
+                .recent(circuitBreaker.auditTrail().capacity()).stream()
+                .filter(entry -> entry.trigger() == CircuitTrigger.OPERATOR_RESET)
+                .filter(entry -> Fingerprints.DEFAULT.equals(entry.fingerprint()))
+                .count();
+    }
+
+    private void tripFingerprint(String fingerprint) {
+        for (int i = 0; i < 10 && circuitBreaker.state(fingerprint) != CircuitState.OPEN; i++) {
+            try {
+                circuitBreaker.execute(fingerprint, () -> {
                     throw new IllegalStateException("forced failure");
                 });
             } catch (RuntimeException expected) {

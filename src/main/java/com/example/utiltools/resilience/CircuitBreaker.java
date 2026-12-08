@@ -34,9 +34,12 @@ import java.util.function.Supplier;
  * {@code OPEN} it is <em>isolated</em>: a second audit row with trigger {@code QUARANTINE} names the
  * fingerprint that was quarantined.</p>
  *
- * <p>The machine map is bounded ({@code maxFingerprints}); a new key evicts the least-recently-used
- * {@code CLOSED} machine, and only when every machine is non-{@code CLOSED} does it evict the
- * least-recently-used machine overall. Read-only accessors never create a machine.</p>
+ * <p>The machine map is bounded ({@code maxFingerprints}). A new key evicts the least-recently-used
+ * {@code CLOSED} machine and only ever a {@code CLOSED} one, so capacity pressure can never clear an
+ * {@code OPEN} or {@code HALF_OPEN} quarantine. When the map is full and every machine is
+ * quarantined, the new fingerprint is refused with a {@link CircuitBreakerOpenException} and exactly
+ * one bounded {@link CircuitTrigger#CAPACITY_EXHAUSTED} audit row instead of evicting quarantine
+ * state. Read-only accessors never create, remove or reorder a machine.</p>
  */
 public final class CircuitBreaker {
 
@@ -54,6 +57,10 @@ public final class CircuitBreaker {
     private final Map<String, Machine> machines = new LinkedHashMap<>(16, 0.75f, true);
     /** Marks the thread that already won admission, so a nested guarded call is not counted twice. */
     private final ThreadLocal<Admission> admittedGeneration = new ThreadLocal<>();
+    /** {@code CLOSED} machines removed because a new fingerprint needed a slot. */
+    private long evictedClosed;
+    /** New-fingerprint admissions refused because every machine was quarantined. */
+    private long rejectedAdmissions;
 
     public CircuitBreaker(String name, CircuitBreakerConfig config, AuditTrail auditTrail, Clock clock) {
         this(name, config, auditTrail, clock, DEFAULT_MAX_FINGERPRINTS);
@@ -236,6 +243,16 @@ public final class CircuitBreaker {
         return maxFingerprints;
     }
 
+    /** Capacity-pressure counter: how many {@code CLOSED} machines capacity evicted. Read-only. */
+    public synchronized long evictedClosed() {
+        return evictedClosed;
+    }
+
+    /** Capacity-pressure counter: how many new-fingerprint admissions were refused. Read-only. */
+    public synchronized long rejectedAdmissions() {
+        return rejectedAdmissions;
+    }
+
     public synchronized int consecutiveFailures() {
         return consecutiveFailuresFor(Fingerprints.DEFAULT);
     }
@@ -309,6 +326,9 @@ public final class CircuitBreaker {
      *
      * @return the admission the caller must book its outcome with; {@code generation == 0} for a
      *         CLOSED admission, otherwise the claimed HALF_OPEN probe generation
+     * @throws CircuitBreakerOpenException when the fingerprint's circuit is open, or when a new
+     *         fingerprint is refused because every tracked machine is quarantined at the capacity
+     *         bound; the delegate is never invoked in either case
      */
     public Admission admit(String fingerprint) {
         String key = Fingerprints.normalize(fingerprint);
@@ -372,32 +392,27 @@ public final class CircuitBreaker {
         return machine == null ? null : machine.probeLeaseExpiresAt;
     }
 
-    /** Read-only lookup: never registers a machine. Caller must hold the monitor (access order). */
+    /**
+     * Read-only, order-preserving lookup: never registers a machine and never reorders the
+     * access-ordered map. {@code machines.get()} would move the entry to the tail, so polling a
+     * status accessor could steer which machine a later admission evicts; iterating the entry set
+     * does not count as an access on a {@link LinkedHashMap}. Caller must hold the monitor.
+     */
     private Machine peek(String fingerprint) {
-        return machines.get(Fingerprints.normalize(fingerprint));
-    }
-
-    /** Lookup-or-create. Caller must hold the monitor (access order). */
-    private Machine machineFor(String key) {
-        Machine existing = machines.get(key);
-        if (existing != null) {
-            return existing;
-        }
-        evictIfFull();
-        Machine created = new Machine(key);
-        machines.put(key, created);
-        return created;
+        return scan(Fingerprints.normalize(fingerprint));
     }
 
     /**
-     * Read-only, order-preserving lookup for the operator reset: {@code machines} is an
-     * access-ordered LRU map, so {@code get()} would move the entry to the tail and let a refused
-     * reset change the eviction order. A linear scan over the entry set does not count as an
-     * access, and the key is already well-formed, so no normalisation is needed here.
-     * Caller must hold the monitor.
+     * Read-only, order-preserving lookup for the operator reset. The key is already well-formed, so
+     * no normalisation is needed here. Caller must hold the monitor.
      */
     private Machine existingMachine(String key) {
-        for (java.util.Map.Entry<String, Machine> entry : machines.entrySet()) {
+        return scan(key);
+    }
+
+    /** Order-preserving key scan; the shared body of {@link #peek} and {@link #existingMachine}. */
+    private Machine scan(String key) {
+        for (Map.Entry<String, Machine> entry : machines.entrySet()) {
             if (entry.getKey().equals(key)) {
                 return entry.getValue();
             }
@@ -406,30 +421,53 @@ public final class CircuitBreaker {
     }
 
     /**
-     * Caller must hold the monitor. Keeps {@code machines.size() < maxFingerprints} so the following
-     * insert cannot exceed the bound: the least-recently-used CLOSED machine goes first, and only when
-     * every machine is non-CLOSED does the least-recently-used one overall go.
+     * Lookup-or-create. Caller must hold the monitor (access order, so the admission path may touch
+     * recency).
+     *
+     * @throws CircuitBreakerOpenException when the map is full and every machine is quarantined;
+     *         nothing is created, evicted or mutated in that case
      */
-    private void evictIfFull() {
+    private Machine machineFor(String key) {
+        Machine existing = machines.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (!makeRoomForNewFingerprint()) {
+            refuseNewFingerprint(key);
+        }
+        Machine created = new Machine(key);
+        machines.put(key, created);
+        return created;
+    }
+
+    /**
+     * Caller must hold the monitor. True when a slot is free, evicting the least-recently-used
+     * {@code CLOSED} machine if the map is at its bound. Never evicts an {@code OPEN} or
+     * {@code HALF_OPEN} machine: {@code false} means every tracked machine is quarantined.
+     */
+    private boolean makeRoomForNewFingerprint() {
         if (machines.size() < maxFingerprints) {
-            return;
+            return true;
         }
-        String victim = null;
-        for (Map.Entry<String, Machine> entry : machines.entrySet()) {
+        for (Iterator<Map.Entry<String, Machine>> entries = machines.entrySet().iterator();
+                entries.hasNext(); ) {
+            Map.Entry<String, Machine> entry = entries.next();
             if (entry.getValue().state == CircuitState.CLOSED) {
-                victim = entry.getKey();
-                break;
+                entries.remove();
+                evictedClosed++;
+                return true;
             }
         }
-        if (victim == null) {
-            Iterator<String> leastRecentlyUsed = machines.keySet().iterator();
-            if (leastRecentlyUsed.hasNext()) {
-                victim = leastRecentlyUsed.next();
-            }
-        }
-        if (victim != null) {
-            machines.remove(victim);
-        }
+        return false;
+    }
+
+    /** Caller must hold the monitor. Records exactly one bounded row and refuses the admission. */
+    private void refuseNewFingerprint(String key) {
+        rejectedAdmissions++;
+        String reason = "fingerprint capacity exhausted: maxFingerprints=" + maxFingerprints;
+        auditTrail.record(name, key, CircuitState.CLOSED, CircuitState.CLOSED,
+                CircuitTrigger.CAPACITY_EXHAUSTED, reason);
+        throw new CircuitBreakerOpenException(CircuitState.CLOSED, null, reason);
     }
 
     private boolean isLeaseLive(Machine machine, Instant now) {

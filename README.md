@@ -1859,6 +1859,10 @@ read-only by `GET /api/v1/utils/resilience` and driven by hand with `POST /api/v
     "probeLeaseExpiresAt": "2026-01-01T00:00:40Z",
     "auditCapacity": 1024,
     "audit": [],
+    "fingerprints": [],
+    "maxFingerprints": 256,
+    "evictedClosed": 0,
+    "rejectedAdmissions": 0,
     "fallbackCache": {
       "hits": 0,
       "misses": 3,
@@ -1878,7 +1882,22 @@ read-only by `GET /api/v1/utils/resilience` and driven by hand with `POST /api/v
 | :--- | :--- |
 | `probeInFlight` | `true` while a `HALF_OPEN` probe claim is held and its lease has not expired |
 | `probeLeaseExpiresAt` | Deadline of that claim (`null` when the breaker holds no claim) |
+| `fingerprints` | Per-fingerprint breakdown, sorted by `fingerprint`: `fingerprint` (normalised), `state`, `consecutiveFailures`, `consecutiveSuccesses`, `resetAt`, `probeInFlight`, `probeLeaseExpiresAt` and `quarantined` (`true` unless the state is `CLOSED`) |
+| `maxFingerprints` | Configured bound on tracked fingerprints (`utiltools.resilience.max-fingerprints`) |
+| `evictedClosed` | Count of `CLOSED` machines evicted by capacity pressure (only `CLOSED` machines are ever victims) |
+| `rejectedAdmissions` | Count of new-fingerprint admissions refused because every tracked machine was `OPEN` / `HALF_OPEN` |
 | `fallbackCache` | Last-known-good cache snapshot: `hits`, `misses`, `expired`, `evictions`, live `size`, and the configured `ttlMillis` / `maxEntries`. `misses` counts every opt-in lookup that found nothing usable, including expired entries |
+
+Capacity: the breaker keeps one machine per normalised fingerprint, bounded by `maxFingerprints`. When the map is
+full, the least-recently-used **`CLOSED`** machine is evicted and counted in `evictedClosed`; an `OPEN` or
+`HALF_OPEN` quarantine is never a victim, so capacity pressure can never clear a quarantine or its counters. If
+every tracked machine is `OPEN` / `HALF_OPEN`, the new fingerprint is refused instead: the guarded call fails
+closed with `503` `CIRCUIT_OPEN` and a bounded reason (`fingerprint capacity exhausted: maxFingerprints=256`),
+the delegate is never invoked, no machine is created or mutated, and exactly one `CAPACITY_EXHAUSTED` audit row
+naming the fingerprint and the bound is written. `rejectedAdmissions` counts those refusals, so sustained
+pressure is visible rather than silent. Read-only lookups (`state`, `consecutiveFailures`,
+`consecutiveSuccesses`, `resetAt`, `probeInFlight`, `probeLeaseExpiresAt`, `fingerprints`) never reorder the
+access-ordered machine map, so status polling cannot change which `CLOSED` machine is evicted next.
 
 Recovery: while a probe lease is live a concurrent caller is refused with `503` `CIRCUIT_OPEN` and reason
 `probe already in flight`. Once the lease expires the claim is superseded — the superseded generation can no
@@ -1889,6 +1908,7 @@ ignored — and the next admitted caller claims a fresh generation. The schedule
 | Property | Default | Purpose |
 | :--- | :--- | :--- |
 | `utiltools.resilience.probe-lease-seconds` | `10` | Lifetime of a `HALF_OPEN` probe claim before it may be superseded |
+| `utiltools.resilience.max-fingerprints` | `256` | Hard bound on tracked fingerprints (minimum `1`); capacity pressure may only evict a `CLOSED` machine |
 | `utiltools.resilience.probe-reaper-interval-ms` | `5000` | Fixed delay between scheduled sweeps that release expired leases |
 | `utiltools.resilience.fallback-cache-ttl-ms` | `60000` | Age after which a last-known-good fallback entry is expired and no longer served |
 | `utiltools.resilience.fallback-cache-max-entries` | `256` | Hard cap on cached fallback entries; the oldest entry is evicted first |
