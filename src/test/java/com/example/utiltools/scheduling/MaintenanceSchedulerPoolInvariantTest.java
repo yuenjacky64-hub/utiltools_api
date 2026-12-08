@@ -239,6 +239,9 @@ class MaintenanceSchedulerPoolInvariantTest {
         }))
                 .isInstanceOf(RejectedExecutionException.class)
                 .hasMessageContaining("rejected");
+        assertThat(scheduler.rejectionCount())
+                .as("DOD-06: one thrown recorder, one journalled rejection, counter == 1")
+                .isEqualTo(1L);
 
         // Spring-facing path: TaskRejectedException is a RejectedExecutionException, so a caller
         // that only knows the JDK type is never surprised by the journalling failure.
@@ -249,7 +252,9 @@ class MaintenanceSchedulerPoolInvariantTest {
         assertThat(recorded)
                 .as("the handler still attempted both journalling calls")
                 .hasValue(2);
-        assertThat(scheduler.rejectionCount()).isEqualTo(2L);
+        assertThat(scheduler.rejectionCount())
+                .as("two refusals, exactly one journalled rejection each (DOD-06)")
+                .isEqualTo(2L);
         assertThat(scheduler.getScheduledThreadPoolExecutor().getQueue()).isEmpty();
         assertThat(inFlight(scheduler))
                 .as("INV-POOL-4: a refused submission never enters a bucket")

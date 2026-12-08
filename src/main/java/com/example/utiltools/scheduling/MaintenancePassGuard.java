@@ -89,12 +89,18 @@ import java.util.concurrent.atomic.AtomicReference;
  *       it dies, by the tick that never handed the slot over, or by {@link #detachAbandoned} — and
  *       the counter never goes below zero. A detached thread's later exit therefore drifts
  *       nothing.</li>
- *   <li><strong>INV-GATE-5 (dead-slot recovery).</strong> {@link #reset} refuses with
- *       {@code ATTEMPT_ALIVE} whenever the abandoned slot is non-null, alive or not, and
- *       {@link #detachAbandoned} refuses with {@code NO_ABANDONED_ATTEMPT} once that attempt has
- *       exited. A dead slot is therefore cleared only by the next tick's compare-and-clear: operators
- *       recover it by waiting one tick, never by detaching. Allowing detach to free a dead slot would
- *       double-release the unit the tick already reclaimed.</li>
+ *   <li><strong>INV-GATE-5 (dead-slot recovery).</strong> The slot is cleared by the attempt thread
+ *       itself as it dies ({@code Attempt#run}'s {@code finally}), so a <em>live</em> abandoned
+ *       attempt is the only steady state an observer ever sees from the public API: once
+ *       {@code Thread#isAlive()} answers {@code false}, the unit has already been released and the
+ *       slot already holds {@code null}. One window escapes that self-clear — the publication window
+ *       between a lane's {@code abandoned.set(attempt)} and its own dead-slot compare-and-clear,
+ *       where a lane that dies (an {@link Error}, say) can leave a terminated attempt published.
+ *       {@link #reset} therefore checks only {@code abandoned.get() != null}, alive or not, and
+ *       refuses with {@code ATTEMPT_ALIVE}; {@link #detachAbandoned} refuses that same dead slot with
+ *       {@code NO_ABANDONED_ATTEMPT} because its live check comes first. Such a slot is reclaimed by
+ *       the next tick's compare-and-clear, never by a detach: allowing detach to free a dead slot
+ *       would double-release the unit the attempt's own death already released.</li>
  * </ul>
  */
 public final class MaintenancePassGuard {
@@ -360,10 +366,13 @@ public final class MaintenancePassGuard {
      * other precondition is the breaker's ({@link CircuitBreaker#reset}); a refusal therefore never
      * moves state, a counter, a timestamp or an audit row.</p>
      *
-     * <p><strong>INV-GATE-5.</strong> The abandoned slot is checked unconditionally: a slot whose
-     * attempt has already exited is still a dead slot and still refuses {@code ATTEMPT_ALIVE}, because
-     * only the next tick's compare-and-clear may reclaim that unit. Operators recover a dead slot by
-     * waiting one tick — never by detaching it, which refuses {@code NO_ABANDONED_ATTEMPT}.</p>
+     * <p><strong>INV-GATE-5.</strong> The abandoned slot is checked unconditionally — {@code
+     * abandoned.get() != null}, with no {@code isAlive()} test. The attempt thread clears its own slot
+     * as it dies, so the check never needs liveness for the steady state; it is unconditional because
+     * the one residue that survives the self-clear is a terminated attempt published by a lane that
+     * died inside the publication window, and that residue must keep refusing {@code ATTEMPT_ALIVE}
+     * until the next tick's compare-and-clear reclaims it. Operators recover a dead slot by waiting one
+     * tick — never by detaching it, which refuses {@code NO_ABANDONED_ATTEMPT}.</p>
      *
      * @throws PassResetConflictException when the reset is refused; nothing has been mutated
      */
@@ -400,7 +409,9 @@ public final class MaintenancePassGuard {
      * <strong>INV-GATE-4</strong> releases the slot unit exactly once: the compare-and-clear is the
      * single winner, so a replayed token cannot double-release and the detached thread's own late exit
      * drifts nothing. <strong>INV-GATE-5</strong> refuses a dead slot with
-     * {@code NO_ABANDONED_ATTEMPT}.</p>
+     * {@code NO_ABANDONED_ATTEMPT}: the liveness test precedes the token compare, so the terminated
+     * attempt a lane can leave behind in the publication window is reclaimed by the next tick's
+     * compare-and-clear and never released a second time here.</p>
      *
      * @throws PassResetConflictException when there is no live abandoned attempt
      *         ({@code NO_ABANDONED_ATTEMPT}) or the token does not match

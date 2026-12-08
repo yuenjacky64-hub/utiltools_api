@@ -8,12 +8,14 @@ import com.example.utiltools.scheduling.MaintenancePassGuard.PassSnapshot;
 import com.example.utiltools.scheduling.MaintenancePassGuard.PassSuspensionSnapshot;
 import com.example.utiltools.scheduling.MaintenancePassGuard.SuspensionSnapshot;
 import com.example.utiltools.scheduling.PassSuspensionConflictException.Kind;
+import java.lang.reflect.Field;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -323,6 +325,60 @@ final class MaintenancePassGuardRefusalOrderTest {
     }
 
     @Test
+    @DisplayName("INV-GATE-5: a dead slot refuses reset and detach and the next tick reclaims it")
+    void shouldRefuseADeadSlotAndLetTheNextTickReclaimIt() {
+        failOnce();
+        failOnce();
+        Abandoned abandoned = abandonAttempt();
+        AtomicReference<Object> slot = abandonedSlot();
+        Object attempt = slot.get();
+        assertThat(attempt).as("the timed-out tick published its attempt").isNotNull();
+
+        // The wedged body wakes up: the attempt thread clears its own slot as it dies (INV-GATE-5),
+        // so "terminated attempt still published" is a state no public call can reach.
+        releaseAttempt(abandoned);
+        awaitTrue(() -> !row().overrunning(), "the exited attempt cleared its own slot");
+        assertThat(slot.get()).isNull();
+
+        // Republish the terminated attempt: exactly the residue a lane leaves when it dies between
+        // publishing the slot and its own dead-slot compare-and-clear (the publication window).
+        slot.set(attempt);
+        PassSnapshot dead = row();
+        assertThat(abandoned.thread().isAlive()).isFalse();
+        assertThat(dead.overrunning()).isTrue();
+        assertThat(dead.abandonedAttemptId()).isEqualTo(abandoned.attemptId());
+        assertThat(dead.state()).isEqualTo(CircuitState.OPEN);
+        int auditBefore = guard.auditSize();
+
+        // The slot check is unconditional, so a slot whose attempt already exited still refuses...
+        assertResetRefused(() -> guard.reset(PASS, CircuitState.OPEN, FAILURE_THRESHOLD),
+                PassResetConflictException.Reason.ATTEMPT_ALIVE);
+        assertThat(row()).isEqualTo(dead);
+        assertThat(guard.auditSize()).isEqualTo(auditBefore);
+
+        // ...and the liveness test precedes the token compare, so detach refuses it instead of
+        // releasing a unit the attempt's own death already released (no double release).
+        assertResetRefused(
+                () -> guard.detachAbandoned(PASS, abandoned.attemptId(), "reclaim the dead slot"),
+                PassResetConflictException.Reason.NO_ABANDONED_ATTEMPT);
+        assertThat(row()).isEqualTo(dead);
+        assertThat(guard.liveAttemptThreads()).isZero();
+
+        // Only the next tick's compare-and-clear reclaims it: operators wait one tick, never detach.
+        AtomicInteger ticks = new AtomicInteger();
+        guard.run(PASS, ticks::incrementAndGet);
+        assertThat(row().abandonedAttemptId()).isNull();
+        assertThat(row().overrunning()).isFalse();
+        assertThat(row().lastOutcome()).isEqualTo(MaintenancePassGuard.Outcome.SKIPPED);
+        assertThat(ticks).as("a skipped tick never invokes the body").hasValue(0);
+
+        PassSnapshot reset = guard.reset(PASS, CircuitState.OPEN, FAILURE_THRESHOLD);
+        assertThat(reset.state()).isEqualTo(CircuitState.CLOSED);
+        assertThat(reset.consecutiveFailures()).isZero();
+        assertThat(reset.resets()).isEqualTo(1L);
+    }
+
+    @Test
     @DisplayName("INV-GATE-2: duplicate, stale and foreign-token refusals keep the 409 contract intact")
     void shouldKeepGatesAndCountersFrozenOnEverySiblingRefusal() {
         PassSuspensionSnapshot gate = guard.suspend(PASS, "incident: reaper runaway");
@@ -510,10 +566,38 @@ final class MaintenancePassGuardRefusalOrderTest {
         return latch;
     }
 
+    /**
+     * The private {@code AtomicReference} slot that publishes this pass's abandoned attempt.
+     *
+     * <p>Reached reflectively on purpose: the publication window {@code INV-GATE-5} defends is not
+     * reachable through the public API (the attempt thread clears the slot as it dies), so the dead
+     * slot is reproduced by republishing a <em>terminated</em> attempt — the exact residue a lane
+     * leaves when it dies between the publication and its own dead-slot compare-and-clear.</p>
+     */
+    @SuppressWarnings("unchecked")
+    private AtomicReference<Object> abandonedSlot() {
+        try {
+            Field states = MaintenancePassGuard.class.getDeclaredField("states");
+            states.setAccessible(true);
+            Object state = ((Map<MaintenancePass, Object>) states.get(guard)).get(PASS);
+            Field slot = state.getClass().getDeclaredField("abandoned");
+            slot.setAccessible(true);
+            return (AtomicReference<Object>) slot.get(state);
+        } catch (ReflectiveOperationException missing) {
+            throw new AssertionError(
+                    "MaintenancePassGuard no longer holds a per-pass abandoned slot", missing);
+        }
+    }
+
     private static String quote(String reason) {
         return reason.length() > 12 ? "\"" + reason.substring(0, 12) + "...\"" : "\"" + reason + "\"";
     }
 
+    /**
+     * Bounded 10 s sleep-poll: the guard's exit paths are lock-free writes the test cannot hook, so the
+     * observable transition is waited for rather than joined. Every use is followed by a deterministic
+     * assertion on the state the poll was waiting for, and the poll fails loudly instead of hanging.
+     */
     private static void awaitTrue(BooleanSupplier condition, String what) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
