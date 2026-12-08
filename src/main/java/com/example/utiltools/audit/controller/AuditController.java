@@ -7,6 +7,7 @@ import com.example.utiltools.audit.dto.AuditReplayAbortRequest;
 import com.example.utiltools.audit.dto.AuditReplayQuarantineResetRequest;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
+import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
 import com.example.utiltools.audit.model.ReplayAbortRecord;
@@ -56,11 +57,14 @@ public class AuditController {
     }
 
     @GetMapping("/entries")
-    @Operation(summary = "List journal entries", description = "Returns the newest entries first, optionally filtered by state")
+    @Operation(summary = "List journal entries", description = "Returns the newest entries first, optionally filtered by state and by operation "
+            + "(e.g. `operation=MAINTENANCE_SCHEDULER_REJECT` for pool refusals)")
     public ApiResponse<List<AuditEntry>> list(
             @RequestParam(value = "limit", required = false, defaultValue = "50") int limit,
-            @RequestParam(value = "state", required = false) JournalState state) {
-        return ApiResponse.success(journal.list(limit, state), "Audit entries retrieved successfully");
+            @RequestParam(value = "state", required = false) JournalState state,
+            @RequestParam(value = "operation", required = false) OperationType operation) {
+        return ApiResponse.success(journal.list(limit, state, operation),
+                "Audit entries retrieved successfully");
     }
 
     @GetMapping("/entries/{id}")

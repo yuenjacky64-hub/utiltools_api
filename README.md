@@ -210,7 +210,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/jobs` | List job snapshots newest first; optional `status` filter and `limit` (default `20`, clamped to `1..100`) |
 | `GET` | `/api/v1/utils/jobs/redrives` | Read-only operator view of the accepted redrive history, newest first; optional `limit` (default `20`, clamped to `1..100`). Each bounded record carries only `jobId`, `previousAttempt`, `newAttempt`, `previousMaxAttempts`, `newMaxAttempts`, `redrives` and `redrivenAt` - no item payloads, no secrets, no request bodies |
 | `GET` | `/api/v1/utils/jobs/quarantine-status` | Read-only operator view of the batch-hash failover budget: the configured `utiltools.jobs.max-auto-failovers`, whether automatic lease-expiry failover is enabled, the count of non-terminal jobs whose budget is spent, and the `FAILED` (`EXECUTION_LEASE_EXPIRED`) / `QUEUED` / retained counts; never submits, retries, cancels, evicts or reaps |
-| `GET` | `/api/v1/utils/audit/entries` | List journal entries (newest first) with optional `limit` & `state` filters |
+| `GET` | `/api/v1/utils/audit/entries` | List journal entries (newest first) with optional `limit`, `state` & `operation` filters |
 | `GET` | `/api/v1/utils/audit/entries/{id}` | Fetch a single journal entry (redacted request/result) |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay` | Replay a deterministic SUCCEEDED entry and verify the outcome |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/abort` | Operator abort of a live `IN_PROGRESS` replay claim: `200` with the untouched entry and `replay.state` `ABORTED`; `400` `VALIDATION_ERROR` for a blank/oversized `claimId` or an oversized `reason`, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live claim, a stale `claimId`, an expired lease or a terminal replay; idempotent for the current `claimId` |
@@ -4247,6 +4247,28 @@ termination; maintenance threads are daemons, so a zero grace period never block
 | `activeThreadCount` | Threads currently executing a maintenance pass |
 | `completedTaskCount` | Total pass executions completed since startup |
 | `queueDepth` | Passes currently waiting for a free lane |
+
+### Refused submissions (scheduler rejections)
+
+The shared pass pool is built with a `RejectedExecutionHandler`, so a submission the pool cannot
+accept is no longer lost silently. Rejection is recorded **and** still thrown at the submitter:
+
+- the pool appends one `MAINTENANCE_SCHEDULER_REJECT` journal entry *before* the throw, payload-free
+  (`taskType`, `poolSize`, `activeCount`, `queueDepth`, `shuttingDown`), closed `SUCCEEDED` and
+  marked non-replayable — a refusal is pool state at one instant, not a deterministic operation;
+- a submitter on an HTTP request thread answers `429` with `error` `RESOURCE_EXHAUSTED` and the
+  request's `requestId`, which is the same correlation id carried by the journal entry;
+- a failing journal write is swallowed: the caller-visible refusal is unchanged, and the process's
+  `rejectionCount()` remains the independent count of refusals. Retry the submission once capacity
+  frees; nothing was admitted, so a retry is not a duplicate.
+
+Operators read the refusals with the same route's `operation` filter:
+
+```bash
+curl -s 'http://localhost:8080/api/v1/utils/audit/entries?operation=MAINTENANCE_SCHEDULER_REJECT'
+```
+
+An unknown `operation` value answers `400` `BAD_REQUEST`; `state` composes with `operation`.
 
 ### Pass status endpoint
 
