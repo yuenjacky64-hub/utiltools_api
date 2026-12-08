@@ -37,11 +37,13 @@ import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonValidateRequest;
 import com.example.utiltools.json.dto.JsonValidateResponse;
 import com.example.utiltools.json.service.JsonService;
+import com.example.utiltools.resilience.Fingerprints;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -76,9 +78,15 @@ public class JsonController {
     }
 
     @PostMapping("/query")
-    @Operation(summary = "Query JSON using JSONPath", description = "Extracts nodes, objects, or arrays matching a standard JSONPath expression")
-    public ApiResponse<JsonQueryResponse> query(@Valid @RequestBody JsonQueryRequest request) {
-        JsonQueryResponse result = auditedOperations.query(request);
+    @Operation(summary = "Query JSON using JSONPath",
+            description = "Extracts nodes, objects, or arrays matching a standard JSONPath expression. "
+                    + "The optional X-Client-Fingerprint header ([A-Za-z0-9_.:-]{1,64}) selects the isolated "
+                    + "circuit breaker machine for this caller: an OPEN machine fast-fails only that fingerprint "
+                    + "with 503 CIRCUIT_OPEN. An absent, blank or malformed header uses the default machine; "
+                    + "the header is never a 400 and never part of the request body.")
+    public ApiResponse<JsonQueryResponse> query(@Valid @RequestBody JsonQueryRequest request,
+            @RequestHeader(value = Fingerprints.HEADER, required = false) String fingerprintHeader) {
+        JsonQueryResponse result = auditedOperations.query(request, Fingerprints.normalize(fingerprintHeader));
         return ApiResponse.success(result, "JSONPath executed successfully");
     }
 

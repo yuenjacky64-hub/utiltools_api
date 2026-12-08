@@ -1,6 +1,7 @@
 package com.example.utiltools.audit.service;
 
 import com.example.utiltools.audit.model.AuditEntry;
+import com.example.utiltools.audit.model.JsonQueryJournalRequest;
 import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.common.RequestContext;
 import com.example.utiltools.common.ReplayConflictException;
@@ -115,6 +116,7 @@ import com.example.utiltools.text.dto.TextWrapRequest;
 import com.example.utiltools.text.dto.TextWrapResponse;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import com.example.utiltools.text.service.TextService;
+import com.example.utiltools.resilience.Fingerprints;
 import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashMap;
@@ -293,10 +295,24 @@ public class AuditedOperations {
      * deterministic result.
      */
     public JsonQueryResponse query(JsonQueryRequest request) {
+        return query(request, Fingerprints.DEFAULT);
+    }
+
+    /**
+     * Journalled JSONPath query executed on the breaker machine of {@code fingerprint}.
+     *
+     * <p>The effective key is normalized once here and journalled with the query in an internal
+     * {@link JsonQueryJournalRequest} wrapper, so the entry records which caller was served without
+     * touching the public {@link JsonQueryRequest} body schema. Only the normalized key is stored:
+     * a raw, blank or malformed header value can never reach the journal.</p>
+     */
+    public JsonQueryResponse query(JsonQueryRequest request, String fingerprint) {
         OperationType type = request != null && request.staleFallbackRequested()
                 ? OperationType.JSON_QUERY_FALLBACK
                 : OperationType.JSON_QUERY;
-        return record(type, request, () -> jsonService.query(request));
+        String key = Fingerprints.normalize(fingerprint);
+        JsonQueryJournalRequest journalled = new JsonQueryJournalRequest(request, key);
+        return record(type, journalled, () -> jsonService.query(request, key));
     }
 
     public JsonFlattenResponse flatten(JsonFlattenRequest request) {
@@ -444,8 +460,11 @@ public class AuditedOperations {
             case JSON_FORMAT -> jsonService.format((JsonFormatRequest) request);
             case JSON_VALIDATE -> jsonService.validate((JsonValidateRequest) request);
             // liveOnly() strips the opt-in flag: replaying a stored opt-in request must never serve
-            // stale data or emit fallback metadata.
-            case JSON_QUERY -> jsonService.query(((JsonQueryRequest) request).liveOnly());
+            // stale data or emit fallback metadata. Replay runs through the query engine directly
+            // (JsonService.queryForReplay), never through the live breaker: a fingerprint that is
+            // OPEN now must not flip a previously SUCCEEDED entry to FAILED, and replay moves no
+            // counter, takes no probe lease and populates no fallback cache entry.
+            case JSON_QUERY -> jsonService.queryForReplay(unwrapJsonQuery(request));
             case JSON_FLATTEN -> jsonService.flatten((JsonFlattenRequest) request);
             case JSON_UNFLATTEN -> jsonService.unflatten((JsonUnflattenRequest) request);
             case JSON_MERGE_PATCH -> jsonService.mergePatch((JsonMergePatchRequest) request);
@@ -560,6 +579,22 @@ public class AuditedOperations {
             return number.intValue();
         }
         return 0;
+    }
+
+    /**
+     * Recovers the query from the internal journal wrapper. The stored journal tree is deliberately
+     * not used: replay resolves the in-memory value, so an entry written before this wiring (a bare
+     * {@link JsonQueryRequest}) still replays, and no type discriminator is published to clients.
+     */
+    private static JsonQueryRequest unwrapJsonQuery(Object request) {
+        if (request instanceof JsonQueryJournalRequest journalled && journalled.request() != null) {
+            return journalled.request().liveOnly();
+        }
+        if (request instanceof JsonQueryRequest query) {
+            return query.liveOnly();
+        }
+        throw new ReplayConflictException(null,
+                "a stored JSON query payload could not be resolved to a JSONPath query");
     }
 
     private static String stringOf(Object request, String key) {
