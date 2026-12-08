@@ -19,7 +19,13 @@ public class PassSuspensionConflictException extends RuntimeException {
     public enum Kind {
         ALREADY_SUSPENDED,
         TOKEN_MISMATCH,
-        NOT_SUSPENDED
+        NOT_SUSPENDED,
+        /** That one pass already has its own gate (REQ-01 per-pass routes). */
+        PASS_ALREADY_SUSPENDED,
+        /** That one pass still has a live abandoned attempt, so its gate must not be closed. */
+        PASS_ATTEMPT_ALIVE,
+        /** The process-wide gate is active and therefore governs all eight passes. */
+        PROCESS_WIDE_GATE_ACTIVE
     }
 
     private final Kind kind;
@@ -47,6 +53,25 @@ public class PassSuspensionConflictException extends RuntimeException {
     public static PassSuspensionConflictException notSuspended() {
         return new PassSuspensionConflictException(
                 "maintenance passes are not suspended", Kind.NOT_SUSPENDED, null);
+    }
+
+    /** That pass already has its own per-pass gate (REQ-01). */
+    public static PassSuspensionConflictException passAlreadySuspended(Instant suspendedAt) {
+        return new PassSuspensionConflictException(
+                "pass is already suspended", Kind.PASS_ALREADY_SUSPENDED, suspendedAt);
+    }
+
+    /** That pass's timed-out attempt is still alive, so closing its gate would hide the danger. */
+    public static PassSuspensionConflictException passAttemptAlive() {
+        return new PassSuspensionConflictException(
+                "pass has a live abandoned attempt; detach it before suspending",
+                Kind.PASS_ATTEMPT_ALIVE, null);
+    }
+
+    /** The process-wide gate is active, so per-pass gate state cannot be moved. */
+    public static PassSuspensionConflictException processWideGateActive(Instant suspendedAt) {
+        return new PassSuspensionConflictException(
+                "the process-wide gate is active", Kind.PROCESS_WIDE_GATE_ACTIVE, suspendedAt);
     }
 
     public Kind kind() {

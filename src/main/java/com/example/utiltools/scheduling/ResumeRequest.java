@@ -5,9 +5,11 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 
 /**
- * Body of {@code POST /api/v1/utils/maintenance/resume} (REQ-03): the exact active
- * {@code suspensionId}. A missing, blank or oversized token is {@code 400 VALIDATION_ERROR}; a
- * well-formed but stale token is {@code 409 PASS_SUSPENSION_CONFLICT} and changes nothing.
+ * Body of {@code POST /api/v1/utils/maintenance/resume} and
+ * {@code POST /api/v1/utils/maintenance/passes/{pass}/resume} (REQ-03): the exact active
+ * {@code suspensionId} — the process-wide token on the former route, that pass's own token on the
+ * latter. A missing, blank or oversized token is {@code 400 VALIDATION_ERROR}; a well-formed but
+ * stale token is {@code 409 PASS_SUSPENSION_CONFLICT} and changes nothing.
  */
 public record ResumeRequest(
         @NotBlank(message = "suspensionId is required")

@@ -71,7 +71,19 @@ public record MaintenancePassesResponse(
             /** Accepted {@code POST /passes/{pass}/detach} releases for this pass. */
             long detaches,
             /** When the last detach was accepted, or {@code null} if never. */
-            Instant lastDetachAt
+            Instant lastDetachAt,
+            /** Whether this pass has its own per-pass operator gate (REQ-01); the global gate is separate. */
+            boolean passSuspended,
+            /** Identifier of that per-pass gate, or {@code null} while {@link #passSuspended()} is false. */
+            String passSuspensionId,
+            /** When that per-pass gate was opened, or {@code null} while none is registered. */
+            Instant passSuspendedAt,
+            /** Operator reason carried by that per-pass gate, or {@code null}. */
+            String passSuspensionReason,
+            /** Ticks refused by this pass's own gate; the process-wide gate never moves it. */
+            long passSuspendedTicks,
+            /** When the last tick was refused by this pass's own gate, or {@code null} if never. */
+            Instant lastPassSuspendedAt
     ) {
     }
 
