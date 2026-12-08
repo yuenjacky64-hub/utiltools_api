@@ -113,6 +113,13 @@ public class TextService {
     /** REQ-01: the documented {@code text} budget for {@link #pad(TextPadRequest)}, in code points. */
     public static final int MAX_TEXT_PAD_CODE_POINTS = 1_000_000;
 
+    /**
+     * REQ-02: the documented {@code text} budget of {@link #stats(TextStatsRequest)} and
+     * {@link #htmlEntities(TextHtmlEntitiesRequest)}, measured in UTF-16 characters
+     * ({@link String#length()}) so it matches the {@code @Size(max = 1000000)} DTO bounds.
+     */
+    public static final int MAX_TEXT_CHARS = 1_000_000;
+
     /** REQ-03: the closed set of line operations accepted by {@link #lines(TextLinesRequest)}. */
     private static final String LINES_TRIM = "TRIM";
 
@@ -364,6 +371,9 @@ public class TextService {
      */
     public TextHtmlEntitiesResponse htmlEntities(TextHtmlEntitiesRequest request) {
         String text = request.text();
+        if (text != null && text.length() > MAX_TEXT_CHARS) {
+            throw new IllegalArgumentException("text must be at most 1000000 characters");
+        }
         String action = request.action().trim().toUpperCase(Locale.ROOT);
         String result = switch (action) {
             case ENCODE -> encodeHtmlEntities(text);
@@ -493,6 +503,9 @@ public class TextService {
 
     public TextStatsResponse stats(TextStatsRequest request) {
         String text = request.text();
+        if (text != null && text.length() > MAX_TEXT_CHARS) {
+            throw new IllegalArgumentException("text must be at most 1000000 characters");
+        }
         int characters = text.codePointCount(0, text.length());
         int charactersNoWhitespace = 0;
         for (int index = 0; index < text.length(); ) {

@@ -84,6 +84,8 @@ public class TextController {
             description = "ENCODE escapes & first, then <, >, \" and ' to &amp; &lt; &gt; &quot; &#39;. "
                     + "DECODE resolves those five named entities plus decimal (&#NN;) and hexadecimal (&#xHH;) "
                     + "numeric references; unknown or malformed references are preserved verbatim. "
+                    + "text is required, non-blank and at most 1000000 characters; a longer value is rejected with "
+                    + "400 VALIDATION_ERROR. "
                     + "The response echoes the action plus the result, whether it changed and the code-point length. "
                     + "Every call is journalled as TEXT_HTML_ENTITIES and can be replayed.")
     public ApiResponse<TextHtmlEntitiesResponse> htmlEntities(@Valid @RequestBody TextHtmlEntitiesRequest request) {
@@ -93,7 +95,8 @@ public class TextController {
     @PostMapping("/stats")
     @Operation(summary = "Compute text statistics",
             description = "Counts Unicode code points (with and without whitespace), words (letter/digit runs), lines and sentences "
-                    + "for the supplied text. Every call is journalled as TEXT_STATS and can be replayed.")
+                    + "for the supplied text. text is required, non-blank and at most 1000000 characters; a longer value "
+                    + "is rejected with 400 VALIDATION_ERROR. Every call is journalled as TEXT_STATS and can be replayed.")
     public ApiResponse<TextStatsResponse> stats(@Valid @RequestBody TextStatsRequest request) {
         TextStatsResponse result = auditedOperations.stats(request);
         return ApiResponse.success(result, "Text statistics computed successfully");
