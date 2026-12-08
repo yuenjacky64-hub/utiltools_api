@@ -188,6 +188,15 @@ public class CryptoService {
     }
 
     public HashResponse hash(HashRequest request) {
+        // Length caps mirror @Size(max = 8192) on HashRequest.content / HashRequest.secretKey so a direct
+        // (non-HTTP) caller cannot force unbounded digest work or HMAC key allocation.
+        if (request.content() != null && request.content().length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException("content must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
+        if (request.secretKey() != null && request.secretKey().length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "secretKey must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
         String rawAlgorithm = request.algorithm().trim().toUpperCase(Locale.ROOT);
         String standardAlg = normalizeAlgorithm(rawAlgorithm);
 

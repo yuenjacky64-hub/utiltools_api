@@ -96,6 +96,31 @@ class CryptoServiceTest {
     }
 
     @Test
+    @DisplayName("Should enforce the 8192-character content and secretKey caps on hash")
+    void shouldEnforceHashContentAndSecretKeyCaps() {
+        String atCap = "a".repeat(8192);
+        String overCap = "a".repeat(8193);
+
+        assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA-256", overCap, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+
+        assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA-256", "abc", overCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey must be at most 8192 characters");
+
+        // The guard is ">", not ">=": exactly 8192 characters is still hashed.
+        HashResponse digest = cryptoService.hash(new HashRequest("SHA-256", atCap, null));
+        assertThat(digest.isHmac()).isFalse();
+        assertThat(digest.algorithm()).isEqualTo("SHA-256");
+        assertThat(digest.digest()).hasSize(64);
+
+        HashResponse hmac = cryptoService.hash(new HashRequest("SHA-256", "abc", atCap));
+        assertThat(hmac.isHmac()).isTrue();
+        assertThat(hmac.algorithm()).isEqualTo("HmacSHA256");
+    }
+
+    @Test
     @DisplayName("Should generate the NIST SHA-384 vector for 'abc'")
     void hashSha384KnownVector() {
         HashResponse response = cryptoService.hash(new HashRequest("SHA-384", "abc", null));
