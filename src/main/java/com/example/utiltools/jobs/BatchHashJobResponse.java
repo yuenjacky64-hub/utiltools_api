@@ -57,6 +57,13 @@ import java.util.List;
  * and is never changed by a manual {@code POST /api/v1/utils/jobs/{jobId}/retry}. Being a primitive
  * it is serialised on every status, and the 18-component constructor of the previous shape still
  * compiles and reports {@code 0}.</p>
+ *
+ * <p>{@code redrives} and {@code maxRedrives} are the additive operator-redrive projection
+ * ({@code REQ-01}): {@code maxRedrives} is the effective {@code utiltools.jobs.max-redrives} budget
+ * ({@code 0} disables the route) and {@code redrives} is how many accepted
+ * {@code POST /api/v1/utils/jobs/{jobId}/redrive} calls this job has consumed. Both are primitives,
+ * so they are serialised on every status, and every earlier constructor shape still compiles and
+ * reports {@code 0}/{@code 0}.</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record BatchHashJobResponse(
@@ -78,8 +85,25 @@ public record BatchHashJobResponse(
         Instant deadlineAt,
         List<Integer> succeededItems,
         List<Integer> failedItems,
-        int autoFailovers
+        int autoFailovers,
+        int redrives,
+        int maxRedrives
 ) {
+
+    /**
+     * Backward-compatible constructor for callers compiled against the 19-component auto-failover
+     * shape: such a caller cannot express a redrive count or budget, so both are {@code 0}.
+     */
+    public BatchHashJobResponse(String jobId, String idempotencyKey, JobStatus status, int itemCount,
+            List<HashResponse> results, String error, Instant createdAt, Instant startedAt,
+            Instant completedAt, int attempt, int maxAttempts, List<JobAttempt> attempts,
+            Instant executionLeaseExpiresAt, Instant lastHeartbeatAt, int completedItems,
+            Instant deadlineAt, List<Integer> succeededItems, List<Integer> failedItems,
+            int autoFailovers) {
+        this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
+                attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt, completedItems,
+                deadlineAt, succeededItems, failedItems, autoFailovers, 0, 0);
+    }
 
     /**
      * Backward-compatible constructor for callers compiled against the 18-component per-item shape:
@@ -92,7 +116,7 @@ public record BatchHashJobResponse(
             Instant deadlineAt, List<Integer> succeededItems, List<Integer> failedItems) {
         this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
                 attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt, completedItems,
-                deadlineAt, succeededItems, failedItems, 0);
+                deadlineAt, succeededItems, failedItems, 0, 0, 0);
     }
 
     /**
@@ -106,7 +130,7 @@ public record BatchHashJobResponse(
             Instant deadlineAt) {
         this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
                 attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt, completedItems,
-                deadlineAt, List.of(), List.of(), 0);
+                deadlineAt, List.of(), List.of(), 0, 0, 0);
     }
 
     /**
@@ -119,7 +143,7 @@ public record BatchHashJobResponse(
             Instant executionLeaseExpiresAt, Instant lastHeartbeatAt, int completedItems) {
         this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
                 attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt, completedItems,
-                null, List.of(), List.of(), 0);
+                null, List.of(), List.of(), 0, 0, 0);
     }
 
     /**
@@ -130,7 +154,7 @@ public record BatchHashJobResponse(
             List<HashResponse> results, String error, Instant createdAt, Instant startedAt,
             Instant completedAt, int attempt, int maxAttempts, List<JobAttempt> attempts) {
         this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
-                attempt, maxAttempts, attempts, null, null, 0, null, List.of(), List.of(), 0);
+                attempt, maxAttempts, attempts, null, null, 0, null, List.of(), List.of(), 0, 0, 0);
     }
 
     /**
@@ -144,6 +168,6 @@ public record BatchHashJobResponse(
             Instant executionLeaseExpiresAt, Instant lastHeartbeatAt) {
         this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
                 attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt,
-                results == null ? 0 : results.size(), null, List.of(), List.of(), 0);
+                results == null ? 0 : results.size(), null, List.of(), List.of(), 0, 0, 0);
     }
 }
