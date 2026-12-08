@@ -78,6 +78,8 @@ import com.example.utiltools.json.dto.JsonUnescapeResponse;
 import com.example.utiltools.json.dto.JsonUnflattenRequest;
 import com.example.utiltools.json.dto.JsonUnflattenResponse;
 import com.example.utiltools.json.dto.JsonQueryResponse;
+import com.example.utiltools.json.dto.JsonSummaryRequest;
+import com.example.utiltools.json.dto.JsonSummaryResponse;
 import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
 import com.example.utiltools.json.dto.JsonToNdjsonRequest;
@@ -345,6 +347,10 @@ public class AuditedOperations {
         return record(OperationType.JSON_UNESCAPE, request, () -> jsonService.unescape(request));
     }
 
+    public JsonSummaryResponse summary(JsonSummaryRequest request) {
+        return record(OperationType.JSON_SUMMARY, request, () -> jsonService.summary(request));
+    }
+
     public TextTransformResponse transform(TextTransformRequest request) {
         return record(OperationType.TEXT_TRANSFORM, request, () -> textService.transform(request));
     }
@@ -452,6 +458,7 @@ public class AuditedOperations {
             case JSON_POINTER -> jsonService.pointer((JsonPointerRequest) request);
             case JSON_ESCAPE -> jsonService.escape((JsonEscapeRequest) request);
             case JSON_UNESCAPE -> jsonService.unescape((JsonUnescapeRequest) request);
+            case JSON_SUMMARY -> jsonService.summary((JsonSummaryRequest) request);
             case TEXT_TRANSFORM -> textService.transform((TextTransformRequest) request);
             case TEXT_STATS -> textService.stats((TextStatsRequest) request);
             case TEXT_REPLACE -> textService.replace((TextReplaceRequest) request);

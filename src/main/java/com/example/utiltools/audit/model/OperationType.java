@@ -48,6 +48,7 @@ public enum OperationType {
     JSON_POINTER(true),
     JSON_ESCAPE(true),
     JSON_UNESCAPE(true),
+    JSON_SUMMARY(true),
     TEXT_TRANSFORM(true),
     TEXT_STATS(true),
     TEXT_REPLACE(true),

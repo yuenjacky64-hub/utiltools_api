@@ -23,6 +23,8 @@ import com.example.utiltools.json.dto.JsonPatchResponse;
 import com.example.utiltools.json.dto.JsonPointerRequest;
 import com.example.utiltools.json.dto.JsonPointerResponse;
 import com.example.utiltools.json.dto.JsonQueryRequest;
+import com.example.utiltools.json.dto.JsonSummaryRequest;
+import com.example.utiltools.json.dto.JsonSummaryResponse;
 import com.example.utiltools.json.dto.JsonQueryResponse;
 import com.example.utiltools.json.dto.JsonToCsvRequest;
 import com.example.utiltools.json.dto.JsonToCsvResponse;
@@ -90,6 +92,8 @@ public class JsonService {
     static final int MAX_CELLS = 1000000;
     /** Most NDJSON records one from-NDJSON conversion may import. */
     static final int MAX_NDJSON_RECORDS = 10000;
+    /** Most nodes one summary traversal may visit before it refuses the document. */
+    static final int MAX_SUMMARY_NODES = 100000;
     /** Path reported by a diff when the two documents differ only in their root kind or value. */
     private static final String ROOT_PATH = "$";
     private static final int CSV_UNQUOTED = 0;
@@ -134,6 +138,76 @@ public class JsonService {
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("Invalid JSON content: " + e.getOriginalMessage(), e);
         }
+    }
+
+    /**
+     * Reports the structural shape of one JSON document: the root type, the maximum nesting depth
+     * (the root counts as depth 1), the per-node-type counts, the leaf count and the number of
+     * distinct object field names across the whole document.
+     *
+     * <p>The traversal is a pure function of the request, so re-running the same request yields an
+     * identical response and replay can verify it. Documents that do not parse as exactly one JSON
+     * value, that nest deeper than {@link #MAX_DEPTH} or that carry more than
+     * {@link #MAX_SUMMARY_NODES} nodes are refused with {@link IllegalArgumentException}, which the
+     * global handler maps to {@code 400 BAD_REQUEST}.</p>
+     */
+    public JsonSummaryResponse summary(JsonSummaryRequest request) {
+        JsonNode root;
+        try {
+            // The parser-level trailing-token check refuses '{"a":1} {"b":2}', which readTree alone accepts.
+            root = objectMapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(request.json());
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("malformed JSON: " + e.getOriginalMessage(), e);
+        }
+        if (root == null || root.isMissingNode()) {
+            throw new IllegalArgumentException("malformed JSON: document is empty");
+        }
+        SummaryTally tally = new SummaryTally();
+        walkSummary(root, 1, tally);
+        int leafCount = tally.stringCount + tally.numberCount + tally.booleanCount + tally.nullCount;
+        return new JsonSummaryResponse(root.getNodeType().name(), tally.maxDepth, tally.totalNodes,
+                tally.objectCount, tally.arrayCount, tally.stringCount, tally.numberCount,
+                tally.booleanCount, tally.nullCount, leafCount, tally.distinctKeys.size());
+    }
+
+    private void walkSummary(JsonNode node, int depth, SummaryTally tally) {
+        // The node budget trips before per-type accounting, so the refusal is order-independent.
+        if (++tally.totalNodes > MAX_SUMMARY_NODES) {
+            throw new IllegalArgumentException("document exceeds the maximum of " + MAX_SUMMARY_NODES + " nodes");
+        }
+        tally.maxDepth = Math.max(tally.maxDepth, depth);
+        if (node.isObject()) {
+            tally.objectCount++;
+            Iterator<Map.Entry<String, JsonNode>> members = node.fields();
+            while (members.hasNext()) {
+                Map.Entry<String, JsonNode> member = members.next();
+                tally.distinctKeys.add(member.getKey());
+                walkSummaryChild(member.getValue(), depth, tally);
+            }
+        } else if (node.isArray()) {
+            tally.arrayCount++;
+            for (JsonNode element : node) {
+                walkSummaryChild(element, depth, tally);
+            }
+        } else if (node.isTextual()) {
+            tally.stringCount++;
+        } else if (node.isNumber()) {
+            tally.numberCount++;
+        } else if (node.isBoolean()) {
+            tally.booleanCount++;
+        } else if (node.isNull()) {
+            tally.nullCount++;
+        }
+    }
+
+    /** The depth fence runs before descent, so the recursion never exceeds {@link #MAX_DEPTH} frames. */
+    private void walkSummaryChild(JsonNode child, int depth, SummaryTally tally) {
+        if (depth + 1 > MAX_DEPTH) {
+            throw new IllegalArgumentException("maximum nesting depth of " + MAX_DEPTH + " exceeded");
+        }
+        walkSummary(child, depth + 1, tally);
     }
 
     /**
@@ -1171,6 +1245,19 @@ public class JsonService {
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException(prefix + ": " + e.getOriginalMessage(), e);
         }
+    }
+
+    /** Mutable counters for the summary walk: the service bean itself stays stateless. */
+    private static final class SummaryTally {
+        private int totalNodes;
+        private int maxDepth;
+        private int objectCount;
+        private int arrayCount;
+        private int stringCount;
+        private int numberCount;
+        private int booleanCount;
+        private int nullCount;
+        private final Set<String> distinctKeys = new LinkedHashSet<>();
     }
 
     /** Mutable counters for the flatten walk: the service bean itself stays stateless. */
