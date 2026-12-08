@@ -405,6 +405,7 @@ com.example.utiltools/
 └── scheduling/
     ├── MaintenancePass.java
     ├── MaintenancePassGuard.java
+    ├── MaintenancePassSuspensionResponse.java
     ├── MaintenancePassesResponse.java
     ├── MaintenanceSchedulingConfig.java
     ├── MaintenanceSchedulingProperties.java
@@ -811,13 +812,15 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 93 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
 | 94 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |
 | 95 | `POST /api/v1/utils/maintenance/resume` | `SchedulerStatusController.resume` | `@PostMapping("/resume")` | `ResumeRequest` | `MaintenanceSuspensionResponse` | `—` |
-| 96 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
-| 97 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
-| 98 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
-| 99 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
-| 100 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
-| 101 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
-| 102 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
+| 96 | `POST /api/v1/utils/maintenance/passes/{pass}/suspend` | `SchedulerStatusController.suspendPass` | `@PostMapping("/passes/{pass}/suspend")` | `SuspendRequest` | `MaintenancePassSuspensionResponse` | `—` |
+| 97 | `POST /api/v1/utils/maintenance/passes/{pass}/resume` | `SchedulerStatusController.resumePass` | `@PostMapping("/passes/{pass}/resume")` | `ResumeRequest` | `MaintenancePassSuspensionResponse` | `—` |
+| 98 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
+| 99 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
+| 100 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
+| 101 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
+| 102 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
+| 103 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
+| 104 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
