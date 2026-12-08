@@ -55,6 +55,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -144,7 +145,9 @@ public class CryptoService {
     private static final int TOTP_COUNTER_BYTES = 8;
 
 
+    private static final String UUID_VERSION_V1 = "V1";
     private static final String UUID_VERSION_V4 = "V4";
+    private static final String UUID_VERSION_V6 = "V6";
     private static final String UUID_VERSION_V7 = "V7";
     private static final String UUID_VERSION_V8 = "V8";
     private static final String UUID_VERSION_V5 = "V5";
@@ -169,6 +172,18 @@ public class CryptoService {
     private static final long UUID_TIME_HI_MASK = 0xFFFL;
     private static final long UUID_TIME_MID_MASK = 0xFFFFL;
 
+    // RFC 4122 UUIDv1 / RFC 9562 UUIDv6 layout constants.
+    private static final long UUID_V1_VERSION_BITS = 0x1000L;                    // nibble 1 at bits 12..15
+    private static final long UUID_V6_VERSION_BITS = 0x6000L;                    // nibble 6 at bits 12..15
+    private static final long UUID_TIME_BASED_VARIANT_BITS = 0x8000000000000000L; // variant 10xx
+    private static final long UUID_NODE_MULTICAST_BIT = 0x0000_0100_0000_0000L;  // node bit 40
+    private static final long UUID_NODE_RANDOM_MASK = 0x0000_FFFF_FFFF_FFFFL;    // 48-bit node
+    private static final long UUID_CLOCK_SEQ_MASK = 0x3FFFL;                     // 14 bits
+    private static final long UUID_TIME_LOW_MASK = 0xFFFF_FFFFL;                 // 32 bits
+    private static final int UUID_TIME_MID_SHIFT = 16;
+    private static final int UUID_TIME_HI_SHIFT = 32;
+    private static final long NEVER_TICKED = Long.MIN_VALUE;
+
     private static final int JWT_MAX_TOKEN_LENGTH = 16384;
     private static final int JWT_SEGMENT_COUNT = 3;
     private static final String JWT_SEGMENT_SEPARATOR_REGEX = "\\.";
@@ -179,12 +194,24 @@ public class CryptoService {
     private final Clock clock;
     private final AtomicLong counter = new AtomicLong(NEVER_MINTED);
 
+    // Per-service UUIDv1/v6 state: one monitor guards the read-clamp-write of (lastTimeBasedTicks,
+    // timeBasedClockSequence), so ordering and uniqueness live in exactly one place.
+    private final Object timeBasedUuidLock = new Object();
+    private final long uuidNode;                 // random per service, multicast bit set
+    private final int uuidInitialClockSequence;  // random per service, 14 bits
+    private long lastTimeBasedTicks = NEVER_TICKED;
+    private int timeBasedClockSequence;
+
     public CryptoService() {
         this(Clock.systemUTC());
     }
 
     public CryptoService(Clock clock) {
         this.clock = clock;
+        SecureRandom nodeRandom = new SecureRandom();
+        this.uuidNode = (nodeRandom.nextLong() & UUID_NODE_RANDOM_MASK) | UUID_NODE_MULTICAST_BIT;
+        this.uuidInitialClockSequence = nodeRandom.nextInt((int) UUID_CLOCK_SEQ_MASK + 1);
+        this.timeBasedClockSequence = this.uuidInitialClockSequence;
     }
 
     public HashResponse hash(HashRequest request) {
@@ -1243,19 +1270,24 @@ public class CryptoService {
             throw new IllegalArgumentException("UUID count must be between 1 and 100");
         }
         String resolvedVersion = version == null ? UUID_VERSION_V4 : version.trim().toUpperCase(Locale.ROOT);
-        if (!UUID_VERSION_V4.equals(resolvedVersion)
+        if (!UUID_VERSION_V1.equals(resolvedVersion)
+                && !UUID_VERSION_V4.equals(resolvedVersion)
+                && !UUID_VERSION_V6.equals(resolvedVersion)
                 && !UUID_VERSION_V7.equals(resolvedVersion)
                 && !UUID_VERSION_V8.equals(resolvedVersion)) {
-            throw new IllegalArgumentException("Invalid version: " + version + ". Expected V4, V7 or V8.");
+            throw new IllegalArgumentException(
+                    "Invalid version: " + version + ". Expected V1, V4, V6, V7 or V8.");
         }
         List<String> result = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             UUID uuid = switch (resolvedVersion) {
+                case UUID_VERSION_V1 -> generateUuidV1();
                 case UUID_VERSION_V4 -> UUID.randomUUID();
+                case UUID_VERSION_V6 -> generateUuidV6();
                 case UUID_VERSION_V7 -> generateUuidV7();
                 case UUID_VERSION_V8 -> generateUuidV8();
                 default -> throw new IllegalArgumentException(
-                        "Invalid version: " + version + ". Expected V4, V7 or V8.");
+                        "Invalid version: " + version + ". Expected V1, V4, V6, V7 or V8.");
             };
             result.add(compact ? uuid.toString().replace("-", "") : uuid.toString());
         }
@@ -1397,6 +1429,74 @@ public class CryptoService {
             case 0, 1 -> "NCS";
             default -> "FUTURE";
         };
+    }
+
+    /**
+     * Mints an RFC 4122 UUIDv1 from the injected {@link Clock}: the 60-bit Gregorian 100-nanosecond
+     * timestamp, the RFC 4122 variant bits, the 14-bit per-service clock sequence and a 48-bit node
+     * that is random per service with the multicast bit set (the host MAC address is never read).
+     *
+     * <p>Mints are serialised on a per-service monitor that clamps a backwards clock to the last
+     * emitted timestamp, advances the clock sequence on same-or-backward ticks and consumes one
+     * 100 ns tick when the sequence wraps, so no two mints ever share a
+     * {@code (timestamp, clockSequence)} pair.
+     *
+     * @return the next UUIDv1
+     */
+    public UUID generateUuidV1() {
+        return buildTimeBased(1);
+    }
+
+    /**
+     * Mints an RFC 9562 UUIDv6 from the injected {@link Clock}: the same 60-bit Gregorian
+     * 100-nanosecond timestamp as UUIDv1, but with {@code time_high} in the most significant 32 bits
+     * so canonical strings order lexicographically with time.
+     *
+     * <p>Shares the UUIDv1 state machine — clamped clock, sequence bump, wrap-by-one-tick — with the
+     * same random per-service multicast node.
+     *
+     * @return the next UUIDv6
+     */
+    public UUID generateUuidV6() {
+        return buildTimeBased(6);
+    }
+
+    /**
+     * Builds the next time-based identifier for {@code version} (1 or 6) from the 60-bit Gregorian
+     * 100-nanosecond tick claimed under {@link #timeBasedUuidLock}.
+     *
+     * @param version 1 for RFC 4122 UUIDv1, 6 for RFC 9562 UUIDv6
+     * @return the next time-based identifier
+     */
+    private UUID buildTimeBased(int version) {
+        long ticks;
+        int clockSequence;
+        synchronized (timeBasedUuidLock) {
+            long nowTicks = (clock.millis() * UUID_TICKS_PER_MILLI) + GREGORIAN_UNIX_EPOCH_100NS;
+            if (lastTimeBasedTicks == NEVER_TICKED || nowTicks > lastTimeBasedTicks) {
+                lastTimeBasedTicks = nowTicks;
+            } else if (timeBasedClockSequence < (int) UUID_CLOCK_SEQ_MASK) {
+                timeBasedClockSequence++;               // same or backward tick: bump the sequence
+            } else {
+                timeBasedClockSequence = 0;             // sequence wrap: consume one 100-ns tick
+                lastTimeBasedTicks = lastTimeBasedTicks + 1;
+            }
+            ticks = lastTimeBasedTicks;
+            clockSequence = timeBasedClockSequence;
+        }
+        long leastSignificantBits = UUID_TIME_BASED_VARIANT_BITS
+                | ((long) clockSequence << 48)
+                | uuidNode;
+        long mostSignificantBits = version == 6
+                ? ((ticks >>> 28) << UUID_TIME_HI_SHIFT)                          // time_hi bits 28..59
+                | (((ticks >>> 12) & UUID_TIME_MID_MASK) << UUID_TIME_MID_SHIFT)  // time_mid bits 12..27
+                | UUID_V6_VERSION_BITS
+                | (ticks & UUID_TIME_HI_MASK)                                     // time_low bits 0..11
+                : ((ticks & UUID_TIME_LOW_MASK) << UUID_TIME_HI_SHIFT)            // time_low bits 0..31
+                | (((ticks >>> 32) & UUID_TIME_MID_MASK) << UUID_TIME_MID_SHIFT)  // time_mid bits 32..43
+                | UUID_V1_VERSION_BITS
+                | ((ticks >>> 48) & UUID_TIME_HI_MASK);                           // time_hi bits 44..59
+        return new UUID(mostSignificantBits, leastSignificantBits);
     }
 
     public UUID generateUuidV7() {

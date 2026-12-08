@@ -64,6 +64,11 @@ class CryptoServiceTest {
     private static final long FIXED_CLOCK_MILLIS = 0x017F22E279B0L;
     private static final String UUID_V8_PATTERN =
             "^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$";
+    private static final String UUID_V1_PATTERN =
+            "^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+    private static final String UUID_V6_PATTERN =
+            "^[0-9a-f]{8}-[0-9a-f]{4}-6[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$";
+    private static final long UUID_MULTICAST_BIT = 0x0000_0100_0000_0000L;
 
     private CryptoService cryptoService;
 
@@ -894,7 +899,7 @@ class CryptoServiceTest {
             assertThatThrownBy(() -> cryptoService.generateUuids(1, false, version))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("Invalid version:")
-                    .hasMessageContaining("Expected V4, V7 or V8.");
+                    .hasMessageContaining("Expected V1, V4, V6, V7 or V8.");
         }
     }
 
@@ -907,6 +912,230 @@ class CryptoServiceTest {
             assertThat(uuid).matches("^[0-9a-f]{32}$");
             assertThat(uuid.charAt(12)).isEqualTo('7');
         }
+    }
+
+    @Test
+    @DisplayName("Should mint inspectable RFC 4122 UUIDv1 and RFC 9562 UUIDv6 values under a fixed clock")
+    void shouldInspectUuidV1AndV6RoundTrip() {
+        CryptoService fixedClockService = new CryptoService(
+                Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
+
+        for (String version : List.of("V1", "v1", " V1 ", "V6", "v6", " V6\t")) {
+            String expected = version.trim().toUpperCase(java.util.Locale.ROOT).startsWith("V1")
+                    ? "V1"
+                    : "V6";
+            UuidResponse response = fixedClockService.generateUuids(3, false, version);
+            assertThat(response.version()).isEqualTo(expected);
+            assertThat(response.uuids()).hasSize(3).doesNotHaveDuplicates();
+            for (String uuid : response.uuids()) {
+                assertThat(uuid).matches("V1".equals(expected) ? UUID_V1_PATTERN : UUID_V6_PATTERN);
+                assertThat(uuid.charAt(14)).isEqualTo("V1".equals(expected) ? '1' : '6');
+                assertThat("89ab").contains(String.valueOf(uuid.charAt(19)));
+                UuidInspectResponse inspect = fixedClockService.inspectUuid(uuid);
+                assertThat(inspect.version()).isEqualTo("V1".equals(expected) ? 1 : 6);
+                assertThat(inspect.variant()).isEqualTo("RFC_4122");
+                assertThat(inspect.unixTimestampMillis()).isEqualTo(FIXED_CLOCK_MILLIS);
+                assertThat(inspect.canonical()).isEqualTo(uuid);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Should return 32-hex UUIDv6 values that stay unique and ascending inside one frozen millisecond")
+    void shouldGenerateUuidV6StrictlyAscendingWithinOneTick() {
+        CryptoService fixedClockService = new CryptoService(
+                Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
+
+        UuidResponse compactResponse = fixedClockService.generateUuids(1, true, "v6");
+        assertThat(compactResponse.version()).isEqualTo("V6");
+        String compact = compactResponse.uuids().getFirst();
+        assertThat(compact).matches("^[0-9a-f]{32}$");
+        assertThat(compact.charAt(12)).isEqualTo('6');
+        assertThat("89ab").contains(String.valueOf(compact.charAt(16)));
+        assertThat(fixedClockService.inspectUuid(compact).unixTimestampMillis()).isEqualTo(FIXED_CLOCK_MILLIS);
+
+        List<String> canonicalV6 = fixedClockService.generateUuids(100, false, "V6").uuids();
+        assertThat(canonicalV6).hasSize(100).doesNotHaveDuplicates().isSorted();
+        for (String uuid : canonicalV6) {
+            assertThat(uuid).matches(UUID_V6_PATTERN);
+            assertThat(fixedClockService.inspectUuid(uuid).unixTimestampMillis()).isEqualTo(FIXED_CLOCK_MILLIS);
+        }
+
+        List<String> canonicalV1 = fixedClockService.generateUuids(100, false, "V1").uuids();
+        assertThat(canonicalV1).hasSize(100).doesNotHaveDuplicates();
+        for (String uuid : canonicalV1) {
+            assertThat(uuid).matches(UUID_V1_PATTERN);
+            assertThat(fixedClockService.inspectUuid(uuid).unixTimestampMillis()).isEqualTo(FIXED_CLOCK_MILLIS);
+        }
+    }
+
+    @Test
+    @DisplayName("Should draw one random multicast-bit node per service instead of the host MAC address")
+    void shouldGenerateUuidV1WithRandomMulticastNode() {
+        CryptoService first = new CryptoService(
+                Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
+        CryptoService second = new CryptoService(
+                Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
+
+        long firstNode = nodeBits(first.generateUuidV1().toString());
+        assertThat(nodeBits(first.generateUuidV6().toString())).isEqualTo(firstNode);
+        assertThat(firstNode & UUID_MULTICAST_BIT).as("multicast bit must be set").isNotZero();
+        assertThat(nodeBits(second.generateUuidV1().toString()))
+                .as("each service must draw its own node")
+                .isNotEqualTo(firstNode);
+    }
+
+    @Test
+    @DisplayName("Should never emit duplicate UUIDv1 or UUIDv6 values under concurrent generation")
+    void shouldNeverEmitDuplicateUuidV1OrV6UnderConcurrency() throws Exception {
+        CryptoService fixedClockService = new CryptoService(
+                Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
+
+        int threads = 8;
+        int mintsPerThread = 2000;
+        Set<String> collected = ConcurrentHashMap.newKeySet();
+        List<List<String>> perThread = new ArrayList<>(threads);
+        for (int i = 0; i < threads; i++) {
+            perThread.add(new ArrayList<>(mintsPerThread));
+        }
+
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(threads);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            for (int t = 0; t < threads; t++) {
+                List<String> sink = perThread.get(t);
+                pool.execute(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < mintsPerThread; i++) {
+                            String id = (i % 2 == 0 ? fixedClockService.generateUuidV1()
+                                    : fixedClockService.generateUuidV6()).toString();
+                            collected.add(id);
+                            sink.add(id);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        done.countDown();
+                    }
+                });
+            }
+            start.countDown();
+            assertThat(done.await(60, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(collected).hasSize(threads * mintsPerThread);
+        for (List<String> list : perThread) {
+            assertThat(list).hasSize(mintsPerThread);
+            for (int i = 1; i < list.size(); i++) {
+                String previous = list.get(i - 1);
+                String current = list.get(i);
+                assertThat(timeBasedTicks(current))
+                        .as("time-based ticks must not regress for %s -> %s", previous, current)
+                        .isGreaterThanOrEqualTo(timeBasedTicks(previous));
+                assertThat(current).isNotEqualTo(previous);
+            }
+        }
+        assertThat(collected).allSatisfy(uuid -> {
+            char versionNibble = uuid.charAt(14);
+            assertThat(versionNibble).isIn('1', '6');
+            assertThat("89ab").contains(String.valueOf(uuid.charAt(19)));
+        });
+    }
+
+    @Test
+    @DisplayName("Should clamp a backwards clock and bump the clock sequence instead of colliding")
+    void shouldNotRegressUuidV1OrV6WhenClockGoesBackwards() {
+        MutableClock mutableClock = new MutableClock(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS));
+        CryptoService service = new CryptoService(mutableClock);
+
+        String v1First = service.generateUuidV1().toString();
+        mutableClock.set(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS - 60_000L));
+        String v6AfterRegression = service.generateUuidV6().toString();
+        String v1AfterRegression = service.generateUuidV1().toString();
+
+        long firstMillis = service.inspectUuid(v1First).unixTimestampMillis();
+        assertThat(service.inspectUuid(v6AfterRegression).unixTimestampMillis())
+                .as("v6 must not regress below the last emitted timestamp")
+                .isGreaterThanOrEqualTo(firstMillis);
+        assertThat(service.inspectUuid(v1AfterRegression).unixTimestampMillis())
+                .isEqualTo(service.inspectUuid(v6AfterRegression).unixTimestampMillis());
+        assertThat(List.of(v1First, v6AfterRegression, v1AfterRegression)).doesNotHaveDuplicates();
+        assertThat(v6AfterRegression).matches(UUID_V6_PATTERN);
+        assertThat(v1AfterRegression).matches(UUID_V1_PATTERN);
+    }
+
+    @Test
+    @DisplayName("Should exhaust the 14-bit clock sequence and then advance one 100-ns tick on wrap")
+    void shouldWrapUuidClockSequenceByAdvancingOneTick() {
+        CryptoService fixedClockService = new CryptoService(
+                Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
+
+        // The service seeds the 14-bit clock sequence at a random value, so where the wrap lands
+        // within a fixed tick is unknown; what is always true is that one tick holds at most 0x4000
+        // distinct sequences, every wrap consumes exactly one 100-ns tick, and ticks never regress.
+        long firstTicks = timeBasedTicks(fixedClockService.generateUuidV1().toString());
+        long previousTicks = firstTicks;
+        int tickTransitions = 0;
+        for (int i = 0; i < 0x4000; i++) {
+            long currentTicks = timeBasedTicks(fixedClockService.generateUuidV1().toString());
+            assertThat(currentTicks)
+                    .as("time-based ticks must never regress")
+                    .isGreaterThanOrEqualTo(previousTicks);
+            if (currentTicks > previousTicks) {
+                assertThat(currentTicks)
+                        .as("a sequence wrap must consume exactly one 100-ns tick")
+                        .isEqualTo(previousTicks + 1);
+                tickTransitions++;
+            }
+            previousTicks = currentTicks;
+        }
+        assertThat(tickTransitions)
+                .as("0x4000 fixed-tick mints must exhaust the 14-bit sequence and wrap exactly once")
+                .isEqualTo(1);
+        assertThat(previousTicks).isEqualTo(firstTicks + 1);
+
+        long wrappedTicks = timeBasedTicks(fixedClockService.generateUuidV6().toString());
+        assertThat(wrappedTicks).isGreaterThanOrEqualTo(firstTicks);
+        assertThat(fixedClockService.inspectUuid(fixedClockService.generateUuidV6().toString())
+                .unixTimestampMillis()).isEqualTo(FIXED_CLOCK_MILLIS);
+    }
+
+    @Test
+    @DisplayName("Should reject unknown UUID versions naming V1, V4, V6, V7 and V8")
+    void shouldRejectUnknownVersionNamingV1V4V6V7V8() {
+        for (String version : List.of("V9", "", "V2", "1")) {
+            assertThatThrownBy(() -> cryptoService.generateUuids(1, false, version))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Expected V1, V4, V6, V7 or V8.");
+        }
+        for (String version : List.of("V1", "V4", "V6", "V7", "V8")) {
+            assertThat(cryptoService.generateUuids(1, false, version).version()).isEqualTo(version);
+        }
+    }
+
+    private static long timeBasedTicks(String uuid) {
+        java.util.UUID parsed = java.util.UUID.fromString(uuid);
+        long most = parsed.getMostSignificantBits();
+        if (parsed.version() == 1) {
+            // RFC 4122 v1 MSB: time_low[63:32] | time_mid[31:16] | version[15:12] | time_hi[11:0]
+            long timeLow = most >>> 32;                       // 32 bits
+            long timeMid = (most >>> 16) & 0xFFFFL;           // 16 bits
+            long timeHi = most & 0x0FFFL;                     // 12 bits
+            return (timeHi << 48) | (timeMid << 32) | timeLow;
+        }
+        // RFC 9562 v6 MSB: top32=bits[63:32], mid16=bits[31:16], version[15:12], low12=bits[11:0]
+        long top = most >>> 32;                                // 32 bits (tick bits 28..59)
+        long mid = (most >>> 16) & 0xFFFFL;                    // 16 bits (tick bits 12..27)
+        long low = most & 0x0FFFL;                              // 12 bits (tick bits 0..11)
+        return (top << 28) | (mid << 12) | low;
+    }
+
+    private static long nodeBits(String uuid) {
+        return java.util.UUID.fromString(uuid).getLeastSignificantBits() & 0xFFFF_FFFF_FFFFL;
     }
 
     private static long timestampMillis(String uuid) {
