@@ -942,7 +942,7 @@ class CryptoServiceTest {
 
     @Test
     @DisplayName("Should return 32-hex UUIDv6 values that stay unique and ascending inside one frozen millisecond")
-    void shouldGenerateUuidV6CompactAndAscendingWithinOneTick() {
+    void shouldGenerateUuidV6StrictlyAscendingWithinOneTick() {
         CryptoService fixedClockService = new CryptoService(
                 Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
 
@@ -987,7 +987,7 @@ class CryptoServiceTest {
 
     @Test
     @DisplayName("Should never emit duplicate UUIDv1 or UUIDv6 values under concurrent generation")
-    void shouldGenerateDuplicateFreeUuidV1AndV6UnderConcurrency() throws Exception {
+    void shouldNeverEmitDuplicateUuidV1OrV6UnderConcurrency() throws Exception {
         CryptoService fixedClockService = new CryptoService(
                 Clock.fixed(Instant.ofEpochMilli(FIXED_CLOCK_MILLIS), ZoneOffset.UTC));
 

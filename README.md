@@ -889,10 +889,11 @@ Query parameters:
 - `compact` (optional, default `false`; when `true`, removes hyphens into 32-hex chars)
 - `version` (optional, default `V4`; values `V1|V4|V6|V7|V8`, case-insensitive). `V4` is random; `V1` is
   RFC 4122 UUIDv1 — 60-bit Gregorian 100-ns timestamp, version nibble `1`, RFC 4122 variant bits, a 14-bit
-  clock sequence and a random 48-bit node with the multicast bit set (never the host MAC address), so ids
-  sort by creation time; `V6` is RFC 9562 UUIDv6 — the reordered 60-bit timestamp with version nibble `6` and
-  the same random multicast node, keeping lexicographic time ordering within the 14-bit clock-sequence and
-  48-bit node fields; `V7` is
+  clock sequence and a random 48-bit node with the multicast bit set (never the host MAC address); V1
+  canonical strings do **not** sort by creation time — `time_low` occupies the most-significant bits, so
+  order V1 ids by their decoded timestamp instead; `V6` is RFC 9562 UUIDv6 — the reordered 60-bit timestamp
+  with version nibble `6` and the same random multicast node, so V6 canonical strings sort lexicographically
+  by creation time; `V7` is
   time-ordered RFC 9562 UUIDv7 — 48-bit unix-millisecond prefix plus a per-process monotonic counter,
   so ids sort lexicographically and stay unique under concurrent generation. `V8` is a time-ordered
   RFC 9562 UUIDv8 with the same 48-bit unix-millisecond prefix and version nibble `8`, and the last 16
