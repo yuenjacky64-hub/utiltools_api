@@ -182,7 +182,7 @@ public class CryptoController {
     }
 
     @GetMapping("/uuid")
-    @Operation(summary = "Generate random UUIDs", description = "Generates single or batch UUIDs with optional compact 32-character format; version selects random UUIDv4 (default), time-ordered RFC 9562 UUIDv7, or time-ordered RFC 9562 UUIDv8 (48-bit unix-millisecond prefix plus a per-process monotonic counter)")
+    @Operation(summary = "Generate random UUIDs", description = "Generates single or batch UUIDs with optional compact 32-character format; version selects random UUIDv4 (default), time-ordered RFC 9562 UUIDv7, time-ordered RFC 9562 UUIDv8 (48-bit unix-millisecond prefix plus a per-process monotonic counter), or RFC 4122 UUIDv1 / RFC 9562 UUIDv6 built from the 60-bit Gregorian 100 ns timestamp with a random per-service node (MAC address never read)")
     public ApiResponse<UuidResponse> uuid(
             @RequestParam(value = "count", required = false, defaultValue = "1") int count,
             @RequestParam(value = "compact", required = false, defaultValue = "false") boolean compact,

@@ -399,6 +399,74 @@ class CryptoControllerTest {
     }
 
     @Test
+    @DisplayName("GET /api/v1/utils/crypto/uuid?version=V1&count=2 - should mint RFC 4122 UUIDv1 values")
+    void shouldGenerateUuidV1() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/utils/crypto/uuid")
+                        .param("version", "V1")
+                        .param("count", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.version").value("V1"))
+                .andExpect(jsonPath("$.data.count").value(2))
+                .andReturn().getResponse().getContentAsString();
+
+        JsonNode uuids = objectMapper.readTree(body).path("data").path("uuids");
+        assertThat(uuids).hasSize(2);
+        List<String> values = new ArrayList<>();
+        uuids.forEach(node -> values.add(node.asText()));
+        assertThat(values).doesNotHaveDuplicates();
+        values.forEach(uuid -> {
+            assertThat(uuid).matches("^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$");
+            assertThat(uuid.charAt(14)).isEqualTo('1');
+            assertThat("89ab").contains(String.valueOf(uuid.charAt(19)));
+        });
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/uuid?version=V6&compact=true - should mint compact RFC 9562 UUIDv6 values")
+    void shouldGenerateUuidV6Compact() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/utils/crypto/uuid")
+                        .param("version", "V6")
+                        .param("compact", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.version").value("V6"))
+                .andReturn().getResponse().getContentAsString();
+
+        String uuid = objectMapper.readTree(body).path("data").path("uuids").get(0).asText();
+        assertThat(uuid).matches("^[0-9a-f]{32}$");
+        assertThat(uuid.charAt(12)).isEqualTo('6');
+        assertThat("89ab").contains(String.valueOf(uuid.charAt(16)));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/uuid?version=V1 or V6 - should reject invalid count and unknown version with 400")
+    void shouldRejectInvalidUuidV1AndV6Inputs() throws Exception {
+        for (String version : List.of("V1", "V6")) {
+            for (String count : List.of("0", "101")) {
+                mockMvc.perform(get("/api/v1/utils/crypto/uuid")
+                                .param("version", version)
+                                .param("count", count))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                        .andExpect(jsonPath("$.message")
+                                .value("UUID count must be between 1 and 100"));
+            }
+        }
+
+        mockMvc.perform(get("/api/v1/utils/crypto/uuid")
+                        .param("version", "V9"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message")
+                        .value(org.hamcrest.Matchers.containsString("Invalid version:")))
+                .andExpect(jsonPath("$.message")
+                        .value(org.hamcrest.Matchers.containsString("Expected V1, V4, V6, V7 or V8.")));
+    }
+
+    @Test
     @DisplayName("GET /api/v1/utils/crypto/uuid/inspect - shouldInspectCanonicalV4")
     void shouldInspectCanonicalV4() throws Exception {
         String body = mockMvc.perform(get("/api/v1/utils/crypto/uuid/inspect")
