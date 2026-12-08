@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.Pbkdf2Request;
+import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -119,6 +121,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -212,6 +215,19 @@ public class AuditedOperations {
     // result: the entry stores both so a replay can re-run the same verification and compare the verdict.
     public HmacVerifyResponse hmacVerify(HmacVerifyRequest request) {
         return record(OperationType.CRYPTO_HMAC_VERIFY, request, () -> cryptoService.hmacVerify(request));
+    }
+
+    /**
+     * PBKDF2 key derivation. The request object is journalled as-is, so the existing {@code password}
+     * redaction in {@code AuditJournalService.SENSITIVE_FIELDS} hides the password from the served entry
+     * while the retained original request still lets replay re-derive the key (see
+     * {@link #replayInvoke(OperationType, Object)}). The journal stores the masked projection
+     * ({@link Pbkdf2Response#journalView()}) rather than the derived key, so the audit read API never
+     * publishes a password verifier; the caller still receives the real key.
+     */
+    public Pbkdf2Response pbkdf2(Pbkdf2Request request) {
+        return record(OperationType.CRYPTO_PBKDF2, request, () -> cryptoService.pbkdf2(request),
+                Pbkdf2Response::journalView);
     }
 
     public Base64Response base64(Base64Request request) {
@@ -422,6 +438,10 @@ public class AuditedOperations {
             case DATETIME_CURRENT -> dateTimeService.getCurrentTime(timeZoneOf(request));
             case CRYPTO_HASH -> cryptoService.hash((HashRequest) request);
             case CRYPTO_HMAC_VERIFY -> cryptoService.hmacVerify((HmacVerifyRequest) request);
+            // PBKDF2 is deterministic: replay re-derives the key from the retained request instead of
+            // trusting the stored result, so a successful entry replays as VERIFIED.
+            // The replay path returns the same masked projection the write path journalled.
+            case CRYPTO_PBKDF2 -> cryptoService.pbkdf2((Pbkdf2Request) request).journalView();
             case CRYPTO_BASE64 -> cryptoService.base64((Base64Request) request);
             case CRYPTO_BASE32 -> cryptoService.base32((Base32Request) request);
             case CRYPTO_BASE58 -> cryptoService.base58((Base58Request) request);
@@ -489,6 +509,16 @@ public class AuditedOperations {
     }
 
     private <T> T record(OperationType operation, Object request, Supplier<T> call) {
+        return record(operation, request, call, result -> result);
+    }
+
+    /**
+     * Journalling variant for operations whose result must not be published verbatim: the caller still
+     * receives {@code call}'s return value, while the entry stores {@code journalView.apply(result)}.
+     * The replay path must return the same projection so replay compares like with like.
+     */
+    private <T> T record(OperationType operation, Object request, Supplier<T> call,
+                         Function<T, Object> journalView) {
         AuditEntry entry = beginQuietly(operation, request);
         String id = entry == null ? null : entry.id();
         T result;
@@ -504,7 +534,7 @@ public class AuditedOperations {
             recordFailure(id, INTERNAL_SERVER_ERROR);
             throw e;
         }
-        recordSuccess(id, result);
+        recordSuccess(id, journalView.apply(result));
         return result;
     }
 

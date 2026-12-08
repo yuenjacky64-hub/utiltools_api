@@ -16,6 +16,7 @@ public enum OperationType {
     DATETIME_CURRENT(false),
     CRYPTO_HASH(true),
     CRYPTO_HMAC_VERIFY(true),
+    CRYPTO_PBKDF2(true),
     CRYPTO_BASE64(true),
     CRYPTO_BASE32(true),
     CRYPTO_BASE58(true),
