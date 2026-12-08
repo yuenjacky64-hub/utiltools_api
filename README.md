@@ -47,7 +47,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, custom-pattern parsing, current global time |
-| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`) |
+| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58 and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 batch generation and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V4|V7|V8`); `hash` `content` and `secretKey` are capped at 8192 characters |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, code-point padding/alignment, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
@@ -154,7 +154,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/datetime/timezones` | List IANA timezones with current UTC offsets, optionally filtered by `prefix` |
 | `GET` | `/api/v1/utils/datetime/week` | Resolve a yyyy-MM-dd date to ISO week-year, week, day of week, day of year and weekend flag (2024-12-30 is 2025-W01); read-only, not journalled |
 | `GET` | `/api/v1/utils/datetime/week-date` | Resolve an ISO week (`year`, `week`, optional `day` = MONDAY..SUNDAY case-insensitive or 1..7, default MONDAY) back to its calendar date via `WeekFields.ISO`; rejects weeks that do not exist in that ISO week-year (e.g. 2021-W53). Read-only: not journalled |
-| `POST` | `/api/v1/utils/crypto/hash` | Compute cryptographic digest (SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1) or HMAC |
+| `POST` | `/api/v1/utils/crypto/hash` | Compute cryptographic digest (SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1) or HMAC (content and secretKey capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base64` | Encode or decode standard / URL-safe Base64 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base58` | Encode or decode Bitcoin-alphabet Base58 strings (leading-zero preserving) |
@@ -796,6 +796,12 @@ curl -X POST http://localhost:8080/api/v1/utils/crypto/hash \
 }
 ```
 
+`content` and `secretKey` are capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`, HTTP
+`400`, before the service runs and before any journal entry is opened) and re-checked by the service guard
+(`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. A `null` or blank `secretKey` still selects the
+plain digest (`isHmac=false`); a non-blank one of at most 8192 characters selects the HMAC. The caps bound new
+requests only — they are not retroactive to `CRYPTO_HASH` journal entries stored before they existed.
+
 #### C. Base64 Encode / Decode
 ```bash
 # Encode
@@ -1348,6 +1354,8 @@ with error `BAD_REQUEST`. A blank `algorithm`, `content`, `secretKey` or `signat
 over 8192 characters, a `signature` over 128 characters and an unsupported `algorithm` are rejected with HTTP
 `400` and error `VALIDATION_ERROR` **before** the service runs, so they never reach the journal. The response
 carries only `algorithm` and `valid` — neither the secret key nor the raw signature is ever echoed.
+`crypto/hash` applies the same **8192-character** `content` and `secretKey` caps documented here, at both the
+bean-validation and the service layer.
 
 **Journal & replay:** each call is recorded as a `CRYPTO_HMAC_VERIFY` entry marked deterministic that moves
 `PENDING` -> `SUCCEEDED`/`FAILED`. The stored request redacts `secretKey` as `"***"` while `signature` stays
@@ -3194,7 +3202,12 @@ accepted immediately with **202** and a `jobId`; you then poll `GET /api/v1/util
 reaches `COMPLETED` or `FAILED`, or withdraw it with `DELETE /api/v1/utils/jobs/{jobId}` while it is still
 `QUEUED`, or requeue a `FAILED` job with `POST /api/v1/utils/jobs/{jobId}/retry` while it still has an attempt
 left. Every item is hashed with the same `CryptoService.hash` used by
-`POST /api/v1/utils/crypto/hash`, and results are returned in **input order**.
+`POST /api/v1/utils/crypto/hash`, and results are returned in **input order**. That shared service enforces the
+same **8192-character** `content` and `secretKey` caps documented for `crypto/hash`: each `items` entry is the
+service's `content` and the job's `secretKey` is its HMAC key, so an item or a `secretKey` longer than 8192
+characters is a per-item execution failure rather than a submission error — this route's bean validation caps
+neither, so the request is still accepted with `202` and the over-cap index fails while the rest of the batch is
+hashed (see §F, `BATCH_ITEM_HASH_FAILED`).
 
 Jobs live in the JVM heap only: this API is **single-instance and in-memory**, so a restart (or a revert)
 discards all jobs and idempotency keys — clients then get `404 JOB_NOT_FOUND` and must resubmit.
@@ -3576,6 +3589,7 @@ the replaced worker (or any late worker) from writing into the new attempt.
 | The job's total-life bound (`deadlineSeconds`, or the configured `utiltools.jobs.default-deadline-seconds`) is reached — in the queue or mid-execution | `202`, then `FAILED` on poll | — (`data.error` = `JOB_DEADLINE_EXCEEDED`) | The bound covers queue wait plus execution and fires even while the execution lease is live; it is distinct from `EXECUTION_LEASE_EXPIRED` (a stalled worker). `completedItems`, `succeededItems` and `failedItems` report the retained progress and `results` stays `null` — no partial digest is published — so `POST …/retry` starts `attempt + 1` with a fresh deadline and resumes at the first unprocessed index |
 | One item's hash throws during execution (`REQ-01`) | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | Don't resubmit: the batch is not aborted, the failing index is recorded `FAILED`, every remaining item is still hashed, and the job ends `FAILED` only when not every item is durably hashed. The per-item causes are journalled (content-free), `results` stays `null`, and `succeededItems` / `failedItems` expose indices only. `POST …/retry` resumes at the first unprocessed index, skipping both succeeded and failed indices |
 | Unsupported `algorithm` | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | The rejection is per item like any other item-level failure: every index throws `Unsupported hash algorithm: …`, so `failedItems` is `0..itemCount-1`, `completedItems` stays `0`, `results` stays `null` and the job ends `FAILED`. Fix the algorithm and resubmit with a **new** `idempotencyKey` (or none) — `POST …/retry` re-runs the same rejected algorithm, and since every index is already recorded failed it has nothing left to hash and re-enters `FAILED` with this same code. Reusing the failed job's key replays its cached `FAILED` snapshot instead of re-executing |
+| An `items` entry or the `secretKey` is longer than 8192 characters | `202`, then `FAILED` on poll | — (`data.error` = `BATCH_ITEM_HASH_FAILED`) | The cap is the `CryptoService.hash` guard shared with `POST /api/v1/utils/crypto/hash`, not a submission-time constraint of this route (`BatchHashRequest` caps neither), so the batch is accepted and the cap bites per item at execution: that index is recorded `FAILED` with `content must be at most 8192 characters` (an over-cap `secretKey` fails every index with `secretKey must be at most 8192 characters`), the remaining items are still hashed, `results` stays `null` and the job ends `FAILED`. Shorten the entry or key and resubmit with a **new** `idempotencyKey` — `POST …/retry` skips succeeded **and** failed indices, so an already-recorded over-cap item leaves nothing left to hash and the job re-enters `FAILED` with this same code |
 | Blank/empty `items` | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Send a non-empty list of non-blank strings (max 1000) |
 
 #### G. Batch job configuration
