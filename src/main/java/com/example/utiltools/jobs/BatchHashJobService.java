@@ -30,6 +30,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -147,6 +148,11 @@ public class BatchHashJobService {
      */
     private static final int DEFAULT_MAX_AUTO_FAILOVERS = 0;
     /**
+     * Operator redrive budget per job (REQ-01): {@code 3} extra attempts an exhausted {@code FAILED}
+     * job may buy back, {@code 0} disables the route, and a negative value fails startup.
+     */
+    static final int DEFAULT_MAX_REDRIVES = 3;
+    /**
      * Correlation id installed on the redriven attempt's admission: a fixed constant, so no caller
      * text reaches the journal descriptor of an attempt nobody submitted.
      */
@@ -177,6 +183,12 @@ public class BatchHashJobService {
     /** Hard ceiling on the number of entries returned by {@link #listJobs(JobStatus, int)}. */
     public static final int MAX_LIST_LIMIT = 100;
 
+    /**
+     * Hard cap on the in-memory redrive log (REQ-04): the oldest accepted record is dropped before
+     * the newest is appended, so the log cannot grow without bound between restarts.
+     */
+    private static final int MAX_REDRIVE_RECORDS = MAX_LIST_LIMIT;
+
     /** Newest first: createdAt descending, jobId ascending as the deterministic tie-breaker. */
     private static final Comparator<MutableJob> LIST_ORDER =
             Comparator.comparing((MutableJob job) -> job.createdAt).reversed()
@@ -203,6 +215,8 @@ public class BatchHashJobService {
     private final int maxAttempts;
     /** Auto-failover budget per job; {@code 0} disables automatic lease-expiry redrive (REQ-01). */
     private final int maxAutoFailovers;
+    /** Operator redrive budget per job; {@code 0} disables the redrive route (REQ-01). */
+    private final int maxRedrives;
     private final long executionLeaseSeconds;
     private final long executionReaperIntervalMs;
     private final long shutdownGraceSeconds;
@@ -236,6 +250,19 @@ public class BatchHashJobService {
     private final ConcurrentHashMap<String, MutableJob> jobs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> idempotencyIndex = new ConcurrentHashMap<>();
     private final Object registryLock = new Object();
+
+    /**
+     * Bounded, payload-free log of accepted operator redrives, oldest first so the tail is the newest
+     * (REQ-04). In-memory only: it dies with the process.
+     */
+    private final Deque<JobRedriveRecord> redriveLog = new ArrayDeque<>();
+
+    /**
+     * Guard of {@link #redriveLog} alone. A leaf in the {@code registryLock -> job monitor ->
+     * dispatchLock | redriveLogLock} order: never held while acquiring a job monitor or
+     * {@code registryLock}, so an append cannot invert the order.
+     */
+    private final Object redriveLogLock = new Object();
 
     /**
      * Live (QUEUED or RUNNING) job count per client key. Guarded by {@link #registryLock}; an entry
@@ -343,6 +370,7 @@ public class BatchHashJobService {
             @Value("${utiltools.jobs.default-deadline-seconds:0}") long defaultDeadlineSeconds,
             @Value("${utiltools.jobs.max-retained-jobs:1000}") int maxRetainedJobs,
             @Value("${utiltools.jobs.max-auto-failovers:0}") int maxAutoFailovers,
+            @Value("${utiltools.jobs.max-redrives:3}") int maxRedrives,
             Clock clock) {
         this.cryptoService = cryptoService;
         this.workerCount = workerCount;
@@ -383,6 +411,11 @@ public class BatchHashJobService {
             throw new IllegalArgumentException(
                     "utiltools.jobs.max-auto-failovers must not be negative, was " + maxAutoFailovers);
         }
+        // 0 is legal and disables the operator redrive route; a negative budget would invert the bound.
+        if (maxRedrives < 0) {
+            throw new IllegalArgumentException(
+                    "utiltools.jobs.max-redrives must not be negative, was " + maxRedrives);
+        }
         // A non-positive cap would either evict every terminal row or disable retention entirely.
         if (maxRetainedJobs <= 0) {
             throw new IllegalArgumentException(
@@ -395,6 +428,7 @@ public class BatchHashJobService {
         this.maxActiveJobsPerClient = maxActiveJobsPerClient;
         this.maxRetainedJobs = maxRetainedJobs;
         this.maxAutoFailovers = maxAutoFailovers;
+        this.maxRedrives = maxRedrives;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity), new ThreadPoolExecutor.AbortPolicy());
@@ -404,6 +438,21 @@ public class BatchHashJobService {
         this.dispatcher = new Thread(this::dispatchLoop, DISPATCHER_THREAD_NAME);
         this.dispatcher.setDaemon(true);
         this.dispatcher.start();
+    }
+
+    /**
+     * Compatibility overload for callers compiled before the redrive knob existed: the operator
+     * redrive budget keeps its default ({@link #DEFAULT_MAX_REDRIVES}). Unannotated on purpose —
+     * Spring keeps selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, Clock clock) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                DEFAULT_MAX_REDRIVES, clock);
     }
 
     /**
@@ -530,6 +579,23 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, DEFAULT_MAX_RETAINED_JOBS,
                 maxAutoFailovers, clock);
+    }
+
+    /**
+     * Test convenience: an explicit operator redrive budget and journal, so a test can spend or
+     * disable the budget without a Spring context. Unannotated on purpose - Spring must keep
+     * selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            Clock clock, AuditJournalService journal) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, clock);
+        this.journal = journal;
     }
 
     /**
@@ -1176,6 +1242,7 @@ public class BatchHashJobService {
             int autoFailoverExhausted = 0;
             int failedLeaseExpired = 0;
             int queued = 0;
+            int redriveExhausted = 0;
             for (MutableJob job : jobs.values()) {
                 synchronized (job) { // registryLock -> job monitor is the only legal order
                     boolean terminal = job.status == JobStatus.COMPLETED
@@ -1186,13 +1253,20 @@ public class BatchHashJobService {
                     if (job.status == JobStatus.FAILED && EXECUTION_LEASE_EXPIRED.equals(job.error)) {
                         failedLeaseExpired++;
                     }
+                    // Neither retry() nor a redrive can move this row again (REQ-05): the attempt
+                    // budget and the redrive budget are both spent. Derived, never stored.
+                    if (job.status == JobStatus.FAILED && job.attempt >= job.maxAttempts
+                            && job.redrives >= maxRedrives) {
+                        redriveExhausted++;
+                    }
                     if (job.status == JobStatus.QUEUED) {
                         queued++;
                     }
                 }
             }
             return new JobsQuarantineStatusResponse(maxAutoFailovers, maxAutoFailovers > 0,
-                    autoFailoverExhausted, failedLeaseExpired, queued, jobs.size());
+                    autoFailoverExhausted, failedLeaseExpired, queued, jobs.size(), maxRedrives,
+                    redriveExhausted);
         }
     }
 
@@ -1397,6 +1471,176 @@ public class BatchHashJobService {
                 && !job.failedItems.isEmpty()
                 && job.attempt == expectedAttempt
                 && job.attempt < job.maxAttempts;
+    }
+
+    /**
+     * Operator-fenced redrive of an exhausted {@code FAILED} job (REQ-02, REQ-03, REQ-04): spends one
+     * unit of the bounded {@code utiltools.jobs.max-redrives} budget to extend the attempt budget by
+     * exactly one, then requeues the job as QUEUED with a fresh generation.
+     *
+     * <p>This is the sole exit from a job whose {@code attempt} reached {@code maxAttempts}:
+     * {@link #retry(String)} refuses it (409) by design, {@link #retryFailedItems(String, int)} is
+     * limited to {@code BATCH_ITEM_HASH_FAILED}, and automatic failover counts only reaper-driven
+     * lease recovery (REQ-05). Nothing in those three paths is touched here.</p>
+     *
+     * <p>The accepted transition keeps the checkpoint prefix ({@code completedItems}/
+     * {@code succeededItems} and every earlier digest survive), clears the failed-item evidence, and
+     * extends {@code maxAttempts} to {@code attempt + 1}, so exactly one attempt is bought back and a
+     * failure of that attempt exhausts the job again (INV-RD-2). {@code attempt} doubles as the
+     * generation, so any stale worker of the previous attempt fails its own generation check.</p>
+     *
+     * <p>{@code expectedAttempt} is the caller's view of the generation to redrive. A stale fence, a
+     * non-FAILED job, a job whose attempt budget is not spent and a spent redrive budget all raise
+     * {@link JobRetryConflictException} (409) before any field is touched; unknown or evicted ids
+     * raise {@link JobNotFoundException} (404). A refused admission (quota, capacity, shutdown)
+     * restores the exact pre-call {@code FAILED} snapshot, consumes neither an attempt nor a redrive,
+     * appends no record and answers 429.</p>
+     *
+     * @param jobId           the exhausted job to redrive
+     * @param expectedAttempt the attempt generation the caller observed (1-based)
+     * @return the requeued job (QUEUED, {@code attempt + 1}, {@code maxAttempts + 1}, {@code redrives + 1})
+     * @throws JobNotFoundException        when the id is unknown or already evicted
+     * @throws JobRetryConflictException   when the job is not an exhausted {@code FAILED} generation
+     * @throws JobQuotaExceededException   when the client is at its active-job ceiling
+     * @throws JobQueueFullException       when the bounded executor or a drain refuses the new attempt
+     */
+    public BatchHashJobResponse redrive(String jobId, int expectedAttempt) {
+        // The redrive is its own audited request: the new attempt is correlated to *this* caller's id,
+        // never to the id that created, retried or rehashed the job (Assumption 1).
+        String requestId = RequestContext.get();
+        MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404 JOB_NOT_FOUND)
+        // Cheap fail-fast before the reservation, mirroring retry/retryFailedItems: a redrive that
+        // cannot succeed must not briefly expose a spurious 429 window to concurrent submissions by
+        // the same client.
+        synchronized (job) {
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId);
+            }
+            if (!redriveEligible(job, expectedAttempt)) {
+                throw new JobRetryConflictException(job.jobId, job.status, job.attempt, job.maxAttempts);
+            }
+        }
+        // The reservation belongs to the job's client, not to the caller, so a redrive cannot escape
+        // to another bucket. It is taken under registryLock *before* the monitor below, so an
+        // exhausted quota refuses the redrive before a single field of the FAILED snapshot is touched.
+        reserveQuota(job);
+        boolean keepReservation = false;
+        try {
+            synchronized (job) {
+                // Registry membership and eligibility are re-checked under the monitor: an eviction or
+                // a concurrent retry/rehash/redrive that acquired the monitor first must not be
+                // overwritten here.
+                if (jobs.get(job.jobId) != job) {
+                    throw new JobNotFoundException(job.jobId);
+                }
+                if (!redriveEligible(job, expectedAttempt)) {
+                    // Thrown before a single field is touched: the 409 leaves the snapshot identical.
+                    throw new JobRetryConflictException(job.jobId, job.status, job.attempt, job.maxAttempts);
+                }
+                FailedState before = FailedState.of(job);
+                // REQ-02: one redrive buys exactly one attempt back, so the job is exhausted again if
+                // that attempt fails (maxAttempts == attempt after the increments below).
+                int previousAttempt = job.attempt;
+                int previousMaxAttempts = job.maxAttempts;
+                job.maxAttempts = previousAttempt + 1;
+                int admittedAttempt = ++job.attempt; // the generation fence of the new attempt
+                job.redrives = job.redrives + 1;
+                job.status = JobStatus.QUEUED;
+                job.startedAt = null;
+                job.completedAt = null;
+                job.error = null;
+                job.results = null;
+                // REQ-02: only the failed-item evidence is removed. The checkpoint prefix is preserved,
+                // so the succeeded digests survive and the previously failed indices are eligible again.
+                job.failedItems.clear();
+                job.itemErrors.clear();
+                job.lastHeartbeatAt = null; // the new attempt stamps its own lease at admission
+                job.executionLeaseExpiresAt = null;
+                // A fresh window measured from the redrive instant: a carried-over expired bound would
+                // re-fail the requeued attempt on its first item (Assumption 2).
+                job.deadlineAt = job.deadlineSeconds > 0
+                        ? Instant.now(clock).plusSeconds(job.deadlineSeconds)
+                        : null;
+                job.attemptRequestIds.put(admittedAttempt, requestId);
+                // REQ-03: the requeued attempt re-enters *this* client's lane at its tail, so it cannot
+                // jump ahead of work other clients already have waiting.
+                if (!enqueue(job, admittedAttempt)) {
+                    // REQ-03: the refusal restores attempt, maxAttempts, redrives, status, error,
+                    // completedAt, failedItems/itemErrors, checkpoint, lease and deadline byte for byte,
+                    // and never consumes the attempt or the redrive budget.
+                    before.restore(job);
+                    job.attemptRequestIds.remove(admittedAttempt); // the attempt never started
+                    throw jobQueueFull();
+                }
+                // REQ-04: exactly one record per *accepted* redrive, appended after the requeue is
+                // known to have succeeded, under the log's leaf lock only.
+                appendRedriveRecord(new JobRedriveRecord(job.jobId, previousAttempt, admittedAttempt,
+                        previousMaxAttempts, job.maxAttempts, job.redrives, Instant.now(clock)));
+                keepReservation = true; // only an accepted redrive keeps the slot
+                return snapshot(job); // QUEUED, attempt = expectedAttempt + 1
+            }
+        } finally {
+            if (!keepReservation) {
+                // A refused (404/409/429) redrive must restore the client's count: the claim is dropped
+                // and the decrement runs here, outside every job monitor.
+                job.quotaReserved.set(false);
+                releaseQuota(job.clientKey);
+            }
+        }
+    }
+
+    /**
+     * The redrive admission predicate (REQ-02). Pure: callers evaluate it under the job monitor, so an
+     * ineligible job is never mutated.
+     *
+     * <p>Order matters for the operator: a stale fence answers 409 even when the job is otherwise
+     * eligible, and a spent redrive budget answers 409 even when the attempt budget is spent
+     * ({@code maxRedrives == 0} therefore disables the route).</p>
+     */
+    private boolean redriveEligible(MutableJob job, int expectedAttempt) {
+        return job.status == JobStatus.FAILED
+                && job.attempt == expectedAttempt // stale fence
+                && job.attempt >= job.maxAttempts // attempt budget must be spent
+                && job.redrives < maxRedrives; // redrive budget left (0 = disabled)
+    }
+
+    /**
+     * The bounded operator redrive log (REQ-04): accepted redrives only, newest first, clamped to
+     * {@code [1, MAX_LIST_LIMIT]} exactly like the other listing routes.
+     *
+     * <p>Pure read (INV-RD-5): no clock is read, no job row is touched and no record is appended or
+     * dropped. The log is independent of the job registry, so evicting a job does not drop its
+     * record. Every element is a {@link JobRedriveRecord}, i.e. seven scalars — the response can
+     * therefore carry no item payload, {@code secretKey}, fingerprint, error text or request body.</p>
+     *
+     * @param limit requested window size, clamped to {@code [1, 100]} (never rejected)
+     * @return the newest {@code limit} records, newest first; empty when nothing was redriven
+     */
+    public List<JobRedriveRecord> redriveLog(int limit) {
+        int bounded = Math.max(1, Math.min(MAX_LIST_LIMIT, limit));
+        synchronized (redriveLogLock) {
+            List<JobRedriveRecord> out = new ArrayList<>(Math.min(bounded, redriveLog.size()));
+            Iterator<JobRedriveRecord> it = redriveLog.descendingIterator(); // newest first
+            while (out.size() < bounded && it.hasNext()) {
+                out.add(it.next());
+            }
+            return List.copyOf(out);
+        }
+    }
+
+    /**
+     * Appends one accepted redrive to the bounded log (INV-RD-4): the oldest record is dropped before
+     * the newest is added, so the deque never exceeds {@link #MAX_REDRIVE_RECORDS}. Called only while
+     * holding a job monitor, but the only lock taken here is the log's own leaf lock, so the
+     * {@code registryLock -> job monitor -> redriveLogLock} order cannot be inverted.
+     */
+    private void appendRedriveRecord(JobRedriveRecord record) {
+        synchronized (redriveLogLock) {
+            if (redriveLog.size() >= MAX_REDRIVE_RECORDS) {
+                redriveLog.removeFirst(); // hard cap: the oldest evidence goes first
+            }
+            redriveLog.addLast(record);
+        }
     }
 
     /**
@@ -2123,7 +2367,10 @@ public class BatchHashJobService {
                     completedItems,
                     job.deadlineAt, // projected for every status: null when the job has no bound
                     succeeded, failed,
-                    job.autoFailovers); // additive (REQ-07): 0 until an automatic redrive succeeded
+                    job.autoFailovers, // additive (REQ-07): 0 until an automatic redrive succeeded
+                    // Additive (REQ-01): the job's consumed operator redrives and the effective
+                    // budget, so a caller can tell an exhausted row from a recoverable one.
+                    job.redrives, maxRedrives);
         }
     }
 
@@ -2717,6 +2964,10 @@ public class BatchHashJobService {
     private static final class FailedState {
 
         private final int attempt;
+        /** The attempt budget at capture time; an accepted redrive extends it (REQ-03). */
+        private final int maxAttempts;
+        /** The redrive count at capture time; an accepted redrive increments it (REQ-03). */
+        private final int redrives;
         private final Instant startedAt;
         private final Instant completedAt;
         private final String error;
@@ -2729,12 +2980,15 @@ public class BatchHashJobService {
         private final Instant deadlineAt;
         private final int autoFailovers;
 
-        private FailedState(int attempt, Instant startedAt, Instant completedAt, String error,
+        private FailedState(int attempt, int maxAttempts, int redrives, Instant startedAt,
+                Instant completedAt, String error,
                 List<HashResponse> results, SortedMap<Integer, HashResponse> checkpoint,
                 BitSet failedItems, Map<Integer, String> itemErrors,
                 Instant lastHeartbeatAt, Instant executionLeaseExpiresAt, Instant deadlineAt,
                 int autoFailovers) {
             this.attempt = attempt;
+            this.maxAttempts = maxAttempts;
+            this.redrives = redrives;
             this.startedAt = startedAt;
             this.completedAt = completedAt;
             this.error = error;
@@ -2749,7 +3003,8 @@ public class BatchHashJobService {
         }
 
         private static FailedState of(MutableJob job) {
-            return new FailedState(job.attempt, job.startedAt, job.completedAt, job.error, job.results,
+            return new FailedState(job.attempt, job.maxAttempts, job.redrives, job.startedAt,
+                    job.completedAt, job.error, job.results,
                     new TreeMap<>(job.checkpoint), (BitSet) job.failedItems.clone(),
                     new HashMap<>(job.itemErrors), job.lastHeartbeatAt, job.executionLeaseExpiresAt,
                     job.deadlineAt, job.autoFailovers);
@@ -2757,6 +3012,8 @@ public class BatchHashJobService {
 
         private void restore(MutableJob job) {
             job.attempt = attempt;
+            job.maxAttempts = maxAttempts; // a refused redrive must not leave the extended budget in place
+            job.redrives = redrives; // nor consume a redrive
             job.status = JobStatus.FAILED;
             job.startedAt = startedAt;
             job.completedAt = completedAt;
@@ -2849,7 +3106,11 @@ public class BatchHashJobService {
         /** Client identity the job's reservation is charged to; never copied into a snapshot or journal. */
         private final String clientKey;
         private final Instant createdAt;
-        private final int maxAttempts;
+        /**
+         * Attempt budget. Not final: an accepted operator redrive extends it to {@code attempt + 1}
+         * under the monitor, and a refused one restores the pre-call value (REQ-02/REQ-03).
+         */
+        private int maxAttempts;
         /** Resolved total-life bound in seconds; {@code 0} means "unbounded" (today's behaviour). */
         private final long deadlineSeconds;
         /**
@@ -2890,6 +3151,11 @@ public class BatchHashJobService {
         private int attempt = 1;
         /** Successful automatic lease-expiry failovers of this job; incremented under the monitor. */
         private int autoFailovers;
+        /**
+         * Accepted operator redrives of this job (REQ-01); the only counter behind
+         * {@code redrives}/{@code maxRedrives} and the {@code max-redrives} fence.
+         */
+        private int redrives;
         private JobStatus status = JobStatus.QUEUED;
         private Instant startedAt;
         private Instant completedAt;

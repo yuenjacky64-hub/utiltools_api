@@ -24,6 +24,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -2544,6 +2545,507 @@ class BatchHashJobServiceTest {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Operator-fenced redrive of exhausted jobs (UTILTOOLS-191): REQ-01 … REQ-05.
+    // ---------------------------------------------------------------------------------------------
+
+    /** Redrive fixture: explicit budgets, one client slot unless overridden, no clock games. */
+    private BatchHashJobService redriveService(CryptoService crypto, int maxAttempts, int maxRedrives,
+            int workerCount, int queueCapacity, int maxActiveJobsPerClient) {
+        return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, maxAttempts, 30, 5000, 10,
+                maxActiveJobsPerClient, 0L, 1000, 0, maxRedrives, Clock.systemUTC());
+    }
+
+    /** Redrive fixture with an explicit audit journal, so the redriven attempt's entry is observable. */
+    private BatchHashJobService redriveService(CryptoService crypto, AuditJournalService journal,
+            int maxAttempts, int maxRedrives, int workerCount, int queueCapacity, int maxActiveJobsPerClient) {
+        return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, maxAttempts, 30, 5000, 10,
+                maxActiveJobsPerClient, 0L, 1000, 0, maxRedrives, Clock.systemUTC(), journal);
+    }
+
+    /** Burns the whole attempt budget of {@code item} (it never hashes) and returns the FAILED row. */
+    private BatchHashJobResponse exhaustedJob(String item) {
+        return awaitStatus(
+                service.submit(new BatchHashRequest("SHA-256", List.of(item), null, null)).jobId(),
+                JobStatus.FAILED);
+    }
+
+    /** Runs {@code redrive} expecting the bounded conflict and returns it for field-level assertions. */
+    private JobRetryConflictException redriveConflictFrom(String jobId, int expectedAttempt) {
+        try {
+            service.redrive(jobId, expectedAttempt);
+        } catch (JobRetryConflictException e) {
+            return e;
+        }
+        throw new AssertionError("Expected JobRetryConflictException for job " + jobId);
+    }
+
+    /** DOD-01 / REQ-02: the accepted transition buys exactly one attempt back and completes. */
+    @Test
+    @DisplayName("redrive - an exhausted FAILED job is requeued by one attempt, keeps its checkpoint, completes")
+    void shouldRedriveExhaustedFailedJobAndReachCompleted() {
+        // "stable" hashes, "flaky" fails its first hash only; maxAttempts = 1 exhausts the job outright.
+        service = redriveService(new RetryCryptoService("flaky", 1, null, null, null), 1, 3, 1, 10, 1000);
+
+        BatchHashJobResponse failed = awaitStatus(service.submit(
+                new BatchHashRequest("SHA-256", List.of("stable", "flaky"), null, "redrive-key")).jobId(),
+                JobStatus.FAILED);
+        assertThat(failed.attempt()).isEqualTo(1);
+        assertThat(failed.maxAttempts()).isEqualTo(1);
+        assertThat(failed.redrives()).isZero();
+        assertThat(failed.maxRedrives()).isEqualTo(3);
+
+        BatchHashJobResponse requeued = service.redrive(failed.jobId(), 1);
+
+        assertThat(requeued.jobId()).isEqualTo(failed.jobId());
+        assertThat(requeued.idempotencyKey()).isEqualTo("redrive-key");
+        assertThat(requeued.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(requeued.attempt()).isEqualTo(2);
+        assertThat(requeued.maxAttempts()).isEqualTo(2);
+        assertThat(requeued.redrives()).isEqualTo(1);
+        assertThat(requeued.maxRedrives()).isEqualTo(3);
+        assertThat(requeued.error()).isNull();
+        assertThat(requeued.results()).isNull();
+        assertThat(requeued.startedAt()).isNull();
+        assertThat(requeued.completedAt()).isNull();
+        // The checkpoint prefix survives (completedItems/succeededItems), only the failure evidence goes.
+        assertThat(requeued.completedItems()).isEqualTo(failed.completedItems());
+        assertThat(requeued.succeededItems()).isEqualTo(failed.succeededItems());
+        assertThat(requeued.failedItems()).isEmpty();
+
+        BatchHashJobResponse completed = awaitStatus(failed.jobId(), JobStatus.COMPLETED);
+        assertThat(completed.attempt()).isEqualTo(2);
+        assertThat(completed.maxAttempts()).isEqualTo(2);
+        assertThat(completed.redrives()).isEqualTo(1);
+        assertThat(completed.completedItems()).isEqualTo(2);
+        assertThat(completed.results()).hasSize(2);
+        assertThat(completed.attempts()).hasSize(2);
+        assertThat(completed.attempts().get(0).status()).isEqualTo(JobStatus.FAILED);
+        assertThat(completed.attempts().get(1).status()).isEqualTo(JobStatus.COMPLETED);
+    }
+
+    /**
+     * DOD-02 / REQ-02: a stale fence, a non-FAILED row, an unspent attempt budget and a spent redrive
+     * budget each conflict and leave both the snapshot and the redrive log untouched.
+     */
+    @Test
+    @DisplayName("redrive - stale fence, non-FAILED, unspent attempt budget and spent redrive budget are 409")
+    void shouldRejectStaleNonFailedNonExhaustedAndSpentBudgetRedrives() {
+        // "forever" never hashes, so every attempt it starts fails; one redrive is permitted.
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                2, 1, 1, 10, 1000);
+
+        BatchHashJobResponse completed = awaitStatus(service.submit(
+                new BatchHashRequest("SHA-256", List.of("done"), null, null)).jobId(), JobStatus.COMPLETED);
+        BatchHashJobResponse failed = exhaustedJob("forever"); // attempt 1 of 2: budget not spent
+        assertThat(failed.attempt()).isEqualTo(1);
+        assertThat(failed.maxAttempts()).isEqualTo(2);
+
+        // Non-FAILED.
+        BatchHashJobResponse completedBefore = service.getJob(completed.jobId());
+        assertThat(redriveConflictFrom(completed.jobId(), 1).status()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(service.getJob(completed.jobId())).isEqualTo(completedBefore);
+
+        // FAILED but the attempt budget is not spent.
+        BatchHashJobResponse failedBefore = service.getJob(failed.jobId());
+        JobRetryConflictException notExhausted = redriveConflictFrom(failed.jobId(), 1);
+        assertThat(notExhausted.jobId()).isEqualTo(failed.jobId());
+        assertThat(notExhausted.status()).isEqualTo(JobStatus.FAILED);
+        assertThat(notExhausted.attempt()).isEqualTo(1);
+        assertThat(notExhausted.maxAttempts()).isEqualTo(2);
+        assertThat(service.getJob(failed.jobId())).isEqualTo(failedBefore);
+        assertThat(service.redriveLog(100)).isEmpty();
+
+        // Now burn the second attempt: the row is exhausted and redrive-eligible for generation 2.
+        BatchHashJobResponse secondFailure = awaitStatus(service.retry(failed.jobId()).jobId(), JobStatus.FAILED);
+        assertThat(secondFailure.attempt()).isEqualTo(2);
+        assertThat(secondFailure.maxAttempts()).isEqualTo(2);
+
+        // Stale fence: the operator still believes generation 1 is current.
+        BatchHashJobResponse exhaustedBefore = service.getJob(failed.jobId());
+        assertThat(redriveConflictFrom(failed.jobId(), 1).attempt()).isEqualTo(2);
+        assertThat(service.getJob(failed.jobId())).isEqualTo(exhaustedBefore);
+        assertThat(service.redriveLog(100)).isEmpty();
+
+        // The one permitted redrive is accepted (maxRedrives = 1) and spends the whole budget.
+        BatchHashJobResponse redriven = service.redrive(failed.jobId(), 2);
+        assertThat(redriven.attempt()).isEqualTo(3);
+        assertThat(redriven.maxAttempts()).isEqualTo(3);
+        assertThat(redriven.redrives()).isEqualTo(1);
+        assertThat(service.redriveLog(100)).hasSize(1);
+
+        // Third attempt fails: the row is exhausted again, but its redrive budget is spent.
+        BatchHashJobResponse thirdFailure = awaitStatus(failed.jobId(), JobStatus.FAILED);
+        assertThat(thirdFailure.attempt()).isEqualTo(3);
+        assertThat(thirdFailure.maxAttempts()).isEqualTo(3);
+        BatchHashJobResponse thirdBefore = service.getJob(failed.jobId());
+        assertThat(redriveConflictFrom(failed.jobId(), 3).attempt()).isEqualTo(3);
+        assertThat(service.getJob(failed.jobId())).isEqualTo(thirdBefore);
+        assertThat(service.redriveLog(100)).hasSize(1); // no record for the refused redrive
+
+        // An unknown id keeps the pre-existing 404 path and appends nothing.
+        assertThatThrownBy(() -> service.redrive("does-not-exist", 1)).isInstanceOf(JobNotFoundException.class);
+        assertThat(service.redriveLog(100)).hasSize(1);
+    }
+
+    /** DOD-03 / REQ-03: a queue-full refusal restores the exact FAILED snapshot and appends nothing. */
+    @Test
+    @DisplayName("redrive - a queue-full refusal restores the exact FAILED snapshot and consumes nothing")
+    void shouldRollbackRedriveToExactFailedSnapshotWhenQueueFull() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = redriveService(
+                new RetryCryptoService("forever", Integer.MAX_VALUE, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 1, 1000);
+
+        BatchHashJobResponse failed = exhaustedJob("forever");
+        // One worker parked inside hash(), one job filling the single queue slot: capacity is saturated.
+        BatchHashJobResponse running =
+                service.submit(new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse filler =
+                service.submit(new BatchHashRequest("SHA-256", List.of("filler"), null, null));
+        assertThat(service.getJob(filler.jobId()).status()).isEqualTo(JobStatus.QUEUED);
+
+        BatchHashJobResponse before = service.getJob(failed.jobId());
+        Set<String> keysBefore = registryKeys("jobs");
+
+        assertThatThrownBy(() -> service.redrive(failed.jobId(), 1))
+                .isInstanceOf(JobQueueFullException.class)
+                .hasMessageContaining("queue-capacity=1");
+
+        // Byte-identical restoration: status, attempt, maxAttempts, redrives, error, completedAt,
+        // failedItems/itemErrors, checkpoint, lease and deadline all come back with the snapshot.
+        assertThat(service.getJob(failed.jobId())).isEqualTo(before);
+        assertThat(before.status()).isEqualTo(JobStatus.FAILED);
+        assertThat(before.attempt()).isEqualTo(1);
+        assertThat(before.maxAttempts()).isEqualTo(1);
+        assertThat(before.redrives()).isZero();
+        assertThat(registryKeys("jobs")).isEqualTo(keysBefore); // no attempt row was registered
+        assertThat(service.redriveLog(100)).isEmpty(); // and no redrive record was appended
+
+        // Capacity is intact: once the queue drains, the very same redrive is accepted.
+        releaseHash.countDown();
+        assertThat(awaitStatus(running.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        assertThat(awaitStatus(filler.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+
+        BatchHashJobResponse requeued = service.redrive(failed.jobId(), 1);
+        assertThat(requeued.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(requeued.attempt()).isEqualTo(2);
+        assertThat(requeued.redrives()).isEqualTo(1);
+        assertThat(service.redriveLog(100)).hasSize(1);
+    }
+
+    /** DOD-04 / REQ-03: a quota-exhausted refusal restores the snapshot and leaks no client slot. */
+    @Test
+    @DisplayName("redrive - a quota-exhausted refusal restores the snapshot and releases the reservation")
+    void shouldRollbackRedriveAndReleaseQuotaWhenClientQuotaExhausted() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        // One active job per client: the running filler owns this client's only slot.
+        service = redriveService(
+                new RetryCryptoService("forever", Integer.MAX_VALUE, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 10, 1);
+
+        BatchHashJobResponse failed = exhaustedJob("forever");
+        BatchHashJobResponse running =
+                service.submit(new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+
+        BatchHashJobResponse before = service.getJob(failed.jobId());
+        assertThatThrownBy(() -> service.redrive(failed.jobId(), 1))
+                .isInstanceOf(JobQuotaExceededException.class);
+
+        assertThat(service.getJob(failed.jobId())).isEqualTo(before);
+        assertThat(before.redrives()).isZero();
+        assertThat(service.redriveLog(100)).isEmpty();
+
+        // No leaked slot: once the filler finishes, this client can submit exactly as before.
+        releaseHash.countDown();
+        assertThat(awaitStatus(running.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        BatchHashJobResponse accepted =
+                service.submit(new BatchHashRequest("SHA-256", List.of("after"), null, null));
+        assertThat(accepted.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(awaitStatus(accepted.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+    }
+
+    /** DOD-05 / REQ-04: exactly one payload-free record per accepted redrive, none when refused. */
+    @Test
+    @DisplayName("redrive - exactly one payload-free record is appended per accepted redrive")
+    void shouldAppendExactlyOneRedriveRecordPerAcceptedRedrive() {
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 3, 1, 10, 1000);
+
+        BatchHashJobResponse failed = exhaustedJob("forever");
+        BatchHashJobResponse first = service.redrive(failed.jobId(), 1);
+        List<JobRedriveRecord> log = service.redriveLog(100);
+        assertThat(log).hasSize(1);
+        JobRedriveRecord record = log.get(0);
+        assertThat(record.jobId()).isEqualTo(first.jobId());
+        assertThat(record.previousAttempt()).isEqualTo(1);
+        assertThat(record.newAttempt()).isEqualTo(2);
+        assertThat(record.previousMaxAttempts()).isEqualTo(1);
+        assertThat(record.newMaxAttempts()).isEqualTo(first.maxAttempts());
+        assertThat(record.redrives()).isEqualTo(1);
+        assertThat(record.redrivenAt()).isNotNull();
+
+        // The redriven attempt fails and is exhausted again; a second redrive appends a second record.
+        assertThat(awaitStatus(failed.jobId(), JobStatus.FAILED).attempt()).isEqualTo(2);
+        BatchHashJobResponse second = service.redrive(failed.jobId(), 2);
+        assertThat(second.redrives()).isEqualTo(2);
+        log = service.redriveLog(100);
+        assertThat(log).hasSize(2);
+        assertThat(log.get(0).newAttempt()).isEqualTo(3); // newest first
+        assertThat(log.get(0).redrives()).isEqualTo(2);
+        assertThat(log.get(1).newAttempt()).isEqualTo(2);
+
+        // A refused redrive appends nothing.
+        assertThatThrownBy(() -> service.redrive(failed.jobId(), 1))
+                .isInstanceOf(JobRetryConflictException.class);
+        assertThat(service.redriveLog(100)).hasSize(2);
+    }
+
+    /**
+     * DOD-05 / REQ-02: the redriven attempt opens its own BATCH_HASH journal entry, so the trail shows
+     * attempt 1 FAILED and attempt 2 SUCCEEDED under the redrive caller's request id.
+     */
+    @Test
+    @DisplayName("redrive - the redriven attempt opens its own BATCH_HASH journal entry")
+    void shouldJournalTheRedrivenAttemptAsItsOwnBatchHashEntry() {
+        AuditJournalService journal = newJournal();
+        service = redriveService(new RetryCryptoService("flaky", 1, null, null, null), journal,
+                1, 3, 1, 10, 1000);
+
+        RequestContext.set("req-redrive-aaaa1");
+        BatchHashJobResponse failed;
+        try {
+            failed = awaitStatus(service.submit(new BatchHashRequest("SHA-256",
+                    List.of("stable", "flaky"), "s3cr3t-key-value", "idem-redrive-1")).jobId(),
+                    JobStatus.FAILED);
+        } finally {
+            RequestContext.clear();
+        }
+        List<AuditEntry> firstAttempt = batchHashEntries(journal, failed.jobId());
+        assertThat(firstAttempt).hasSize(1);
+        assertThat(firstAttempt.get(0).state()).isEqualTo(JournalState.FAILED);
+        assertThat(firstAttempt.get(0).requestId()).isEqualTo("req-redrive-aaaa1");
+
+        RequestContext.set("req-redrive-bbbb2");
+        BatchHashJobResponse requeued;
+        try {
+            requeued = service.redrive(failed.jobId(), 1);
+        } finally {
+            RequestContext.clear();
+        }
+        BatchHashJobResponse completed = awaitStatus(failed.jobId(), JobStatus.COMPLETED);
+
+        assertThat(requeued.attempt()).isEqualTo(2);
+        assertThat(completed.attempt()).isEqualTo(2);
+        assertThat(completed.completedItems()).isEqualTo(2);
+
+        List<AuditEntry> entries = batchHashEntries(journal, failed.jobId());
+        assertThat(entries).hasSize(2);
+        AuditEntry redriven = entries.stream()
+                .filter(entry -> entry.request() != null
+                        && entry.request().path("attempt").asInt() == 2)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("no BATCH_HASH entry for the redriven attempt"));
+        assertThat(redriven.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(redriven.requestId()).isEqualTo("req-redrive-bbbb2");
+        assertThat(redriven.request().has("itemCount")).isTrue();
+        assertThat(redriven.request().toString())
+                .doesNotContain("stable").doesNotContain("s3cr3t-key-value");
+        JobAttempt redrivenAttempt = completed.attempts().stream()
+                .filter(attempt -> attempt.attempt() == 2)
+                .findFirst()
+                .orElseThrow();
+        assertThat(redrivenAttempt.auditEntryId()).isEqualTo(redriven.id());
+        assertThat(journal.list(200, JournalState.PENDING)).isEmpty();
+    }
+
+    /** DOD-06 / REQ-04: newest first, clamped to 1..100, and a pure read. */
+    @Test
+    @DisplayName("redrive log - newest first, clamped to 1..100, and it mutates nothing")
+    void shouldListRedriveRecordsNewestFirstClampedAndCapped() {
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 3, 1, 10, 1000);
+
+        BatchHashJobResponse failed = exhaustedJob("forever");
+        assertThat(service.redriveLog(100)).isEmpty();
+        service.redrive(failed.jobId(), 1);
+        assertThat(awaitStatus(failed.jobId(), JobStatus.FAILED).attempt()).isEqualTo(2);
+        service.redrive(failed.jobId(), 2);
+
+        List<JobRedriveRecord> all = service.redriveLog(BatchHashJobService.MAX_LIST_LIMIT);
+        assertThat(all).hasSize(2);
+        assertThat(all.get(0).newAttempt()).isGreaterThan(all.get(1).newAttempt()); // newest first
+
+        // Clamps: 0 and a negative window answer one record, 500 answers the bounded window (2 rows).
+        assertThat(service.redriveLog(0)).containsExactly(all.get(0));
+        assertThat(service.redriveLog(-5)).containsExactly(all.get(0));
+        assertThat(service.redriveLog(1)).containsExactly(all.get(0));
+        assertThat(service.redriveLog(500)).isEqualTo(all);
+
+        // Pure read: neither the job snapshot nor the log moves.
+        BatchHashJobResponse snapshotBefore = service.getJob(failed.jobId());
+        assertThat(service.redriveLog(10)).isEqualTo(all);
+        assertThat(service.getJob(failed.jobId())).isEqualTo(snapshotBefore);
+        assertThat(service.redriveLog(10)).isEqualTo(all);
+
+    }
+
+    /**
+     * DOD-06 / REQ-04: the log is bounded in the structure itself - the 101st accepted redrive drops
+     * the oldest record out of the deque, not merely out of the listing window.
+     */
+    @Test
+    @DisplayName("redrive log - the 101st accepted redrive drops the oldest record")
+    void shouldDropTheOldestRedriveRecordWhenTheLogIsFull() {
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 200, 1, 10, 1000);
+        BatchHashJobResponse failed = exhaustedJob("forever");
+        int ceiling = BatchHashJobService.MAX_LIST_LIMIT;
+
+        // Fill the log exactly to its ceiling: newAttempt 2 ... 101, oldest record still retained.
+        for (int previousAttempt = 1; previousAttempt <= ceiling; previousAttempt++) {
+            assertThat(service.redrive(failed.jobId(), previousAttempt).attempt())
+                    .isEqualTo(previousAttempt + 1);
+            assertThat(awaitStatus(failed.jobId(), JobStatus.FAILED).attempt())
+                    .isEqualTo(previousAttempt + 1);
+        }
+        List<JobRedriveRecord> full = service.redriveLog(ceiling);
+        assertThat(full).hasSize(ceiling);
+        assertThat(full.get(0).newAttempt()).isEqualTo(ceiling + 1); // newest first
+        assertThat(full.get(ceiling - 1).newAttempt()).isEqualTo(2); // oldest one still retained
+        assertThat(redriveDeque()).hasSize(ceiling);
+
+        // The 101st append runs the eviction branch: the record of newAttempt 2 is gone.
+        assertThat(service.redrive(failed.jobId(), ceiling + 1).attempt()).isEqualTo(ceiling + 2);
+        assertThat(awaitStatus(failed.jobId(), JobStatus.FAILED).attempt()).isEqualTo(ceiling + 2);
+
+        List<JobRedriveRecord> capped = service.redriveLog(ceiling);
+        assertThat(capped).hasSize(ceiling);
+        assertThat(redriveDeque()).hasSize(ceiling);
+        assertThat(capped.get(0).newAttempt()).isEqualTo(ceiling + 2);
+        assertThat(capped.get(ceiling - 1).newAttempt()).isEqualTo(3);
+        assertThat(capped).noneMatch(record -> record.newAttempt() == 2);
+        assertThat(capped).allMatch(record -> record.jobId().equals(failed.jobId()));
+    }
+
+    /** The backing redrive deque, so a test can prove the eviction happened in the structure itself. */
+    private Collection<?> redriveDeque() {
+        return readField(service, "redriveLog");
+    }
+
+    /** DOD-07 / REQ-01: default 3, 0 disables the route, a negative budget fails construction. */
+    @Test
+    @DisplayName("max-redrives - defaults to 3, disables redrive at 0 and rejects a negative budget")
+    void shouldDefaultMaxRedrivesToThreeDisableAtZeroAndRejectNegative() {
+        // Default budget on the backward-compatible constructor.
+        service = new BatchHashJobService(
+                new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null), 1, 10, 300, 1);
+        assertThat(service.quarantineStatus().maxRedrives()).isEqualTo(3);
+        BatchHashJobResponse failed = exhaustedJob("forever");
+        assertThat(failed.maxRedrives()).isEqualTo(3);
+        assertThat(service.redrive(failed.jobId(), 1).attempt()).isEqualTo(2);
+
+        // 0 disables: an otherwise eligible job answers 409 and nothing is appended.
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 0, 1, 10, 1000);
+        BatchHashJobResponse disabled = exhaustedJob("forever");
+        assertThat(disabled.maxRedrives()).isZero();
+        assertThat(service.quarantineStatus().maxRedrives()).isZero();
+        assertThat(redriveConflictFrom(disabled.jobId(), 1).status()).isEqualTo(JobStatus.FAILED);
+        assertThat(service.getJob(disabled.jobId()).status()).isEqualTo(JobStatus.FAILED);
+        assertThat(service.redriveLog(100)).isEmpty();
+
+        // A negative budget is a startup failure, not a silently disabled switch.
+        assertThatThrownBy(() -> redriveService(
+                new RetryCryptoService(null, 0, null, null, null), 1, -1, 1, 10, 1000))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("max-redrives");
+    }
+
+    /** DOD-08 / REQ-01: the redrive projections are additive and the old constructor shapes survive. */
+    @Test
+    @DisplayName("redrive projections - additive on both payloads, old constructor arities still compile")
+    void shouldExposeRedriveProjectionsAdditivelyAndKeepOldConstructorShapes() throws Exception {
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 0, 1, 10, 1000);
+        BatchHashJobResponse exhausted = exhaustedJob("forever");
+        // redrives >= maxRedrives (0) with a spent attempt budget: only an operator cannot move it.
+        assertThat(exhausted.status()).isEqualTo(JobStatus.FAILED);
+        assertThat(exhausted.attempt()).isGreaterThanOrEqualTo(exhausted.maxAttempts());
+        JobsQuarantineStatusResponse projection = service.quarantineStatus();
+        assertThat(projection.maxRedrives()).isZero();
+        assertThat(projection.redriveExhaustedCount()).isEqualTo(1);
+
+        // Any other FAILED row with a redrive budget left is not counted as redrive-exhausted.
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 3, 1, 10, 1000);
+        exhaustedJob("forever");
+        JobsQuarantineStatusResponse withBudget = service.quarantineStatus();
+        assertThat(withBudget.maxRedrives()).isEqualTo(3);
+        assertThat(withBudget.redriveExhaustedCount()).isZero();
+
+        // The pre-existing components keep their names and meaning.
+        assertThat(withBudget.maxAutoFailovers()).isZero();
+        assertThat(withBudget.autoFailoverEnabled()).isFalse();
+        assertThat(withBudget.queuedCount()).isZero();
+        assertThat(withBudget.retainedJobCount()).isEqualTo(1);
+
+        // The 19-component snapshot constructor (pre-redrive) still compiles and reports 0/0.
+        BatchHashJobResponse preRedrive = new BatchHashJobResponse("job-old", "key", JobStatus.COMPLETED, 1,
+                List.of(new HashResponse("SHA-256", "abc", false)), null, Instant.now(), Instant.now(),
+                Instant.now(), 1, 3, List.of(), null, null, 1, null, List.of(0), List.of(), 0);
+        assertThat(preRedrive.redrives()).isZero();
+        assertThat(preRedrive.maxRedrives()).isZero();
+
+        // As does the 6-component quarantine constructor: default budget, nothing exhausted.
+        JobsQuarantineStatusResponse preRedriveProjection =
+                new JobsQuarantineStatusResponse(0, false, 0, 0, 0, 1);
+        assertThat(preRedriveProjection.maxRedrives()).isEqualTo(3);
+        assertThat(preRedriveProjection.redriveExhaustedCount()).isZero();
+
+        // The record component list is the seven permitted scalars (no payload, no secret, no error).
+        assertThat(Arrays.stream(JobRedriveRecord.class.getRecordComponents())
+                .map(component -> component.getName()).toList())
+                .containsExactly("jobId", "previousAttempt", "newAttempt", "previousMaxAttempts",
+                        "newMaxAttempts", "redrives", "redrivenAt");
+    }
+
+    /** DOD-09 / REQ-05: retry/retry-failed/auto-failover semantics are unchanged; redrive is the exit. */
+    @Test
+    @DisplayName("redrive - retry stays 409 on an exhausted job and autoFailovers never moves")
+    void shouldKeepRetryRetryFailedItemsAndAutoFailoverSemanticsAfterRedrive() {
+        service = redriveService(new RetryCryptoService("forever", Integer.MAX_VALUE, null, null, null),
+                1, 3, 1, 10, 1000);
+        BatchHashJobResponse failed = exhaustedJob("forever");
+
+        // retry() refuses the exhausted job both before and after a redrive.
+        assertThat(retryConflictFrom(failed.jobId()).attempt()).isEqualTo(1);
+        BatchHashJobResponse redriven = service.redrive(failed.jobId(), 1);
+        assertThat(redriven.attempt()).isEqualTo(2);
+        assertThat(redriven.autoFailovers()).isZero();
+
+        BatchHashJobResponse secondFailure = awaitStatus(failed.jobId(), JobStatus.FAILED);
+        assertThat(secondFailure.attempt()).isEqualTo(2);
+        assertThat(secondFailure.maxAttempts()).isEqualTo(2);
+        assertThat(secondFailure.autoFailovers()).isZero(); // no reaper ran, so no failover was counted
+        assertThat(retryConflictFrom(failed.jobId()).attempt()).isEqualTo(2);
+
+        // retry-failed stays limited to its own rejection: a stale fence on the same row is a conflict
+        // and the row does not move through that route either.
+        assertThatThrownBy(() -> service.retryFailedItems(failed.jobId(), 1))
+                .isInstanceOf(JobRetryConflictException.class);
+        assertThat(service.getJob(failed.jobId()).attempt()).isEqualTo(2);
+
+        // Redrive remains the only route that moves the row: an operator redrive is still accepted.
+        BatchHashJobResponse third = service.redrive(failed.jobId(), 2);
+        assertThat(third.attempt()).isEqualTo(3);
+        assertThat(third.redrives()).isEqualTo(2);
+    }
+
     private Set<String> registryKeys(String fieldName) {
         try {
             Field field = BatchHashJobService.class.getDeclaredField(fieldName);
@@ -3285,7 +3787,8 @@ class BatchHashJobServiceTest {
                     before.createdAt(), before.startedAt(), before.completedAt(), before.attempt(),
                     before.maxAttempts(), before.attempts(), after.executionLeaseExpiresAt(),
                     after.lastHeartbeatAt(), before.completedItems(), before.deadlineAt(),
-                    before.succeededItems(), before.failedItems()));
+                    before.succeededItems(), before.failedItems(), before.redrives(),
+                    before.autoFailovers(), before.maxRedrives()));
         } finally {
             crypto.unblock("c");
         }
