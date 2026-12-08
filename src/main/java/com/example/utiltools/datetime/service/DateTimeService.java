@@ -38,6 +38,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
@@ -58,9 +59,18 @@ public class DateTimeService {
 
     private static final Pattern NUMERIC_PATTERN = Pattern.compile("^-?\\d+$");
     private static final DateTimeFormatter OFFSET_FORMATTER = DateTimeFormatter.ofPattern("xxx");
-    /** ISO offset local date-time that always renders a numeric offset ({@code +00:00}, never {@code Z}). */
+    /**
+     * ISO offset local date-time that always renders a numeric offset ({@code +00:00}, never
+     * {@code Z}) and keeps any sub-second precision present in the parsed value, so
+     * {@code localDateTime} describes exactly the same instant as {@code epochMillis} and
+     * {@code isoUtc} for fractional-second patterns.
+     */
     private static final DateTimeFormatter OFFSET_LOCAL_DATE_TIME_FORMATTER =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssxxx");
+            new DateTimeFormatterBuilder()
+                    .appendPattern("yyyy-MM-dd'T'HH:mm:ss")
+                    .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
+                    .appendPattern("xxx")
+                    .toFormatter();
     private static final int MAX_TIMEZONE_LIMIT = 200;
 
     private static final String FORMAT_EPOCH_SECONDS = "EPOCH_SECONDS";
@@ -248,7 +258,10 @@ public class DateTimeService {
         try {
             parsed = formatter.parse(request.input());
         } catch (DateTimeParseException e) {
-            throw new IllegalArgumentException("Unable to parse input datetime: " + e.getMessage(), e);
+            // Echo the caller input through the same 64-char cap as the pattern messages; the raw
+            // DateTimeParseException message quotes up to the full 256-char input budget.
+            throw new IllegalArgumentException("Unable to parse input datetime: " + abbreviate(request.input())
+                    + " with pattern " + abbreviate(request.pattern()), e);
         }
 
         // Zone/offset checks run before the date/time classification so a zone-bearing pattern is
@@ -284,7 +297,9 @@ public class DateTimeService {
         Instant instant = zoned.toInstant();
 
         return new DateTimeParseResponse(
-                instant.toEpochMilli(),
+                // Guarded conversion: a wide-year pattern inside @Size can land outside the long
+                // millisecond range, which must be a 400 BAD_REQUEST rather than a 500.
+                toEpochMillis(instant, abbreviate(request.input())),
                 instant.getEpochSecond(),
                 DateTimeFormatter.ISO_INSTANT.format(instant),
                 zoneId.getId(),

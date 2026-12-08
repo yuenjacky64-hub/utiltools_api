@@ -1975,6 +1975,10 @@ class DateTimeControllerTest {
                 """,
                 """
                 {"input": "03:04:05", "pattern": "HH:mm:ss", "timeZone": "UTC"}
+                """,
+                // Wide-year pattern inside @Size(128) but outside the long epoch-millis range.
+                """
+                {"input": "999999999-01-01", "pattern": "yyyyyyyyy-MM-dd", "timeZone": "UTC"}
                 """
         };
 
@@ -1986,6 +1990,25 @@ class DateTimeControllerTest {
                     .andExpect(jsonPath("$.success").value(false))
                     .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
         }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/parse - should return sub-second precision in localDateTime")
+    void shouldParseFractionalSecondsConsistently() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/datetime/parse")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                    "input": "2026-01-02 03:04:05.123",
+                                    "pattern": "yyyy-MM-dd HH:mm:ss.SSS",
+                                    "timeZone": "UTC"
+                                }
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.epochMillis").value(1767323045123L))
+                .andExpect(jsonPath("$.data.isoUtc").value("2026-01-02T03:04:05.123Z"))
+                .andExpect(jsonPath("$.data.localDateTime").value("2026-01-02T03:04:05.123+00:00"))
+                .andExpect(jsonPath("$.data.offset").value("+00:00"));
     }
 
     @Test

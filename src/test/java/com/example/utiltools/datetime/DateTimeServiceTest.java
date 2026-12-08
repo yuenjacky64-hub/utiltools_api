@@ -1604,4 +1604,43 @@ class DateTimeServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("pattern must not contain a zone");
     }
+
+    @Test
+    @DisplayName("Should keep sub-second precision so localDateTime is the same instant as epochMillis")
+    void shouldKeepFractionalSecondsInLocalDateTime() {
+        DateTimeParseResponse response = dateTimeService.parseDateTime(
+                new DateTimeParseRequest("2026-01-02 03:04:05.123", "yyyy-MM-dd HH:mm:ss.SSS", "UTC"));
+
+        assertThat(response.epochMillis()).isEqualTo(1767323045123L);
+        assertThat(response.epochSeconds()).isEqualTo(1767323045L);
+        assertThat(response.isoUtc()).isEqualTo("2026-01-02T03:04:05.123Z");
+        assertThat(response.localDateTime()).isEqualTo("2026-01-02T03:04:05.123+00:00");
+        assertThat(response.offset()).isEqualTo("+00:00");
+        // The three representations in one body must describe one instant.
+        assertThat(OffsetDateTime.parse(response.localDateTime()).toInstant())
+                .isEqualTo(Instant.parse(response.isoUtc()))
+                .isEqualTo(Instant.ofEpochMilli(response.epochMillis()));
+    }
+
+    @Test
+    @DisplayName("Should map an instant outside the epoch-millis range to a 400 IllegalArgumentException")
+    void shouldRejectInstantsOutsideEpochMillisRange() {
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest("999999999-01-01", "yyyyyyyyy-MM-dd", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("outside the epoch-millis range")
+                .hasCauseInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
+    @DisplayName("Should cap the caller-input echo on parse failures like the pattern messages")
+    void shouldCapEchoOnParseFailure() {
+        String oversizedInput = "x".repeat(256);
+
+        assertThatThrownBy(() -> dateTimeService.parseDateTime(
+                new DateTimeParseRequest(oversizedInput, "yyyy-MM-dd", "UTC")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unable to parse input datetime")
+                .satisfies(e -> assertThat(e.getMessage().length()).isLessThan(256));
+    }
 }
