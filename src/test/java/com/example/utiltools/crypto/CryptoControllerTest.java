@@ -2667,4 +2667,111 @@ class CryptoControllerTest {
                 .filter(e -> e.operation() == OperationType.CRYPTO_PBKDF2)
                 .count()).isEqualTo(before.size() + 1L);
     }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/random - shouldDefaultToSixteenHexBytes")
+    void shouldRandomDefaultToSixteenHexBytes() throws Exception {
+        mockMvc.perform(get("/api/v1/utils/crypto/random"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Random bytes generated successfully"))
+                .andExpect(jsonPath("$.data.encoding").value("HEX"))
+                .andExpect(jsonPath("$.data.length").value(16))
+                .andExpect(jsonPath("$.data.value").value(org.hamcrest.Matchers.matchesPattern("[0-9A-F]{32}")));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/random - shouldHonourExplicitLengthAndEachEncoding")
+    void shouldRandomHonourExplicitLengthAndEachEncoding() throws Exception {
+        String base64 = mockMvc.perform(get("/api/v1/utils/crypto/random")
+                        .param("length", "32")
+                        .param("encoding", "BASE64"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.encoding").value("BASE64"))
+                .andExpect(jsonPath("$.data.length").value(32))
+                .andReturn().getResponse().getContentAsString();
+        String base64Value = objectMapper.readTree(base64).path("data").path("value").asText();
+        assertThat(java.util.Base64.getDecoder().decode(base64Value)).hasSize(32);
+
+        String base64Url = mockMvc.perform(get("/api/v1/utils/crypto/random")
+                        .param("length", "32")
+                        .param("encoding", "BASE64URL"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.encoding").value("BASE64URL"))
+                .andExpect(jsonPath("$.data.length").value(32))
+                .andReturn().getResponse().getContentAsString();
+        String base64UrlValue = objectMapper.readTree(base64Url).path("data").path("value").asText();
+        assertThat(base64UrlValue).hasSize(43).doesNotContain("=").matches("[A-Za-z0-9_-]+");
+        assertThat(java.util.Base64.getUrlDecoder().decode(base64UrlValue)).hasSize(32);
+
+        String hex = mockMvc.perform(get("/api/v1/utils/crypto/random")
+                        .param("length", "8")
+                        .param("encoding", "hex"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.encoding").value("HEX"))
+                .andExpect(jsonPath("$.data.value").value(org.hamcrest.Matchers.matchesPattern("[0-9A-F]{16}")))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(objectMapper.readTree(hex).path("data").path("length").asInt()).isEqualTo(8);
+
+        // two consecutive calls never return the same value
+        String first = mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", "32"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        String second = mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", "32"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(objectMapper.readTree(first).path("data").path("value").asText())
+                .isNotEqualTo(objectMapper.readTree(second).path("data").path("value").asText());
+
+        // the documented boundaries are inside the contract
+        mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.value").value(org.hamcrest.Matchers.matchesPattern("[0-9A-F]{2}")));
+        mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", "1024"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length").value(1024));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/random - shouldRejectInvalidLengthAndEncoding")
+    void shouldRandomRejectInvalidLengthAndEncoding() throws Exception {
+        for (String length : List.of("0", "1025", "-1")) {
+            mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", length))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                    .andExpect(jsonPath("$.message")
+                            .value(org.hamcrest.Matchers.containsString("length must be between 1 and 1024")));
+        }
+        // a non-numeric length is rejected by the type conversion before the service is reached
+        mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", "abc"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message")
+                        .value(org.hamcrest.Matchers.containsString("Invalid value 'abc' for parameter 'length'")));
+        // an unpublished encoding is rejected rather than silently downgraded
+        mockMvc.perform(get("/api/v1/utils/crypto/random").param("encoding", "BASE32"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message")
+                        .value(org.hamcrest.Matchers.containsString("Unsupported random encoding: expected HEX, BASE64 or BASE64URL")));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/crypto/random - shouldNotTouchTheAuditJournal")
+    void shouldRandomNotTouchTheAuditJournal() throws Exception {
+        int before = journal.list(200, null).size();
+
+        mockMvc.perform(get("/api/v1/utils/crypto/random"))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/utils/crypto/random").param("length", "32").param("encoding", "BASE64"))
+                .andExpect(status().isOk());
+        mockMvc.perform(get("/api/v1/utils/crypto/random").param("encoding", "BASE32"))
+                .andExpect(status().isBadRequest());
+
+        assertThat(journal.list(200, null).size()).isEqualTo(before);
+        assertThat(journal.list(200, null).stream()
+                .noneMatch(e -> e.operation().name().contains("RANDOM"))).isTrue();
+        // no journalled operation was minted for the route: every OperationType is unrelated to random bytes
+        assertThat(java.util.Arrays.stream(OperationType.values())
+                .noneMatch(type -> type.name().contains("RANDOM"))).isTrue();
+    }
 }

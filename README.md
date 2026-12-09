@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1483%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1493%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1483 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1493 unit and integration tests)
 
 ---
 
@@ -168,6 +168,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/totp` | Generate or verify an RFC 6238 time-based one-time password (`GENERATE` / `VERIFY`); Base32 `secret` is the raw HMAC key, `algorithm` is `SHA1` (default), `SHA256` or `SHA512`, `digits` 6..8 (default 6), `periodSeconds` 1..300 (default 30) and `windowSteps` 0..10 (default 1); `400 BAD_REQUEST` for malformed Base32 or code, `400 VALIDATION_ERROR` for out-of-range fields; `secret` is never echoed and is journalled as `***` on a non-replayable `CRYPTO_TOTP` entry |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate UUIDs: random v4 (default), RFC 4122 v1 / RFC 9562 v6 time-based with a random per-service multicast node, or time-ordered RFC 9562 v7 / v8 (standard `8-4-4-4-12` or compact 32-hex); `version=V1|V4|V6|V7|V8` |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
+| `GET` | `/api/v1/utils/crypto/random` | Generate `length` (1..1024, default `16`) cryptographically secure random bytes from a single `SecureRandom`, encoded as uppercase two-digit `HEX` (default), standard padded `BASE64`, or URL-safe unpadded `BASE64URL` (`encoding` is case-insensitive and a blank value defaults to `HEX`); read-only — no journal entry |
 | `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
