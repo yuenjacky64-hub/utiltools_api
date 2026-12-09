@@ -121,6 +121,14 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
      `BULKHEAD_FULL` (429, server at capacity) and `BULKHEAD_CLIENT_QUARANTINED` (429, the caller key is
      quarantined for losing its bounded wait `threshold` times consecutively; `Retry-After` is the positive
      integer `retryAfterSeconds` and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold`).
+   - The gate and its quarantine machine bind under `utiltools.bulkhead`: `utiltools.bulkhead.enabled`
+     (`true`), `utiltools.bulkhead.max-concurrent` (`64`), `utiltools.bulkhead.max-wait-ms` (`0`),
+     `utiltools.bulkhead.per-client-fairness` (`true`), `utiltools.bulkhead.quarantine-enabled` (`true`),
+     `utiltools.bulkhead.quarantine-threshold` (`3`, `1..100`),
+     `utiltools.bulkhead.quarantine-cooldown-ms` (`30000`, `0..3600000`),
+     `utiltools.bulkhead.quarantine-max-tracked-clients` (`1024`, `1..100000`) and
+     `utiltools.bulkhead.quarantine-transition-log-capacity` (`128`, `1..4096`). Every numeric bound is
+     validated at startup and fails the application with the offending property name in the message.
 
 9. **Maintenance Scheduling (`/api/v1/utils/maintenance`)**:
    - Scheduler passes, their per-pass reset guards and the scheduler clock.

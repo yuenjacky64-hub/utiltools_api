@@ -4154,6 +4154,32 @@ Setting all four `utiltools.ratelimit.costs.*` values to `1` restores unit-value
 > limiting (Redis/Bucket4j/gateway) is out of scope. Excluded from limiting: `/actuator`,
 > `/v3/api-docs`, `/swagger-ui`.
 
+### Bulkhead Configuration (`application.properties`)
+
+`RequestBulkheadFilter` is the sibling admission gate on the same `/api/v1/utils/**` requests: it
+admits at most `max-concurrent` in-flight requests, parks a caller for at most `max-wait-ms`, and
+keys its per-client quarantine on the resolved `ClientKeyResolver` key (see
+[Rate Limiting](#-rate-limiting)). The whole surface binds under `utiltools.bulkhead`; every numeric
+bound is validated at startup and a bad value fails the application with the offending property
+name in the message.
+
+| Property | Default | Purpose |
+| :--- | :--- | :--- |
+| `utiltools.bulkhead.enabled` | `true` | Master switch for the filter; `false` passes every request through with no permit, no counters and no quarantine |
+| `utiltools.bulkhead.max-concurrent` | `64` | Permits (concurrent in-flight requests) the bulkhead admits; a value below `1` fails startup |
+| `utiltools.bulkhead.max-wait-ms` | `0` | Bounded wait for a free permit; `0` rejects immediately with `429 BULKHEAD_FULL` instead of parking a worker thread. Range `0..60000`; outside fails startup |
+| `utiltools.bulkhead.per-client-fairness` | `true` | Round-robin admission (one waiter per client lane per round) so a deep single-client backlog cannot starve a new caller; `false` restores the single arrival-ordered FIFO lane with identical accounting |
+| `utiltools.bulkhead.quarantine-enabled` | `true` | Master switch for the per-client quarantine machine; `false` records no timeouts, fast-fails no client and appends no transition |
+| `utiltools.bulkhead.quarantine-threshold` | `3` | Consecutive **wait-lane** timeouts that move one client to `OPEN`; range `1..100`, outside fails startup |
+| `utiltools.bulkhead.quarantine-cooldown-ms` | `30000` | How long an `OPEN` client fails fast before exactly one `HALF_OPEN` probe is admitted; range `0..3600000` (`0` makes the probe eligible immediately), outside fails startup |
+| `utiltools.bulkhead.quarantine-max-tracked-clients` | `1024` | Hard cap on quarantined identities. Pressure may only evict a `CLOSED` entry — `OPEN`/`HALF_OPEN` entries are never victims, so a full registry of quarantined clients refuses the new registration and the request proceeds untracked; range `1..100000`, outside fails startup |
+| `utiltools.bulkhead.quarantine-transition-log-capacity` | `128` | Bound on the newest-first transition log exposed by `GET /api/v1/utils/bulkhead/quarantine` (oldest rows are dropped first); range `1..4096`, outside fails startup |
+
+The quarantine registry itself is inspected and reset through
+`GET /api/v1/utils/bulkhead/quarantine` and
+`POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` — both remain reachable while the
+bulkhead is saturated, and neither exposes a raw client key.
+
 ---
 
 ## 🧵 Maintenance Scheduler
@@ -4705,7 +4731,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `429 TOO_MANY_REQUESTS` | `QUEUE_FULL` | Batch job queue is saturated; retry after capacity frees |
 | `429 TOO_MANY_REQUESTS` | `JOB_QUOTA_EXCEEDED` | Client holds `utiltools.jobs.max-active-jobs-per-client` non-terminal batch jobs; `details` carries `limit` and `activeJobs` |
 | `202`, then `FAILED` on poll (`data.error`) | `BATCH_ITEM_HASH_FAILED` | One or more items threw while hashing and not every item ended up durably hashed; the remaining items were still hashed, and `succeededItems` / `failedItems` carry the per-item outcome |
-| `429 TOO_MANY_REQUESTS` | `BULKHEAD_CLIENT_QUARANTINED` | The client key resolved from `X-Client-Fingerprint` is in bulkhead quarantine because it lost its bounded wait `utiltools.bulkhead.client-quarantine-threshold` times consecutively; the attempt fails fast without entering the wait lane or consuming a permit, `Retry-After` is the positive integer `retryAfterSeconds`, and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold` (never the client key) |
+| `429 TOO_MANY_REQUESTS` | `BULKHEAD_CLIENT_QUARANTINED` | The request's client key — `ClientKeyResolver.resolve(...)`, i.e. `request.getRemoteAddr()`, or the first well-formed `X-Forwarded-For` entry when `utiltools.ratelimit.trust-forwarded-header=true`, the same identity the rate limiter uses (the `X-Client-Fingerprint` header belongs to the circuit breaker and never names a bulkhead client) — is in bulkhead quarantine because it lost its bounded wait `utiltools.bulkhead.quarantine-threshold` times consecutively; the attempt fails fast without entering the wait lane or consuming a permit, `Retry-After` is the positive integer `retryAfterSeconds`, and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold` (never the client key) |
 | `429 TOO_MANY_REQUESTS` | `RATE_LIMITED` | Request budget for `/api/v1/utils/*` exhausted (see [Rate Limiting](#-rate-limiting)) |
 | `500 INTERNAL_SERVER_ERROR` | `INTERNAL_SERVER_ERROR` | Unhandled runtime exception |
 
