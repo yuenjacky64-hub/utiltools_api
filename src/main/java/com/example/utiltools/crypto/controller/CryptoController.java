@@ -6,6 +6,8 @@ import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
+import com.example.utiltools.crypto.dto.Base85Request;
+import com.example.utiltools.crypto.dto.Base85Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.ChecksumRequest;
@@ -100,6 +102,19 @@ public class CryptoController {
     public ApiResponse<Base58Response> base58(@Valid @RequestBody Base58Request request) {
         Base58Response result = auditedOperations.base58(request);
         return ApiResponse.success(result, "Base58 operation completed successfully");
+    }
+
+    @PostMapping("/base85")
+    @Operation(summary = "Encode or decode RFC 1924 Base85 strings",
+            description = "Deterministic RFC 1924 Base85 over UTF-8 bytes (alphabet "
+                    + "0-9A-Za-z!#$%&()*+-;<=>?@^_`{|}~); encoding consumes 4-byte big-endian groups and emits "
+                    + "5 characters each, zero-padding a final partial group and emitting ceil(5n/4) characters "
+                    + "overall, decoding pads the final group with the maximum digit 'u' and preserves the bytes it "
+                    + "represents, and off-alphabet characters or bytes that are not valid UTF-8 are rejected with "
+                    + "400 BAD_REQUEST. Content is capped at 8192 characters.")
+    public ApiResponse<Base85Response> base85(@Valid @RequestBody Base85Request request) {
+        Base85Response result = auditedOperations.base85(request);
+        return ApiResponse.success(result, "Base85 operation completed successfully");
     }
 
     @PostMapping("/hex")
