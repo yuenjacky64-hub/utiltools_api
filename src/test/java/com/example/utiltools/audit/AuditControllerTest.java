@@ -1,6 +1,8 @@
 package com.example.utiltools.audit;
 
 import com.example.utiltools.audit.controller.AuditController;
+import com.example.utiltools.audit.dto.JournalVerifyResponse;
+import com.example.utiltools.audit.dto.JournalVerifyResult;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.OperationType;
@@ -10,9 +12,12 @@ import com.example.utiltools.audit.service.AuditReplayService;
 import com.example.utiltools.audit.service.AuditedOperations;
 import com.example.utiltools.audit.service.ReplayClaim;
 import com.example.utiltools.common.GlobalExceptionHandler;
+import com.example.utiltools.common.ReplayConflictException;
 import com.example.utiltools.crypto.controller.CryptoController;
 import com.example.utiltools.common.RequestContext;
 import com.example.utiltools.crypto.dto.HashRequest;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.service.CryptoService;
 import com.example.utiltools.datetime.service.DateTimeService;
@@ -74,6 +79,9 @@ class AuditControllerTest {
 
     @Autowired
     private AuditedOperations auditedOperations;
+
+    @Autowired
+    private AuditReplayService replayService;
 
     @Test
     @DisplayName("GET /api/v1/utils/audit/entries - returns an empty list and echoes the request id")
@@ -715,9 +723,202 @@ class AuditControllerTest {
 
     // ---- UTILTOOLS-155: POST /api/v1/utils/audit/entries/{id}/replay/abort ----
 
+    @Test
+    @DisplayName("POST entries/{id}/replay/suspend + resume - 200 contract with 400 validation guards (UTILTOOLS-205 DOD-03)")
+    void suspendAndResumeReplayClaimContract() throws Exception {
+        AuditEntry succeeded = liveClaimedSucceeded("audit-suspend001");
+        journal.claimReplay(succeeded.id());
+
+        // 400: an oversized reason violates @Size(max = 200) on AuditReplaySuspendRequest.reason.
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/suspend", succeeded.id())
+                        .header("X-Request-Id", "audit-suspend001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(suspendBody("x".repeat(201))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // 200: suspend the live claim; the entry stays SUCCEEDED and the suspension is self-describing.
+        MvcResult suspended = mockMvc.perform(
+                        post("/api/v1/utils/audit/entries/{id}/replay/suspend", succeeded.id())
+                                .header("X-Request-Id", "audit-suspend002")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(suspendBody("maintenance window")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.replay.state").value("SUSPENDED"))
+                .andReturn();
+        String suspensionId = new ObjectMapper().readTree(suspended.getResponse().getContentAsString())
+                .path("data").path("replay").path("suspensionId").asText();
+        assertThat(suspensionId).isNotBlank();
+        AuditEntry afterSuspend = journal.find(succeeded.id()).orElseThrow();
+        assertThat(afterSuspend.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(afterSuspend.replay().suspensionId()).isEqualTo(suspensionId);
+        assertThat(afterSuspend.replay().suspendedAt()).isNotNull();
+        assertThat(afterSuspend.replay().reason()).isEqualTo("maintenance window");
+        String liveClaimId = afterSuspend.replay().claimId();
+
+        // 400: a blank suspensionId violates @NotBlank on AuditReplayResumeRequest.suspensionId.
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/resume", succeeded.id())
+                        .header("X-Request-Id", "audit-suspend003")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resumeBody("   ", null)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // 200: resume clears the suspension fields and re-admits a fresh claim (new claimId, no lease).
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/resume", succeeded.id())
+                        .header("X-Request-Id", "audit-suspend004")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resumeBody(suspensionId, "back online")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.replay.state").value("IN_PROGRESS"));
+        AuditEntry afterResume = journal.find(succeeded.id()).orElseThrow();
+        assertThat(afterResume.replay().suspensionId()).isNull();
+        assertThat(afterResume.replay().suspendedAt()).isNull();
+        assertThat(afterResume.replay().reason()).isNull();
+        assertThat(afterResume.replay().leaseExpiresAt()).isNull();
+        assertThat(afterResume.replay().claimId()).isNotEqualTo(liveClaimId);
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/suspend + resume - unknown entry is 404 NOT_FOUND")
+    void return404ForUnknownSuspendResumeTarget() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/suspend", "missing-entry")
+                        .header("X-Request-Id", "audit-suspend005")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(suspendBody("nope")))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Audit entry not found: missing-entry"))
+                .andExpect(jsonPath("$.requestId").value("audit-suspend005"));
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/resume", "missing-entry")
+                        .header("X-Request-Id", "audit-suspend006")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resumeBody("some-suspension-id", "nope")))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Audit entry not found: missing-entry"));
+
+        assertThat(journal.find("missing-entry")).isEmpty();
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/suspend + resume - 409 REPLAY_CONFLICT without mutation")
+    void conflictOnSuspendWithoutLiveClaimOrResumeWithoutActiveSuspension() throws Exception {
+        // Suspend without any live claim: 409, no mutation.
+        AuditEntry unclaimed = liveClaimedSucceeded("audit-suspend007");
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/suspend", unclaimed.id())
+                        .header("X-Request-Id", "audit-suspend007")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(suspendBody("orphan")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"))
+                .andExpect(jsonPath("$.message",
+                        org.hamcrest.Matchers.containsString("entry has no live replay claim to suspend")));
+
+        // Already suspended: a second suspend is refused and the original suspension is byte-identical.
+        AuditEntry suspended = liveClaimedSucceeded("audit-suspend008");
+        journal.claimReplay(suspended.id());
+        AuditEntry first = journal.suspendReplay(suspended.id(), "first");
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/suspend", suspended.id())
+                        .header("X-Request-Id", "audit-suspend008")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(suspendBody("second")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+        AuditEntry afterSecond = journal.find(suspended.id()).orElseThrow();
+        assertThat(afterSecond.replay().suspensionId()).isEqualTo(first.replay().suspensionId());
+        assertThat(afterSecond.replay().suspendedAt()).isEqualTo(first.replay().suspendedAt());
+        assertThat(afterSecond.replay().reason()).isEqualTo("first");
+
+        // Resume without an active suspension (live IN_PROGRESS claim): 409, no mutation.
+        AuditEntry live = liveClaimedSucceeded("audit-suspend009");
+        journal.claimReplay(live.id());
+        String liveClaimId = journal.find(live.id()).orElseThrow().replay().claimId();
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/resume", live.id())
+                        .header("X-Request-Id", "audit-suspend009")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resumeBody("stale-id", null)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"))
+                .andExpect(jsonPath("$.message",
+                        org.hamcrest.Matchers.containsString("entry has no suspended replay claim to resume")));
+        assertThat(journal.find(live.id()).orElseThrow().replay().claimId()).isEqualTo(liveClaimId);
+
+        // Stale suspensionId fence: 409, the claim stays SUSPENDED under the original token.
+        AuditEntry fenced = liveClaimedSucceeded("audit-suspend010");
+        journal.claimReplay(fenced.id());
+        AuditEntry suspendedRecord = journal.suspendReplay(fenced.id(), "fence");
+        String activeToken = suspendedRecord.replay().suspensionId();
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/resume", fenced.id())
+                        .header("X-Request-Id", "audit-suspend010")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resumeBody(activeToken + "-stale", null)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"))
+                .andExpect(jsonPath("$.message",
+                        org.hamcrest.Matchers.containsString(
+                                "suspensionId fence does not match the active suspension")));
+        AuditEntry afterFence = journal.find(fenced.id()).orElseThrow();
+        assertThat(afterFence.replay().state()).isEqualTo(ReplayState.SUSPENDED);
+        assertThat(afterFence.replay().suspensionId()).isEqualTo(activeToken);
+    }
+
+    @Test
+    @DisplayName("replay service skips suspended claims and the sweep reports SUSPENDED_CLAIM")
+    void auditReplayServiceSkipsSuspendedClaimsAndSweepReportsThem() {
+        AuditEntry succeeded = liveClaimedSucceeded("audit-suspend011");
+        journal.claimReplay(succeeded.id());
+        AuditEntry suspended = journal.suspendReplay(succeeded.id(), "maintenance");
+        String suspensionId = suspended.replay().suspensionId();
+
+        // Single replay: a suspended claim is refused with the journal's conflict, not claimed.
+        assertThatThrownBy(() -> replayService.replay(succeeded.id()))
+                .isInstanceOf(ReplayConflictException.class);
+        assertThat(journal.find(succeeded.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.SUSPENDED);
+
+        // Sweep: the suspended candidate becomes a SKIPPED row with the SUSPENDED_CLAIM reason.
+        JournalVerifyResponse sweep = replayService.verify(100);
+        JournalVerifyResult row = sweep.results().stream()
+                .filter(result -> succeeded.id().equals(result.entryId()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(row.skipReason()).isEqualTo("SUSPENDED_CLAIM");
+
+        // Resume: fresh claim re-admission — the replay now runs to a terminal outcome
+        // (VERIFIED when the recorded result matches the re-executed one; MISMATCH/FAILED
+        // otherwise — the DOD probe only pins "terminal", not which terminal state).
+        journal.resumeReplay(succeeded.id(), suspensionId, "back online");
+        AuditEntry replayed = replayService.replay(succeeded.id());
+        assertThat(replayed.replay().state())
+                .isIn(ReplayState.VERIFIED, ReplayState.MISMATCH, ReplayState.FAILED);
+    }
+
     private String abortBody(String claimId, String reason) {
         StringBuilder body = new StringBuilder("{\"claimId\":");
         body.append(claimId == null ? "null" : "\"" + claimId + "\"");
+        if (reason != null) {
+            body.append(",\"reason\":\"").append(reason).append("\"");
+        }
+        return body.append('}').toString();
+    }
+
+    private String suspendBody(String reason) {
+        if (reason == null) {
+            return "{}";
+        }
+        return "{\"reason\":\"" + reason + "\"}";
+    }
+
+    private String resumeBody(String suspensionId, String reason) {
+        StringBuilder body = new StringBuilder("{\"suspensionId\":");
+        body.append(suspensionId == null ? "null" : "\"" + suspensionId + "\"");
         if (reason != null) {
             body.append(",\"reason\":\"").append(reason).append("\"");
         }

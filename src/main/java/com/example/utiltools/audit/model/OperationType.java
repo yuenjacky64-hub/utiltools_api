@@ -74,7 +74,10 @@ public enum OperationType {
     CONTACT_HEARTBEAT(false),
     // A refusal is an observation of pool saturation at one instant, not a deterministic operation
     // with a retained request, so it is journalled for visibility only and never replayable.
-    MAINTENANCE_SCHEDULER_REJECT(false);
+    MAINTENANCE_SCHEDULER_REJECT(false),
+    // An operator transition on a replay claim: visibility only, never replayable.
+    AUDIT_REPLAY_SUSPEND(false),
+    AUDIT_REPLAY_RESUME(false);
 
     private final boolean deterministic;
 

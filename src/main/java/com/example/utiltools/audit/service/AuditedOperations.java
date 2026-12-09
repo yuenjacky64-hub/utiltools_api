@@ -145,6 +145,8 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
     private static final String INTERNAL_SERVER_ERROR = "INTERNAL_SERVER_ERROR";
     /** Bounded-budget regex evaluation abort; the journal detail stays empty as on other failures. */
     private static final String REGEX_TIMEOUT = "REGEX_TIMEOUT";
+    private static final String REPLAY_CONFLICT = "REPLAY_CONFLICT";
+    private static final String NOT_FOUND = "NOT_FOUND";
 
     private final DateTimeService dateTimeService;
     private final CryptoService cryptoService;
@@ -553,7 +555,67 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             // lease the reaper has already decided about, so it is audit-only.
             case CONTACT_HEARTBEAT -> throw new ReplayConflictException(null,
                     "a contact dispatch lease heartbeat is non-replayable");
+            // Operator replay-claim transitions are visibility-only and never replayable.
+            case AUDIT_REPLAY_SUSPEND -> throw new ReplayConflictException(null,
+                    "a replay suspension is an operator transition and is non-replayable");
+            case AUDIT_REPLAY_RESUME -> throw new ReplayConflictException(null,
+                    "a replay resume is an operator transition and is non-replayable");
         };
+    }
+
+    /**
+     * Journals a replay-claim suspension (REQ-04): PENDING entry with
+     * {@code AUDIT_REPLAY_SUSPEND} → {@code journal.suspendReplay} → SUCCEEDED,
+     * or FAILED with {@code REPLAY_CONFLICT} / {@code NOT_FOUND} on the guard
+     * exceptions.
+     */
+    public com.example.utiltools.audit.model.AuditEntry suspendReplay(String id, String reason) {
+        com.example.utiltools.audit.model.AuditEntry entry =
+                beginQuietly(OperationType.AUDIT_REPLAY_SUSPEND, reason);
+        String entryId = entry == null ? null : entry.id();
+        try {
+            com.example.utiltools.audit.model.AuditEntry result = journal.suspendReplay(id, reason);
+            recordSuccess(entryId, result);
+            return result;
+        } catch (ReplayConflictException e) {
+            recordFailure(entryId, REPLAY_CONFLICT);
+            throw e;
+        } catch (com.example.utiltools.common.AuditEntryNotFoundException e) {
+            recordFailure(entryId, NOT_FOUND);
+            throw e;
+        } catch (RuntimeException e) {
+            recordFailure(entryId, INTERNAL_SERVER_ERROR);
+            throw e;
+        }
+    }
+
+    /**
+     * Journals a replay-claim resume (REQ-05): PENDING entry with
+     * {@code AUDIT_REPLAY_RESUME} → {@code journal.resumeReplay} → SUCCEEDED,
+     * or FAILED with {@code REPLAY_CONFLICT} / {@code NOT_FOUND} on the guard
+     * exceptions.
+     */
+    public com.example.utiltools.audit.model.AuditEntry resumeReplay(String id,
+                                                                      String suspensionId,
+                                                                      String reason) {
+        com.example.utiltools.audit.model.AuditEntry entry =
+                beginQuietly(OperationType.AUDIT_REPLAY_RESUME, reason);
+        String entryId = entry == null ? null : entry.id();
+        try {
+            com.example.utiltools.audit.model.AuditEntry result =
+                    journal.resumeReplay(id, suspensionId, reason);
+            recordSuccess(entryId, result);
+            return result;
+        } catch (ReplayConflictException e) {
+            recordFailure(entryId, REPLAY_CONFLICT);
+            throw e;
+        } catch (com.example.utiltools.common.AuditEntryNotFoundException e) {
+            recordFailure(entryId, NOT_FOUND);
+            throw e;
+        } catch (RuntimeException e) {
+            recordFailure(entryId, INTERNAL_SERVER_ERROR);
+            throw e;
+        }
     }
 
     private <T> T record(OperationType operation, Object request, Supplier<T> call) {
