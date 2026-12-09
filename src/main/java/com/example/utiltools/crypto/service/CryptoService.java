@@ -107,8 +107,14 @@ public class CryptoService {
     private static final int BASE85_RADIX = 85;
     private static final int BASE85_GROUP_BYTES = 4;
     private static final int BASE85_GROUP_CHARS = 5;
-    /** Decode padding digit mandated by the contract: alphabet index 56, the maximum digit {@code 'u'}. */
+    /**
+     * Decode padding digit mandated by the contract. It is the literal character {@code 'u'} = alphabet
+     * index {@value #BASE85_PAD_VALUE}, which is <em>not</em> the alphabet maximum ({@code '~'} = 84), so the
+     * padding leaves a signed residual that the decode rounding step in {@link #readBase85Group} removes.
+     */
     private static final char BASE85_PAD_DIGIT = 'u';
+    /** Alphabet index of {@link #BASE85_PAD_DIGIT}; part of the documented remainder arithmetic. */
+    private static final int BASE85_PAD_VALUE = 56;
     private static final int BASE85_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int HEX_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int CHECKSUM_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
@@ -954,8 +960,12 @@ public class CryptoService {
      * ({@code k} in 1..3) is zero-padded on the right, and only its first {@code k + 1} digits are emitted, so
      * the output length is exactly {@code ceil(5 * n / 4)} characters for {@code n} bytes and {@code ""} for
      * empty input. {@code DECODE} pads a 2/3/4-character final group with {@value #BASE85_PAD_DIGIT}
-     * (alphabet index 56) and keeps its first {@code m - 1} bytes; the padding is exact because the
-     * accumulated low-order error stays below the discarded-precision window of the retained bytes.
+     * (alphabet index {@value #BASE85_PAD_VALUE}) and then rounds the reconstructed group to the nearest
+     * multiple of {@code 256^r} ({@code r} = dropped bytes) before keeping its first {@code m - 1} bytes.
+     * The padding digit alone is <em>not</em> exact: {@code 'u'} is index 56 rather than the alphabet maximum
+     * 84, so the residual it leaves is signed ({@code e} in {@code (pad - 85^r, pad]}) and can borrow into a
+     * retained byte; the rounding step is what makes {@code decode(encode(x)) == x} hold on every partial
+     * group, because {@code |e| < 256^r / 2} for every {@code r} in 1..3.
      *
      * <p>Off-alphabet characters ({@code ch >= 128} included) and a {@code len % 5 == 1} input are rejected
      * before any arithmetic, and decoded bytes must be well-formed UTF-8 ({@link CharsetDecoder} with
@@ -1040,8 +1050,8 @@ public class CryptoService {
     /**
      * Strict RFC 1924 decoder: the alphabet is gated character by character first (no trimming, no case
      * folding — the alphabet is case-sensitive), {@code len % 5 == 1} is rejected as unrepresentable, a
-     * 2/3/4-character final group is padded with {@value #BASE85_PAD_DIGIT} and keeps its leading bytes, and
-     * the accumulated bytes must be well-formed UTF-8.
+     * 2/3/4-character final group is padded with {@value #BASE85_PAD_DIGIT}, round-to-nearest-{@code 256^r}
+     * corrected and reduced to its leading bytes, and the accumulated bytes must be well-formed UTF-8.
      */
     private static String decodeBase85(String content) {
         for (int i = 0; i < content.length(); i++) {
@@ -1087,14 +1097,27 @@ public class CryptoService {
     /**
      * Value of one group: the {@code digits} present characters then {@value #BASE85_PAD_DIGIT} for the
      * remainder, folded most-significant first.
+     *
+     * <p>Because {@code 'u'} is alphabet index {@value #BASE85_PAD_VALUE} rather than the maximum 84, the
+     * padding contributes a signed residual to the reconstructed group. A partial group therefore rounds to
+     * the nearest multiple of {@code 256^r} for {@code r = 4 - (digits - 1)} dropped bytes, which recovers
+     * the encoder's zero-padded group exactly. The result is masked to 32 bits so that a group only
+     * non-canonical input can reach (above {@code 2^32}) stays a total, deterministic transform instead of
+     * overflowing a narrowing conversion. {@code long} is required throughout: {@code 85^5 - 1} exceeds
+     * {@code Integer.MAX_VALUE}.
      */
     private static long readBase85Group(String content, int offset, int digits) {
         long value = 0;
         for (int i = 0; i < BASE85_GROUP_CHARS; i++) {
-            int digit = i < digits ? BASE85_INDEX[content.charAt(offset + i)] : BASE85_INDEX[BASE85_PAD_DIGIT];
+            int digit = i < digits ? BASE85_INDEX[content.charAt(offset + i)] : BASE85_PAD_VALUE;
             value = value * BASE85_RADIX + digit;
         }
-        return value;
+        int droppedBytes = BASE85_GROUP_BYTES - (digits - 1); // 0 for a full 5-character group
+        if (droppedBytes > 0) {
+            long half = 1L << (8 * droppedBytes - 1);
+            value = ((value + half) >>> (8 * droppedBytes)) << (8 * droppedBytes); // nearest 256^r
+        }
+        return value & 0xFFFF_FFFFL;
     }
 
     /** Writes the {@code count} most significant bytes of the big-endian 32-bit {@code value}. */

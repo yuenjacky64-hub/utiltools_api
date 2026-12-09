@@ -109,8 +109,9 @@ public class CryptoController {
             description = "Deterministic RFC 1924 Base85 over UTF-8 bytes (alphabet "
                     + "0-9A-Za-z!#$%&()*+-;<=>?@^_`{|}~); encoding consumes 4-byte big-endian groups and emits "
                     + "5 characters each, zero-padding a final partial group and emitting ceil(5n/4) characters "
-                    + "overall, decoding pads the final group with the maximum digit 'u' and preserves the bytes it "
-                    + "represents, and off-alphabet characters or bytes that are not valid UTF-8 are rejected with "
+                    + "overall, decoding pads the final group with the digit 'u' and rounds the reconstructed "
+                    + "group to the nearest 4-byte boundary before keeping its leading bytes, and off-alphabet "
+                    + "characters or bytes that are not valid UTF-8 are rejected with "
                     + "400 BAD_REQUEST. Content is capped at 8192 characters.")
     public ApiResponse<Base85Response> base85(@Valid @RequestBody Base85Request request) {
         Base85Response result = auditedOperations.base85(request);
