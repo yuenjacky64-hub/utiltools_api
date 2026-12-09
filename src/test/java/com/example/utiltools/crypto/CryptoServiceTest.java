@@ -20,6 +20,7 @@ import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
+import com.example.utiltools.crypto.dto.RandomResponse;
 import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
@@ -47,6 +48,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -2376,5 +2378,91 @@ class CryptoServiceTest {
                 .derivedKeyHex()).hasSize(32);
         assertThat(cryptoService.pbkdf2(new Pbkdf2Request("password", "salt", 1, 128, "SHA-256"))
                 .derivedKeyHex()).hasSize(256);
+    }
+
+    @Test
+    @DisplayName("shouldDefaultRandomToSixteenHexBytes")
+    void shouldDefaultRandomToSixteenHexBytes() {
+        // null, empty and whitespace-only encodings all fall back to HEX
+        for (String encoding : new String[] {null, "", "   "}) {
+            RandomResponse result = cryptoService.random(16, encoding);
+
+            assertThat(result.encoding()).isEqualTo("HEX");
+            assertThat(result.length()).isEqualTo(16);
+            assertThat(result.value()).hasSize(32).matches("^[0-9A-F]{32}$");
+        }
+    }
+
+    @Test
+    @DisplayName("shouldRenderRandomInEachEncodingAtExplicitLength")
+    void shouldRenderRandomInEachEncodingAtExplicitLength() {
+        for (String encoding : List.of("HEX", "BASE64", "BASE64URL")) {
+            RandomResponse result = cryptoService.random(32, encoding);
+
+            assertThat(result.encoding()).isEqualTo(encoding);
+            assertThat(result.length()).isEqualTo(32);
+            switch (encoding) {
+                case "HEX" -> assertThat(result.value()).hasSize(64).matches("^[0-9A-F]{64}$");
+                case "BASE64" -> {
+                    assertThat(result.value()).hasSize(44);
+                    assertThat(Base64.getDecoder().decode(result.value())).hasSize(32);
+                }
+                default -> {
+                    // URL-safe, unpadded: 32 bytes -> 43 chars, no '=' and no '+' or '/'
+                    assertThat(result.value()).hasSize(43)
+                            .doesNotContain("=")
+                            .matches("^[A-Za-z0-9_-]+$");
+                    assertThat(Base64.getUrlDecoder().decode(result.value())).hasSize(32);
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("shouldAcceptRandomLengthBoundaries")
+    void shouldAcceptRandomLengthBoundaries() {
+        assertThat(cryptoService.random(1, "HEX").value()).hasSize(2);
+        assertThat(cryptoService.random(1024, "HEX").value()).hasSize(2048);
+        assertThat(cryptoService.random(1024, "BASE64").value()).hasSize(1368);
+        assertThat(cryptoService.random(1024, "BASE64URL").value()).hasSize(1366);
+    }
+
+    @Test
+    @DisplayName("shouldRejectRandomLengthOutsideBounds")
+    void shouldRejectRandomLengthOutsideBounds() {
+        assertThatThrownBy(() -> cryptoService.random(0, "HEX"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("length must be between 1 and 1024");
+        assertThatThrownBy(() -> cryptoService.random(-1, "HEX"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("length must be between 1 and 1024");
+        assertThatThrownBy(() -> cryptoService.random(1025, "HEX"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("length must be between 1 and 1024");
+    }
+
+    @Test
+    @DisplayName("shouldRejectUnknownRandomEncodingCaseInsensitively")
+    void shouldRejectUnknownRandomEncodingCaseInsensitively() {
+        for (String encoding : List.of("BASE32", "BASE58", "RAW", "HEX64", " hex ")) {
+            assertThatThrownBy(() -> cryptoService.random(16, encoding))
+                    .as("encoding %s", encoding)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("encoding must be one of HEX, BASE64, BASE64URL");
+        }
+        // the published tokens themselves are accepted case-insensitively and echoed canonically
+        assertThat(cryptoService.random(16, "hex").encoding()).isEqualTo("HEX");
+        assertThat(cryptoService.random(16, "base64").encoding()).isEqualTo("BASE64");
+        assertThat(cryptoService.random(16, "Base64Url").encoding()).isEqualTo("BASE64URL");
+    }
+
+    @Test
+    @DisplayName("shouldNotRepeatRandomValues")
+    void shouldNotRepeatRandomValues() {
+        Set<String> values = new LinkedHashSet<>();
+        for (int i = 0; i < 64; i++) {
+            values.add(cryptoService.random(16, "HEX").value());
+        }
+        assertThat(values).hasSize(64);
     }
 }

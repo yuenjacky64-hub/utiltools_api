@@ -46,6 +46,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/crypto/jwt/decode` → `JwtDecodeResponse`, journal `CRYPTO_JWT_DECODE`.
    - `GET /api/v1/utils/crypto/uuid` → `UuidResponse`, journal `CRYPTO_UUID`.
    - `GET /api/v1/utils/crypto/uuid/inspect` → `UuidInspectResponse`, no journalled operation.
+   - `GET /api/v1/utils/crypto/random` → `RandomResponse`, no journalled operation.
    - `POST /api/v1/utils/crypto/pbkdf2` → `Pbkdf2Response`, journal `CRYPTO_PBKDF2`.
 
 3. **JSON & Data Processor (`/api/v1/utils/json`)**:
@@ -201,6 +202,7 @@ com.example.utiltools/
 │   │   ├── JwtDecodeResponse.java
 │   │   ├── Pbkdf2Request.java
 │   │   ├── Pbkdf2Response.java
+│   │   ├── RandomResponse.java
 │   │   ├── TotpRequest.java
 │   │   ├── TotpResponse.java
 │   │   ├── UrlParseRequest.java
@@ -851,6 +853,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 89 | `POST /api/v1/utils/crypto/hmac/verify` | `CryptoController.hmacVerify` | `@PostMapping("/hmac/verify")` | `HmacVerifyRequest` | `HmacVerifyResponse` | `CRYPTO_HMAC_VERIFY` |
 | 90 | `POST /api/v1/utils/crypto/idn` | `CryptoController.idn` | `@PostMapping("/idn")` | `IdnRequest` | `IdnResponse` | `CRYPTO_IDN` |
 | 91 | `POST /api/v1/utils/crypto/uuid/v5` | `CryptoController.uuidV5` | `@PostMapping("/uuid/v5")` | `UuidV5Request` | `UuidV5Response` | `CRYPTO_UUID_V5` |
+| 92 | `GET /api/v1/utils/crypto/random` | `CryptoController.random` | `@GetMapping("/random")` | `—` | `RandomResponse` | `—` |
 | 92 | `POST /api/v1/utils/json/escape` | `JsonController.escape` | `@PostMapping("/escape")` | `JsonEscapeRequest` | `JsonEscapeResponse` | `JSON_ESCAPE` |
 | 93 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
 | 94 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |

@@ -20,6 +20,7 @@ import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
+import com.example.utiltools.crypto.dto.RandomResponse;
 import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.TotpResponse;
 
@@ -63,6 +64,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
@@ -144,6 +146,16 @@ public class CryptoService {
     private static final int TOTP_DEFAULT_WINDOW_STEPS = 1;
     private static final int TOTP_COUNTER_BYTES = 8;
 
+    // Bounded random-byte generation. The cap is enforced before the byte[] is allocated, so a direct
+    // (non-HTTP) caller cannot ask for an unbounded allocation; the three encodings are the only ones the
+    // contract publishes and a blank encoding defaults to HEX.
+    private static final int RANDOM_MIN_LENGTH = 1;
+    private static final int RANDOM_MAX_LENGTH = 1024;
+    private static final String RANDOM_DEFAULT_ENCODING = "HEX";
+    private static final Set<String> RANDOM_ENCODINGS = Set.of("HEX", "BASE64", "BASE64URL");
+    // One thread-safe SecureRandom per JVM: the single random source for this service (never Math.random,
+    // never the non-cryptographic Random, never a UUID-derived value).
+    private static final SecureRandom RANDOM_SOURCE = new SecureRandom();
 
     private static final String UUID_VERSION_V1 = "V1";
     private static final String UUID_VERSION_V4 = "V4";
@@ -1320,6 +1332,45 @@ public class CryptoService {
         String variant = uuidVariantName((int) ((leastSignificantBits >>> 60) & 0xF));
         Long unixTimestampMillis = uuidTimestampMillis(mostSignificantBits, version);
         return new UuidInspectResponse(canonical, compact, version, variant, unixTimestampMillis);
+    }
+
+    /**
+     * Draws {@code length} cryptographically secure random bytes and renders them in {@code encoding}.
+     *
+     * <p>Bytes come from a single JVM-wide {@link SecureRandom} instance ({@code RANDOM_SOURCE}); no
+     * seeded, deterministic or derived-from-input mode exists, and the value is never reused. The bound
+     * {@code 1..1024} is checked before the byte array is allocated. A {@code null} or blank
+     * {@code encoding} defaults to {@code HEX}; {@code HEX}, {@code BASE64} and {@code BASE64URL} are
+     * accepted case-insensitively and the response echoes the canonical uppercase token. {@code HEX}
+     * renders uppercase two-digit groups ({@code 2 * length} chars), {@code BASE64} the standard padded
+     * alphabet and {@code BASE64URL} the URL-safe alphabet with the {@code =} padding stripped.
+     *
+     * <p>Read-only: this method never writes an audit journal entry, so generated values — which callers
+     * may use as secrets — never reach the journal.
+     *
+     * @throws IllegalArgumentException if {@code length} is outside {@code 1..1024} or
+     *                                  {@code encoding} is not a supported token
+     */
+    public RandomResponse random(int length, String encoding) {
+        if (length < RANDOM_MIN_LENGTH || length > RANDOM_MAX_LENGTH) {
+            throw new IllegalArgumentException(
+                    "length must be between " + RANDOM_MIN_LENGTH + " and " + RANDOM_MAX_LENGTH);
+        }
+        String resolvedEncoding = encoding == null || encoding.isBlank()
+                ? RANDOM_DEFAULT_ENCODING
+                : encoding.toUpperCase(Locale.ROOT);
+        if (!RANDOM_ENCODINGS.contains(resolvedEncoding)) {
+            throw new IllegalArgumentException(
+                    "encoding must be one of HEX, BASE64, BASE64URL");
+        }
+        byte[] bytes = new byte[length];
+        RANDOM_SOURCE.nextBytes(bytes);
+        String value = switch (resolvedEncoding) {
+            case "BASE64" -> Base64.getEncoder().encodeToString(bytes);
+            case "BASE64URL" -> Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+            default -> HexFormat.of().withUpperCase().formatHex(bytes);
+        };
+        return new RandomResponse(resolvedEncoding, length, value);
     }
 
     /**

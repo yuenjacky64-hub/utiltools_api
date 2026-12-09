@@ -22,6 +22,7 @@ import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
+import com.example.utiltools.crypto.dto.RandomResponse;
 import com.example.utiltools.crypto.dto.TotpRequest;
 import com.example.utiltools.crypto.dto.TotpResponse;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -210,5 +211,14 @@ public class CryptoController {
     public ApiResponse<UuidV5Response> uuidV5(@Valid @RequestBody UuidV5Request request) {
         UuidV5Response result = auditedOperations.uuidV5(request);
         return ApiResponse.success(result, "UUIDv5 derived successfully");
+    }
+
+    @GetMapping("/random")
+    @Operation(summary = "Generate bounded cryptographically secure random bytes", description = "Draws length (1-1024, default 16) random bytes from a single SecureRandom instance and returns them as value in the requested encoding; encoding accepts HEX (default, uppercase two-digit groups), BASE64 (standard padded alphabet) or BASE64URL (URL-safe, padding stripped), case-insensitively; read-only, not journalled")
+    public ApiResponse<RandomResponse> random(
+            @RequestParam(value = "length", required = false, defaultValue = "16") int length,
+            @RequestParam(value = "encoding", required = false, defaultValue = "HEX") String encoding) {
+        RandomResponse result = cryptoService.random(length, encoding);
+        return ApiResponse.success(result, "Random bytes generated successfully");
     }
 }
