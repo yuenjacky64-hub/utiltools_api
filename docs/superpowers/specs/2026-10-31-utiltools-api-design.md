@@ -854,21 +854,21 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 90 | `POST /api/v1/utils/crypto/idn` | `CryptoController.idn` | `@PostMapping("/idn")` | `IdnRequest` | `IdnResponse` | `CRYPTO_IDN` |
 | 91 | `POST /api/v1/utils/crypto/uuid/v5` | `CryptoController.uuidV5` | `@PostMapping("/uuid/v5")` | `UuidV5Request` | `UuidV5Response` | `CRYPTO_UUID_V5` |
 | 92 | `GET /api/v1/utils/crypto/random` | `CryptoController.random` | `@GetMapping("/random")` | `—` | `RandomResponse` | `—` |
-| 92 | `POST /api/v1/utils/json/escape` | `JsonController.escape` | `@PostMapping("/escape")` | `JsonEscapeRequest` | `JsonEscapeResponse` | `JSON_ESCAPE` |
-| 93 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
-| 94 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |
-| 95 | `POST /api/v1/utils/maintenance/resume` | `SchedulerStatusController.resume` | `@PostMapping("/resume")` | `ResumeRequest` | `MaintenanceSuspensionResponse` | `—` |
-| 96 | `POST /api/v1/utils/maintenance/passes/{pass}/suspend` | `SchedulerStatusController.suspendPass` | `@PostMapping("/passes/{pass}/suspend")` | `SuspendRequest` | `MaintenancePassSuspensionResponse` | `—` |
-| 97 | `POST /api/v1/utils/maintenance/passes/{pass}/resume` | `SchedulerStatusController.resumePass` | `@PostMapping("/passes/{pass}/resume")` | `ResumeRequest` | `MaintenancePassSuspensionResponse` | `—` |
-| 98 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
-| 99 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
-| 100 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
-| 101 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
-| 102 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
-| 103 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
-| 104 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
-| 105 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
-| 106 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
+| 93 | `POST /api/v1/utils/json/escape` | `JsonController.escape` | `@PostMapping("/escape")` | `JsonEscapeRequest` | `JsonEscapeResponse` | `JSON_ESCAPE` |
+| 94 | `POST /api/v1/utils/json/unescape` | `JsonController.unescape` | `@PostMapping("/unescape")` | `JsonUnescapeRequest` | `JsonUnescapeResponse` | `JSON_UNESCAPE` |
+| 95 | `POST /api/v1/utils/maintenance/suspend` | `SchedulerStatusController.suspend` | `@PostMapping("/suspend")` | `SuspendRequest` | `MaintenanceSuspensionResponse` | `—` |
+| 96 | `POST /api/v1/utils/maintenance/resume` | `SchedulerStatusController.resume` | `@PostMapping("/resume")` | `ResumeRequest` | `MaintenanceSuspensionResponse` | `—` |
+| 97 | `POST /api/v1/utils/maintenance/passes/{pass}/suspend` | `SchedulerStatusController.suspendPass` | `@PostMapping("/passes/{pass}/suspend")` | `SuspendRequest` | `MaintenancePassSuspensionResponse` | `—` |
+| 98 | `POST /api/v1/utils/maintenance/passes/{pass}/resume` | `SchedulerStatusController.resumePass` | `@PostMapping("/passes/{pass}/resume")` | `ResumeRequest` | `MaintenancePassSuspensionResponse` | `—` |
+| 99 | `POST /api/v1/utils/resilience/reset` | `ResilienceController.reset` | `@PostMapping("/reset")` | `—` | `FingerprintResetResponse` | `—` |
+| 100 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
+| 101 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
+| 102 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
+| 103 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
+| 104 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
+| 105 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
+| 106 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
+| 107 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
