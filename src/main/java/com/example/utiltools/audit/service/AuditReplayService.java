@@ -258,29 +258,36 @@ public class AuditReplayService {
     }
 
     /**
-     * Operator-initiated suspension of a live replay claim (REQ-04): delegates to {@link
-     * AuditJournalService#suspendReplay}, which owns the lock, the state guard chain and the
-     * journal entry.
+     * Operator-initiated suspension of a live replay claim (REQ-04): one-line delegate to
+     * {@link AuditedOperations#suspendReplay}, which journals one
+     * {@code AUDIT_REPLAY_SUSPEND} row (PENDING → SUCCEEDED/FAILED) around the locked
+     * transition that {@link AuditJournalService#suspendReplay} owns. No pre-{@code find}
+     * 404 shortcut: the journal raises {@link com.example.utiltools.common.AuditEntryNotFoundException}
+     * inside the locked mutation.
      *
      * @param id     the entry id
      * @param reason optional operator reason (≤ 200 chars, stored verbatim or bounded)
      * @return the entry, now with replay state {@code SUSPENDED}
      */
     public AuditEntry suspend(String id, String reason) {
-        return journal.suspendReplay(id, reason);
+        return auditedOperations.suspendReplay(id, reason);
     }
 
     /**
-     * Operator-initiated resume of a suspended replay claim (REQ-05): delegates to {@link
-     * AuditJournalService#resumeReplay}, which owns the lock, the state guard chain and the
-     * journal entry.
+     * Operator-initiated resume of a suspended replay claim (REQ-05): one-line delegate to
+     * {@link AuditedOperations#resumeReplay}, which journals one
+     * {@code AUDIT_REPLAY_RESUME} row (PENDING → SUCCEEDED/FAILED) around the locked
+     * transition that {@link AuditJournalService#resumeReplay} owns, re-admitting the claim
+     * under a fresh {@code claimId}. No pre-{@code find} 404 shortcut: the journal raises
+     * {@link com.example.utiltools.common.AuditEntryNotFoundException} inside the locked
+     * mutation.
      *
      * @param id      the entry id
      * @param reason  optional operator reason
      * @return the entry, now back at replay state {@code IN_PROGRESS}
      */
     public AuditEntry resume(String id, String reason) {
-        return journal.resumeReplay(id, reason);
+        return auditedOperations.resumeReplay(id, reason);
     }
 
     /**

@@ -182,8 +182,9 @@ public class AuditController {
     @Operation(summary = "Suspend a live replay claim",
                description = """
                        Operator control that temporarily suspends a live replay claim without
-                       aborting it. The body carries an optional `reason` (at most 200
-                       characters). The claim transitions from IN_PROGRESS to SUSPENDED; the
+                       aborting it. The body is optional; when present, `reason` is a
+                       required non-blank note at most 200 characters. The claim transitions
+                       from IN_PROGRESS to SUSPENDED; the
                        live lease is cleared and the claim is re-admitted under a fresh claim
                        on resume. Answers 404 NOT_FOUND for an unknown entry and 409
                        REPLAY_CONFLICT for no live claim, an already-suspended claim, or an

@@ -1012,7 +1012,7 @@ public class AuditJournalService {
             }
             // Guard #3: no live claim or non-IN_PROGRESS state → 409
             if (current == null || current.state() != ReplayState.IN_PROGRESS) {
-                throw new ReplayConflictException(id, "entry has no live replay claim to suspend");
+                throw new ReplayConflictException(id, "entry has no live claim to suspend");
             }
             // Guard #4: expired lease → 409 (DOD-07; threat-model §5)
             Instant now = Instant.now(clock);
@@ -1053,7 +1053,7 @@ public class AuditJournalService {
             }
             ReplayRecord current = record.replay;
             if (current == null || current.state() != ReplayState.SUSPENDED) {
-                throw new ReplayConflictException(id, "entry has no suspended replay claim to resume");
+                throw new ReplayConflictException(id, "entry has no active suspension to resume");
             }
             Instant now = Instant.now(clock);
             String note = reason == null || reason.isBlank()
