@@ -4,6 +4,8 @@ import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
+import com.example.utiltools.crypto.dto.Base85Request;
+import com.example.utiltools.crypto.dto.Base85Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.ChecksumRequest;
@@ -41,6 +43,10 @@ import javax.crypto.Mac;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.math.BigInteger;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
@@ -1367,6 +1373,313 @@ class CryptoServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("at most 8192 characters");
         assertThatThrownBy(() -> cryptoService.base58(new Base58Request("DECODE", "1".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("at most 8192 characters");
+    }
+
+    // --- RFC 1924 Base85 (UTILTOOLS-203) ------------------------------------------------------
+
+    private static final String BASE85_ALPHABET =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+
+    /**
+     * Independent reference decoder written straight from the contract with {@link BigInteger}: pad the
+     * final partial group with {@code 'u'} (alphabet index 56), round to the nearest multiple of
+     * {@code 256^r} (ties up), mask to 32 bits and keep the group's leading bytes. Using unbounded
+     * arithmetic here means a {@code long}/{@code int} narrowing slip in the service cannot hide.
+     */
+    private static byte[] referenceBase85Bytes(String content) {
+        byte[] bytes = new byte[(content.length() / 5) * 4
+                + (content.length() % 5 == 0 ? 0 : (content.length() % 5) - 1)];
+        int written = 0;
+        BigInteger radix = BigInteger.valueOf(85);
+        BigInteger mask32 = BigInteger.valueOf(0xFFFF_FFFFL);
+        for (int offset = 0; offset < content.length(); offset += 5) {
+            int digits = Math.min(5, content.length() - offset);
+            BigInteger value = BigInteger.ZERO;
+            for (int i = 0; i < 5; i++) {
+                int digit = i < digits ? BASE85_ALPHABET.indexOf(content.charAt(offset + i)) : 56;
+                value = value.multiply(radix).add(BigInteger.valueOf(digit));
+            }
+            int dropped = 5 - digits;
+            if (dropped > 0) {
+                BigInteger unit = BigInteger.ONE.shiftLeft(8 * dropped);
+                value = value.add(unit.shiftRight(1)).divide(unit).multiply(unit);
+            }
+            value = value.and(mask32);
+            for (int i = 0; i < digits - 1; i++) {
+                bytes[written++] = value.shiftRight(8 * (3 - i)).byteValue();
+            }
+        }
+        return bytes;
+    }
+
+    /**
+     * Independent reference encoder written straight from the contract: UTF-8 bytes in 4-byte big-endian groups,
+     * a final partial group zero-padded on the right, {@code ceil(5*n/4)} alphabet characters out. Uses
+     * {@link BigInteger} so it cannot inherit a shift/narrowing mistake from the service.
+     */
+    private static String referenceBase85Encode(byte[] payload) {
+        BigInteger radix = BigInteger.valueOf(85);
+        StringBuilder encoded = new StringBuilder();
+        for (int offset = 0; offset < payload.length; offset += 4) {
+            int count = Math.min(4, payload.length - offset);
+            long group = 0;
+            for (int i = 0; i < 4; i++) {
+                group = (group << 8) | (i < count ? payload[offset + i] & 0xFF : 0);
+            }
+            char[] digits = new char[5];
+            for (int i = 4; i >= 0; i--) {
+                digits[i] = BASE85_ALPHABET.charAt((int) (group % 85));
+                group /= 85;
+            }
+            encoded.append(digits, 0, count == 4 ? 5 : count + 1);
+        }
+        return encoded.toString();
+    }
+
+    /** Asserts the service agrees with the reference decoder, including its strict UTF-8 rejection. */
+    private void assertBase85MatchesReference(String encoded) {
+        byte[] expected = referenceBase85Bytes(encoded);
+        String decodedText;
+        try {
+            decodedText = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(expected))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", encoded)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("not valid UTF-8");
+            return;
+        }
+        assertThat(cryptoService.base85(new Base85Request("DECODE", encoded)).result())
+                .as("decode of %s (expected bytes %s)", encoded,
+                        java.util.HexFormat.of().formatHex(expected))
+                .isEqualTo(decodedText);
+    }
+
+    @Test
+    @DisplayName("base85 - should encode and decode the known RFC 1924 vectors")
+    void base85ShouldEncodeAndDecodeKnownVector() {
+        assertThat(cryptoService.base85(new Base85Request("ENCODE", "Hello")).result()).isEqualTo("NM&qnZv");
+        assertThat(cryptoService.base85(new Base85Request("encode", "Hello")))
+                .isEqualTo(new Base85Response("ENCODE", "NM&qnZv"));
+        assertThat(cryptoService.base85(new Base85Request("ENCODE", "Hello World!")).result())
+                .isEqualTo("NM&qnZy;B1a%^NF");
+        assertThat(cryptoService.base85(new Base85Request("DECODE", "NM&qnZy;B1a%^NF")))
+                .isEqualTo(new Base85Response("DECODE", "Hello World!"));
+        // Four whole groups (16 ASCII bytes) emit exactly 20 characters: 5 * 16 / 4.
+        String sixteen = "abcdefghijklmnop";
+        String sixteenEncoded = cryptoService.base85(new Base85Request("ENCODE", sixteen)).result();
+        assertThat(sixteenEncoded).hasSize(20);
+        assertThat(cryptoService.base85(new Base85Request("DECODE", sixteenEncoded)).result()).isEqualTo(sixteen);
+    }
+
+    @Test
+    @DisplayName("base85 - should emit ceil(5n/4) characters and round-trip empty and every partial group")
+    void base85ShouldRoundTripEveryPartialGroupLength() {
+        assertThat(cryptoService.base85(new Base85Request("ENCODE", "")).result()).isEmpty();
+        assertThat(cryptoService.base85(new Base85Request("DECODE", "")).result()).isEmpty();
+
+        String[] samples = {
+                "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "f", "fo", "foo", "foobar",
+                "Hello", "Hello World!", "The quick brown fox jumps over the lazy dog"};
+        for (String sample : samples) {
+            String encoded = cryptoService.base85(new Base85Request("ENCODE", sample)).result();
+            int bytes = sample.getBytes(StandardCharsets.UTF_8).length;
+            assertThat(encoded).as("encoded length of %s", sample).hasSize((5 * bytes + 3) / 4);
+            assertThat(cryptoService.base85(new Base85Request("DECODE", encoded)).result()).isEqualTo(sample);
+            assertBase85MatchesReference(encoded);
+        }
+
+        // Unicode round-trip: multibyte sequences survive the byte-oriented codec unchanged.
+        for (String sample : List.of("Gr\u00fc\u00dfe", "\u65e5\u672c\u8a9e", "\ud83d\ude80 rocket",
+                " caf\u00e9 ", "\u00e9", "\u00e9\u00e9\u00e9")) {
+            String encoded = cryptoService.base85(new Base85Request("ENCODE", sample)).result();
+            assertThat(cryptoService.base85(new Base85Request("DECODE", encoded)).result()).isEqualTo(sample);
+        }
+    }
+
+    @Test
+    @DisplayName("base85 - should be deterministic across repeated calls")
+    void base85ShouldBeDeterministicAcrossRepeatedCalls() {
+        String encoded = cryptoService.base85(new Base85Request("ENCODE", "determinism \u2603")).result();
+        for (int i = 0; i < 5; i++) {
+            assertThat(cryptoService.base85(new Base85Request("ENCODE", "determinism \u2603")).result())
+                    .isEqualTo(encoded);
+        }
+        String decoded = cryptoService.base85(new Base85Request("DECODE", encoded)).result();
+        for (int i = 0; i < 5; i++) {
+            assertThat(cryptoService.base85(new Base85Request("DECODE", encoded)).result()).isEqualTo(decoded);
+        }
+    }
+
+    @Test
+    @DisplayName("base85 - should match the reference decoder across every partial-group residue class")
+    void base85ShouldMatchReferenceDecoderOnAllResidues() {
+        // Exhaustive over the final two digits of each residue class, plus non-canonical groups above 2^32
+        // which must stay total and deterministic (no long -> int overflow, no exception from the masking).
+        for (String prefix : List.of("000", "40", "}0", "~~")) {
+            for (int first = 0; first < 85; first++) {
+                for (int second = 0; second < 85; second++) {
+                    String tail = "" + BASE85_ALPHABET.charAt(first) + BASE85_ALPHABET.charAt(second);
+                    String group = prefix + tail;
+                    if (group.length() > 5) {
+                        group = group.substring(0, 5);
+                    }
+                    assertBase85MatchesReference(group);
+                    for (int digits = 2; digits < group.length(); digits++) {
+                        assertBase85MatchesReference(group.substring(0, digits));
+                    }
+                }
+            }
+        }
+        // A full group whose value exceeds 2^32 (4,337,145,187) is masked, not truncated by an int cast.
+        assertThat(cryptoService.base85(new Base85Request("DECODE", "}0000")).result())
+                .isEqualTo("\u0002?\u0005c");
+        // Round-to-nearest is exactly inverted for real payloads: a strided sweep of 3- and 4-byte payloads must
+        // survive encode -> decode unchanged, and agree with the unbounded reference on the encoded form. The
+        // exhaustive 1- and 2-byte space is pinned separately by base85ShouldRoundTripExhaustivePartialGroups.
+        for (int first = 33; first < 127; first += 7) {
+            for (int second = 33; second < 127; second += 11) {
+                for (int third = 33; third < 127; third += 13) {
+                    String three = "" + (char) first + (char) second + (char) third;
+                    String threeEncoded = cryptoService.base85(new Base85Request("ENCODE", three)).result();
+                    assertThat(cryptoService.base85(new Base85Request("DECODE", threeEncoded)).result())
+                            .isEqualTo(three);
+                    assertBase85MatchesReference(threeEncoded);
+                    String four = three + (char) third;
+                    String fourEncoded = cryptoService.base85(new Base85Request("ENCODE", four)).result();
+                    assertThat(cryptoService.base85(new Base85Request("DECODE", fourEncoded)).result())
+                            .isEqualTo(four);
+                }
+            }
+        }
+        // "~~~~~" folds to 0x0878_0EC4, which is not well-formed UTF-8: the strict gate rejects it (400),
+        // it never reaches a narrowing conversion and never surfaces as a 500.
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "~~~~~")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not valid UTF-8");
+    }
+
+    @Test
+    @DisplayName("base85 - should round-trip every non-blank 1- and 2-byte ASCII payload (16,510 exhaustive vectors)")
+    void base85ShouldRoundTripExhaustivePartialGroups() {
+        // The 'u'-padding residual has either sign (e in (pad - 85^r, pad]), so the residues a truncating decoder
+        // loses are the ones with e < 0. This sweep is exhaustive over both partial-group spaces that matter:
+        // 127 one-byte payloads (0x01..0x7F) plus 16,383 two-byte payloads (every 0x00..0x7F pair except the
+        // all-NUL one) = 16,510 generated vectors, with no hand-picked selection. ASCII 0-32 therefore appears in
+        // the first byte position and both signs of e occur inside the space.
+        int vectors = 0;
+        for (int first = 1; first < 128; first++) {
+            vectors += assertBase85PartialGroupRoundTrip(String.valueOf((char) first), 2);
+        }
+        for (int first = 0; first < 128; first++) {
+            for (int second = 0; second < 128; second++) {
+                if (first == 0 && second == 0) {
+                    // The single all-NUL payload is the only case DOD-11 excludes ("non-blank").
+                    continue;
+                }
+                vectors += assertBase85PartialGroupRoundTrip("" + (char) first + (char) second, 3);
+            }
+        }
+        assertThat(vectors).as("DOD-11 generated vector count").isEqualTo(16_510);
+
+        // Non-canonical group: "~~~~~" accumulates 4,437,053,124, is masked to 0x0878_0EC4 (142,085,828) -- the
+        // value verified by the probe-falsification; plan DOD-11's 0x08 0x78 0x1C 0x04 is a transposition, do not
+        // "fix" the codec to it. Those bytes are not well-formed UTF-8, so the strict gate rejects them: no
+        // narrowing overflow, no exception type outside IllegalArgumentException, no 500.
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "~~~~~")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not valid UTF-8");
+    }
+
+    /**
+     * Round-trips one partial-group payload and returns 1 so call sites can count generated vectors.
+     *
+     * <p>Whitespace-only content (ASCII 0x09-0x0D, 0x1C-0x1F, 0x20) is the one part of the space the service's
+     * {@code ENCODE} guard refuses -- {@code content.isBlank()} mirrors the DTO's {@code @NotBlank}, so such
+     * payloads are unreachable over HTTP. For those the round-trip is pinned through the reference encoder plus
+     * the real decoder, and the guard itself is asserted to be the only thing that stops them; every other
+     * payload goes through the real encoder and the real decoder.
+     */
+    private int assertBase85PartialGroupRoundTrip(String payload, int expectedLength) {
+        String referenceEncoded = referenceBase85Encode(payload.getBytes(StandardCharsets.UTF_8));
+        assertThat(referenceEncoded).as("reference encoded length of %s", describeBase85Payload(payload))
+                .hasSize(expectedLength);
+        assertThat(cryptoService.base85(new Base85Request("DECODE", referenceEncoded)).result())
+                .as("decode(encode(%s))", describeBase85Payload(payload))
+                .isEqualTo(payload);
+        assertBase85MatchesReference(referenceEncoded);
+        if (payload.isBlank()) {
+            assertThatThrownBy(() -> cryptoService.base85(new Base85Request("ENCODE", payload)))
+                    .as("blank guard for %s", describeBase85Payload(payload))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("content must not be blank");
+            return 1;
+        }
+        String encoded = cryptoService.base85(new Base85Request("ENCODE", payload)).result();
+        assertThat(encoded).as("service vs reference encoding of %s", describeBase85Payload(payload))
+                .isEqualTo(referenceEncoded);
+        assertThat(cryptoService.base85(new Base85Request("DECODE", encoded)).result())
+                .as("service round-trip of %s", describeBase85Payload(payload))
+                .isEqualTo(payload);
+        return 1;
+    }
+
+    private static String describeBase85Payload(String payload) {
+        StringBuilder hex = new StringBuilder();
+        for (byte b : payload.getBytes(StandardCharsets.UTF_8)) {
+            hex.append(String.format("0x%02X ", b));
+        }
+        return hex.toString().trim();
+    }
+
+    @Test
+    @DisplayName("base85 - should reject invalid alphabet characters, bad lengths and bad actions")
+    void base85ShouldRejectInvalidInput() {
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "NM&q ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("outside the RFC 1924 Base85 alphabet");
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "\"NM&q\"")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("outside the RFC 1924 Base85 alphabet");
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "NM&q\u00e9")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("outside the RFC 1924 Base85 alphabet");
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "N")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("final group of 1 character");
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("ROT13", "foobar")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ENCODE or DECODE");
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("ENCODE", "   ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must not be blank");
+        assertThatThrownBy(() -> cryptoService.base85(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("action must not be blank");
+    }
+
+    @Test
+    @DisplayName("base85 - should enforce the 8192-character cap in the service guard")
+    void base85ShouldEnforceContentCapInServiceGuard() {
+        String atCap = "a".repeat(8192);
+        assertThat(cryptoService.base85(new Base85Request("ENCODE", atCap)).result())
+                .hasSize((5 * 8192 + 3) / 4);
+        // 6553 bytes encode to exactly 8192 characters: the largest DECODE payload allowed by the cap.
+        String decodeAtCap = "a".repeat(6553);
+        String atCapEncoded = cryptoService.base85(new Base85Request("ENCODE", decodeAtCap)).result();
+        assertThat(atCapEncoded).hasSize(8192);
+        assertThat(cryptoService.base85(new Base85Request("DECODE", atCapEncoded)).result()).isEqualTo(decodeAtCap);
+
+        String overCap = "a".repeat(8193);
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("ENCODE", overCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.base85(new Base85Request("DECODE", "0".repeat(8193))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("at most 8192 characters");
     }

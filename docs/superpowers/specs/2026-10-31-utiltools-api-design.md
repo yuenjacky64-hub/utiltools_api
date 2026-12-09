@@ -39,6 +39,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/crypto/base64` → `Base64Response`, journal `CRYPTO_BASE64`.
    - `POST /api/v1/utils/crypto/base32` → `Base32Response`, journal `CRYPTO_BASE32`.
    - `POST /api/v1/utils/crypto/base58` → `Base58Response`, journal `CRYPTO_BASE58`.
+   - `POST /api/v1/utils/crypto/base85` → `Base85Response`, journal `CRYPTO_BASE85` (RFC 1924 alphabet, 4-byte big-endian groups, `ceil(5n/4)` characters, decode pads the final group with `'u'` and rounds to the nearest `256^r` multiple).
    - `POST /api/v1/utils/crypto/hex` → `HexResponse`, journal `CRYPTO_HEX`.
    - `POST /api/v1/utils/crypto/checksum` → `ChecksumResponse`, journal `CRYPTO_CHECKSUM`.
    - `POST /api/v1/utils/crypto/url` → `UrlResponse`, journal `CRYPTO_URL`.
@@ -188,6 +189,8 @@ com.example.utiltools/
 │   │   ├── Base58Response.java
 │   │   ├── Base64Request.java
 │   │   ├── Base64Response.java
+│   │   ├── Base85Request.java
+│   │   ├── Base85Response.java
 │   │   ├── ChecksumRequest.java
 │   │   ├── ChecksumResponse.java
 │   │   ├── HashRequest.java
@@ -869,6 +872,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 105 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
 | 106 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
 | 107 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
+| 108 | `POST /api/v1/utils/crypto/base85` | `CryptoController.base85` | `@PostMapping("/base85")` | `Base85Request` | `Base85Response` | `CRYPTO_BASE85` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -915,6 +919,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_BASE64` | true | `POST /api/v1/utils/crypto/base64` |
 | `CRYPTO_BASE32` | true | `POST /api/v1/utils/crypto/base32` |
 | `CRYPTO_BASE58` | true | `POST /api/v1/utils/crypto/base58` |
+| `CRYPTO_BASE85` | true | `POST /api/v1/utils/crypto/base85` |
 | `CRYPTO_HEX` | true | `POST /api/v1/utils/crypto/hex` |
 | `CRYPTO_CHECKSUM` | true | `POST /api/v1/utils/crypto/checksum` |
 | `CRYPTO_URL` | true | `POST /api/v1/utils/crypto/url` |
