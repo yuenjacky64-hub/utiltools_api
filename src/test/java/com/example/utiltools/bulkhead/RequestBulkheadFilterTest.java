@@ -509,6 +509,112 @@ class RequestBulkheadFilterTest {
         held.release();
     }
 
+    // ---- quarantine admission path (REQ-04 / DOD-02) -------------------------------------------
+
+    private static BulkheadProperties quarantineProperties(long maxWaitMs) {
+        return new BulkheadProperties(true, 1, maxWaitMs, true, true, 1, 30_000L, 16, 8);
+    }
+
+    private static MockHttpServletRequest clientRequest(String clientIp) {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", UTILS_PATH);
+        request.setRemoteAddr(clientIp);
+        return request;
+    }
+
+    @Test
+    @DisplayName("a quarantined client gets 429 BULKHEAD_CLIENT_QUARANTINED with a Retry-After and no chain call")
+    void quarantinedClientGetsClientQuarantinedWithoutReachingTheChain() throws Exception {
+        BulkheadProperties properties = quarantineProperties(20L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+        String clientKey = "198.51.100.23";
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("holder-client").orElseThrow();
+
+        // First attempt: the client enters the wait lane, loses the bounded wait and is counted.
+        AtomicBoolean firstRan = new AtomicBoolean();
+        MockHttpServletResponse first = new MockHttpServletResponse();
+        filter.doFilter(clientRequest(clientKey), first, (req, res) -> firstRan.set(true));
+
+        assertThat(firstRan).as("the timed-out attempt never reaches the chain").isFalse();
+        assertThat(first.getStatus()).isEqualTo(429);
+        JsonNode firstBody = objectMapper.readTree(first.getContentAsString());
+        assertThat(firstBody.get("error").asText()).isEqualTo("BULKHEAD_FULL");
+        assertThat(bulkhead.quarantineListing().entries())
+                .as("one lost bounded wait at threshold 1 opens the quarantine")
+                .hasSize(1);
+
+        // Second attempt: fast-fail before any lane insert or permit consumption.
+        AtomicBoolean secondRan = new AtomicBoolean();
+        MockHttpServletResponse second = new MockHttpServletResponse();
+        filter.doFilter(clientRequest(clientKey), second, (req, res) -> secondRan.set(true));
+
+        assertThat(secondRan).isFalse();
+        assertThat(second.getStatus()).isEqualTo(429);
+        JsonNode secondBody = objectMapper.readTree(second.getContentAsString());
+        assertThat(secondBody.get("error").asText()).isEqualTo("BULKHEAD_CLIENT_QUARANTINED");
+        assertThat(secondBody.get("details").fieldNames())
+                .toIterable()
+                .containsExactlyInAnyOrder("quarantineId", "retryAfterSeconds", "threshold");
+        assertThat(secondBody.get("details").get("retryAfterSeconds").asInt())
+                .isGreaterThanOrEqualTo(1);
+        assertThat(secondBody.get("details").get("threshold").asInt()).isEqualTo(1);
+        assertThat(second.getHeader("Retry-After")).isNotNull();
+        assertThat(Long.parseLong(second.getHeader("Retry-After"))).isGreaterThanOrEqualTo(1L);
+
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        assertThat(snapshot.waiting()).as("a quarantined attempt inserts no lane").isZero();
+        assertThat(snapshot.waitingClients()).isZero();
+        assertThat(snapshot.active()).as("no permit is consumed").isEqualTo(1);
+        assertThat(snapshot.admittedTotal()).as("only the holder was admitted").isEqualTo(1);
+
+        holder.release();
+        assertThat(bulkhead.snapshot().active()).isZero();
+    }
+
+    @Test
+    @DisplayName("the quarantine list and reset routes stay reachable while saturated and quarantined")
+    void quarantineRoutesStayReachableWhileSaturated() throws Exception {
+        BulkheadProperties properties = quarantineProperties(25L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkheadFilter filter = filter(bulkhead, properties);
+        ProbeController probe = new ProbeController();
+
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(probe,
+                        new BulkheadStatusController(bulkhead))
+                .addFilters(new RequestIdFilter(), filter)
+                .build();
+
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("holder-client").orElseThrow();
+        String clientKey = "203.0.113.9";
+        assertThat(bulkhead.tryAdmit(clientKey)).isEmpty();
+
+        assertThat(bulkhead.snapshot().quarantinedClients())
+                .as("the client that lost its bounded wait is quarantined").isEqualTo(1);
+        String quarantineId = bulkhead.quarantineListing().entries().get(0).quarantineId();
+
+        MvcResult listing = mockMvc.perform(get("/api/v1/utils/bulkhead/quarantine"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode listBody = objectMapper.readTree(listing.getResponse().getContentAsString());
+        assertThat(listBody.get("data").get("entries").get(0).get("quarantineId").asText())
+                .isEqualTo(quarantineId);
+        assertThat(listBody.get("data").get("entries").get(0).get("state").asText())
+                .isEqualTo("OPEN");
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .post("/api/v1/utils/bulkhead/quarantine/" + quarantineId + "/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedState\":\"OPEN\",\"expectedConsecutiveFailures\":1}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("CLOSED"))
+                .andExpect(jsonPath("$.data.operatorResetCount").value(1));
+
+        assertThat(bulkhead.quarantineListing().entries()).isEmpty();
+        assertThat(bulkhead.snapshot().quarantinedClients()).isZero();
+        assertThat(probe.calls.get()).as("no probe request reached the controller").isZero();
+        holder.release();
+    }
+
     @RestController
     static class ProbeController {
 
@@ -679,7 +785,7 @@ class RequestBulkheadFilterTest {
         BulkheadProperties explodingProperties = properties(true, 2, 0L);
         RequestBulkhead exploding = new RequestBulkhead(explodingProperties) {
             @Override
-            public Optional<RequestBulkhead.Permit> tryAdmit(String clientKey) {
+            public RequestBulkhead.Admission admit(String clientKey) {
                 throw new IllegalStateException("selector exploded");
             }
         };
