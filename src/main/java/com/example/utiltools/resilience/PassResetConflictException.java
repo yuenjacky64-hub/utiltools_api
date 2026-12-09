@@ -1,7 +1,14 @@
 package com.example.utiltools.resilience;
 
 /**
- * Refusal vocabulary of {@link CircuitBreaker#reset(String, CircuitState, int)} (REQ-02 / REQ-05).
+ * Refusal vocabulary of the maintenance-pass reset route (REQ-02 / REQ-05).
+ *
+ * <p>{@link CircuitBreaker#reset(String, CircuitState, int)} now refuses with
+ * {@link FingerprintResetConflictException}; {@code MaintenancePassGuard#reset} translates that
+ * refusal one-for-one into these constants so the pass route's {@code 409 PASS_RESET_CONFLICT}
+ * tokens ({@code NOT_OPEN}, {@code FAILURE_COUNT_MISMATCH}, {@code PROBE_LEASE_LIVE}) are unchanged.
+ * The detach constants ({@code ATTEMPT_ALIVE}, {@code NO_ABANDONED_ATTEMPT},
+ * {@code ATTEMPT_ID_MISMATCH}) are produced only by the guard.
  *
  * <p>Every refusal is raised <em>before</em> the breaker writes an audit row or mutates a machine,
  * so a stale or hostile expectation can never close a fingerprint and can never forge a transition

@@ -107,17 +107,17 @@ class CircuitBreakerOperatorResetTest {
         long sequenceBefore = auditTrail.recent(1).get(0).seq();
 
         assertThatThrownBy(() -> breaker.reset(A, CircuitState.OPEN, 4))
-                .isInstanceOf(PassResetConflictException.class)
-                .extracting(e -> ((PassResetConflictException) e).reason())
-                .isEqualTo(PassResetConflictException.Reason.FAILURE_COUNT_MISMATCH);
+                .isInstanceOf(FingerprintResetConflictException.class)
+                .extracting(e -> ((FingerprintResetConflictException) e).reason())
+                .isEqualTo(FingerprintResetConflictException.Reason.COUNT_MISMATCH);
         assertThatThrownBy(() -> breaker.reset(B, CircuitState.CLOSED, 3))
-                .isInstanceOf(PassResetConflictException.class)
-                .extracting(e -> ((PassResetConflictException) e).reason())
-                .isEqualTo(PassResetConflictException.Reason.NOT_OPEN);
+                .isInstanceOf(FingerprintResetConflictException.class)
+                .extracting(e -> ((FingerprintResetConflictException) e).reason())
+                .isEqualTo(FingerprintResetConflictException.Reason.STATE_MISMATCH);
         assertThatThrownBy(() -> breaker.reset("never-seen", CircuitState.OPEN, 3))
-                .isInstanceOf(PassResetConflictException.class)
-                .extracting(e -> ((PassResetConflictException) e).reason())
-                .isEqualTo(PassResetConflictException.Reason.UNKNOWN_PASS);
+                .isInstanceOf(FingerprintResetConflictException.class)
+                .extracting(e -> ((FingerprintResetConflictException) e).reason())
+                .isEqualTo(FingerprintResetConflictException.Reason.UNKNOWN_PASS);
 
         assertThat(breaker.fingerprintStates()).isEqualTo(before);
         assertThat(auditTrail.size()).isEqualTo(auditSizeBefore);
@@ -135,9 +135,9 @@ class CircuitBreakerOperatorResetTest {
         assertThat(lease).isNotNull();
 
         assertThatThrownBy(() -> breaker.reset(A, CircuitState.OPEN, 3))
-                .isInstanceOf(PassResetConflictException.class)
-                .extracting(e -> ((PassResetConflictException) e).reason())
-                .isEqualTo(PassResetConflictException.Reason.PROBE_LEASE_LIVE);
+                .isInstanceOf(FingerprintResetConflictException.class)
+                .extracting(e -> ((FingerprintResetConflictException) e).reason())
+                .isEqualTo(FingerprintResetConflictException.Reason.LIVE_PROBE);
 
         assertThat(breaker.state(A)).isEqualTo(CircuitState.HALF_OPEN);
         assertThat(breaker.consecutiveFailures(A)).isEqualTo(3);

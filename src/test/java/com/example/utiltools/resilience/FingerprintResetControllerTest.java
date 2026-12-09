@@ -167,7 +167,7 @@ class FingerprintResetControllerTest {
     }
 
     @Test
-    @DisplayName("A stale failure count is a 409 FAILURE_COUNT_MISMATCH that changes nothing")
+    @DisplayName("A stale failure count is a 409 COUNT_MISMATCH that changes nothing")
     void shouldRefuseAFailureCountMismatchWithoutTouchingState() throws Exception {
         trip(MISMATCH_TARGET);
         String before = snapshot();
@@ -179,7 +179,7 @@ class FingerprintResetControllerTest {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("PASS_RESET_CONFLICT"))
-                .andExpect(jsonPath("$.details.reason").value("FAILURE_COUNT_MISMATCH"))
+                .andExpect(jsonPath("$.details.reason").value("COUNT_MISMATCH"))
                 .andExpect(jsonPath("$.details.pass").value(MISMATCH_TARGET))
                 .andExpect(jsonPath("$.details.actualState").value("OPEN"))
                 .andExpect(jsonPath("$.details.actualConsecutiveFailures").value(5))
@@ -202,7 +202,7 @@ class FingerprintResetControllerTest {
                         .content(OPEN_AT_FIVE))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.error").value("PASS_RESET_CONFLICT"))
-                .andExpect(jsonPath("$.details.reason").value("NOT_OPEN"))
+                .andExpect(jsonPath("$.details.reason").value("STATE_MISMATCH"))
                 .andExpect(jsonPath("$.details.actualState").value("CLOSED"))
                 .andExpect(jsonPath("$.details.pass").value(CLOSED_TARGET));
 
@@ -255,7 +255,7 @@ class FingerprintResetControllerTest {
                                 .content(OPEN_AT_FIVE))
                         .andExpect(status().isConflict())
                         .andExpect(jsonPath("$.error").value("PASS_RESET_CONFLICT"))
-                        .andExpect(jsonPath("$.details.reason").value("PROBE_LEASE_LIVE"))
+                        .andExpect(jsonPath("$.details.reason").value("LIVE_PROBE"))
                         .andExpect(jsonPath("$.details.pass").value(PROBE_TARGET))
                         .andExpect(jsonPath("$.details.actualState").value("HALF_OPEN"));
                 refusalSnapshots.add(before);

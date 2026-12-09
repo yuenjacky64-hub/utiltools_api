@@ -6,6 +6,7 @@ import com.example.utiltools.resilience.CircuitBreaker;
 import com.example.utiltools.resilience.CircuitBreakerConfig;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
 import com.example.utiltools.resilience.CircuitState;
+import com.example.utiltools.resilience.FingerprintResetConflictException;
 import com.example.utiltools.resilience.PassResetConflictException;
 import java.time.Clock;
 import java.time.Duration;
@@ -384,7 +385,13 @@ public final class MaintenancePassGuard {
             throw PassResetConflictException.attemptAlive(pass.name(),
                     breaker.state(pass.name()), breaker.consecutiveFailures(pass.name()));
         }
-        breaker.reset(pass.name(), expectedState, expectedConsecutiveFailures);
+        try {
+            breaker.reset(pass.name(), expectedState, expectedConsecutiveFailures);
+        } catch (FingerprintResetConflictException refusal) {
+            // The breaker speaks the fingerprint route's vocabulary; this route's contract is the
+            // pass vocabulary, so translate one-for-one instead of duplicating the preconditions.
+            throw translate(refusal, pass);
+        }
         state.resets.incrementAndGet();
         state.lastResetAt = clock.instant();
         return snapshot(pass);
@@ -445,6 +452,25 @@ public final class MaintenancePassGuard {
             state.lastDetachAt = clock.instant();
             return snapshot(pass);
         }
+    }
+
+    /**
+     * Translates the breaker's fingerprint refusal vocabulary into this route's pass vocabulary,
+     * keeping the message and the reported actual/expected values identical.
+     */
+    private static PassResetConflictException translate(FingerprintResetConflictException refusal,
+                                                        MaintenancePass pass) {
+        return switch (refusal.reason()) {
+            case UNKNOWN_PASS -> PassResetConflictException.unknownPass(pass.name());
+            case LIVE_PROBE -> PassResetConflictException.probeLeaseLive(pass.name(),
+                    refusal.actualState(), refusal.actualConsecutiveFailures());
+            case STATE_MISMATCH -> PassResetConflictException.notOpen(pass.name(),
+                    refusal.actualState(), refusal.actualConsecutiveFailures(),
+                    refusal.expectedState());
+            case COUNT_MISMATCH -> PassResetConflictException.failureCountMismatch(pass.name(),
+                    refusal.actualState(), refusal.actualConsecutiveFailures(),
+                    refusal.expectedConsecutiveFailures());
+        };
     }
 
     /** Defensive reason bound for {@link #detachAbandoned}: 1..200 printable characters. */

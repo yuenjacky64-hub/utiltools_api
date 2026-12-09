@@ -66,6 +66,7 @@ class FingerprintCapacityTest {
 
         assertThat(invocations).hasValue(0);
         assertThat(breaker.fingerprintStates()).isEqualTo(before);
+        assertThat(breaker.fingerprintStates()).hasSize(breaker.maxFingerprints());
         assertThat(breaker.fingerprintStates())
                 .extracting(CircuitBreaker.FingerprintStateView::fingerprint)
                 .containsExactly(A, B);
