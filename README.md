@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1382%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1483%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1382 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1483 unit and integration tests)
 
 ---
 
@@ -245,6 +245,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header or for a body that cannot be decoded as JSON, `400` `VALIDATION_ERROR` for a decoded body that fails validation, `409` `PASS_RESET_CONFLICT` for a stale failure count, a non-`OPEN` target, an unknown fingerprint or a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
+| `GET` | `/api/v1/utils/bulkhead/quarantine` | Read-only inspection of the per-client quarantine registry: the effective `threshold`/`cooldownMs`, the `quarantinedClients`/`halfOpenClients`/`trackedClients` aggregates, a bounded `entries` list keyed by opaque `quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded newest-first `transitions` log; reachable while the bulkhead is saturated |
+| `POST` | `/api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | Operator reset of **exactly one** quarantined client: requires a body with `expectedState` (`OPEN`/`HALF_OPEN`/`CLOSED`) and the live `expectedConsecutiveFailures`, and is fenced on id, state, counter and any live `HALF_OPEN` probe; closes that entry to `CLOSED` and returns the reset `quarantineId`, `previousState`, `state` (`CLOSED`), `consecutiveFailures` (`0`), `operatorResetCount` and the reset instant `at`; `404` `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown id, `409` `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` `STATE_MISMATCH`/`COUNT_MISMATCH`/`LIVE_PROBE` when a fence refuses (nothing is mutated); reachable while the bulkhead is saturated |
 
 ---
 
@@ -4152,6 +4154,32 @@ Setting all four `utiltools.ratelimit.costs.*` values to `1` restores unit-value
 > limiting (Redis/Bucket4j/gateway) is out of scope. Excluded from limiting: `/actuator`,
 > `/v3/api-docs`, `/swagger-ui`.
 
+### Bulkhead Configuration (`application.properties`)
+
+`RequestBulkheadFilter` is the sibling admission gate on the same `/api/v1/utils/**` requests: it
+admits at most `max-concurrent` in-flight requests, parks a caller for at most `max-wait-ms`, and
+keys its per-client quarantine on the resolved `ClientKeyResolver` key (see
+[Rate Limiting](#-rate-limiting)). The whole surface binds under `utiltools.bulkhead`; every numeric
+bound is validated at startup and a bad value fails the application with the offending property
+name in the message.
+
+| Property | Default | Purpose |
+| :--- | :--- | :--- |
+| `utiltools.bulkhead.enabled` | `true` | Master switch for the filter; `false` passes every request through with no permit, no counters and no quarantine |
+| `utiltools.bulkhead.max-concurrent` | `64` | Permits (concurrent in-flight requests) the bulkhead admits; a value below `1` fails startup |
+| `utiltools.bulkhead.max-wait-ms` | `0` | Bounded wait for a free permit; `0` rejects immediately with `429 BULKHEAD_FULL` instead of parking a worker thread. Range `0..60000`; outside fails startup |
+| `utiltools.bulkhead.per-client-fairness` | `true` | Round-robin admission (one waiter per client lane per round) so a deep single-client backlog cannot starve a new caller; `false` restores the single arrival-ordered FIFO lane with identical accounting |
+| `utiltools.bulkhead.quarantine-enabled` | `true` | Master switch for the per-client quarantine machine; `false` records no timeouts, fast-fails no client and appends no transition |
+| `utiltools.bulkhead.quarantine-threshold` | `3` | Consecutive **wait-lane** timeouts that move one client to `OPEN`; range `1..100`, outside fails startup |
+| `utiltools.bulkhead.quarantine-cooldown-ms` | `30000` | How long an `OPEN` client fails fast before exactly one `HALF_OPEN` probe is admitted; range `0..3600000` (`0` makes the probe eligible immediately), outside fails startup |
+| `utiltools.bulkhead.quarantine-max-tracked-clients` | `1024` | Hard cap on quarantined identities. Pressure may only evict a `CLOSED` entry — `OPEN`/`HALF_OPEN` entries are never victims, so a full registry of quarantined clients refuses the new registration and the request proceeds untracked; range `1..100000`, outside fails startup |
+| `utiltools.bulkhead.quarantine-transition-log-capacity` | `128` | Bound on the newest-first transition log exposed by `GET /api/v1/utils/bulkhead/quarantine` (oldest rows are dropped first); range `1..4096`, outside fails startup |
+
+The quarantine registry itself is inspected and reset through
+`GET /api/v1/utils/bulkhead/quarantine` and
+`POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` — both remain reachable while the
+bulkhead is saturated, and neither exposes a raw client key.
+
 ---
 
 ## 🧵 Maintenance Scheduler
@@ -4693,14 +4721,17 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `400 BAD_REQUEST` | `BAD_REQUEST` | Malformed HTTP request body |
 | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Unknown or evicted batch job id |
 | `404 NOT_FOUND` | `NOT_FOUND` | Unknown audit journal entry id |
+| `404 NOT_FOUND` | `BULKHEAD_QUARANTINE_NOT_FOUND` | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` names a `quarantineId` the registry does not know (a malformed, unknown or already-reset id); `details.quarantineId` echoes the id the caller supplied and nothing about the caller is exposed |
 | `409 CONFLICT` | `PASS_SUSPENSION_CONFLICT` | Duplicate suspend while a gate is active, resume with a stale token, or resume with no gate active; `details.kind` is `ALREADY_SUSPENDED` / `TOKEN_MISMATCH` / `NOT_SUSPENDED`, and the gate plus every pass row stay byte-identical |
 | `409 CONFLICT` | `REPLAY_CONFLICT` | Replay of a FAILED, non-deterministic, oversized, or still-PENDING entry, or a replay of an entry whose claim is already `IN_PROGRESS` (live lease) or was lost to a lease takeover |
 | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Retry of a `QUEUED`/`RUNNING`/`CANCELLING`/`COMPLETED`/`CANCELLED` batch job, or of a `FAILED` job whose `attempt` already equals `maxAttempts` |
 | `409 CONFLICT` | `IDEMPOTENCY_CONFLICT` | Batch job idempotency key reused with a different request payload |
+| `409 CONFLICT` | `BULKHEAD_QUARANTINE_CONFLICT` | A fenced quarantine reset refuses because the entry moved since the operator read it: `details.reason` is `STATE_MISMATCH` (live state differs from `expectedState`), `COUNT_MISMATCH` (live `consecutiveFailures` differs from `expectedConsecutiveFailures`) or `LIVE_PROBE` (a `HALF_OPEN` probe is in flight); `details` also carries `quarantineId`, the live `state`/`consecutiveFailures` and the `expectedConsecutiveFailures`, and nothing is mutated |
 | `409 CONFLICT` | `JOB_CANCELLATION_CONFLICT` | Cancellation attempted on a batch job that is `COMPLETED` or `FAILED` (a `QUEUED` or `RUNNING` job is cancelled: `CANCELLED` or `CANCELLING`) |
 | `429 TOO_MANY_REQUESTS` | `QUEUE_FULL` | Batch job queue is saturated; retry after capacity frees |
 | `429 TOO_MANY_REQUESTS` | `JOB_QUOTA_EXCEEDED` | Client holds `utiltools.jobs.max-active-jobs-per-client` non-terminal batch jobs; `details` carries `limit` and `activeJobs` |
 | `202`, then `FAILED` on poll (`data.error`) | `BATCH_ITEM_HASH_FAILED` | One or more items threw while hashing and not every item ended up durably hashed; the remaining items were still hashed, and `succeededItems` / `failedItems` carry the per-item outcome |
+| `429 TOO_MANY_REQUESTS` | `BULKHEAD_CLIENT_QUARANTINED` | The request's client key — `ClientKeyResolver.resolve(...)`, i.e. `request.getRemoteAddr()`, or the first well-formed `X-Forwarded-For` entry when `utiltools.ratelimit.trust-forwarded-header=true`, the same identity the rate limiter uses (the `X-Client-Fingerprint` header belongs to the circuit breaker and never names a bulkhead client) — is in bulkhead quarantine because it lost its bounded wait `utiltools.bulkhead.quarantine-threshold` times consecutively; the attempt fails fast without entering the wait lane or consuming a permit, `Retry-After` is the positive integer `retryAfterSeconds`, and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold` (never the client key) |
 | `429 TOO_MANY_REQUESTS` | `RATE_LIMITED` | Request budget for `/api/v1/utils/*` exhausted (see [Rate Limiting](#-rate-limiting)) |
 | `500 INTERNAL_SERVER_ERROR` | `INTERNAL_SERVER_ERROR` | Unhandled runtime exception |
 

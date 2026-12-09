@@ -3,7 +3,6 @@ package com.example.utiltools.bulkhead;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Optional;
 
 import com.example.utiltools.common.ApiResponse;
 import com.example.utiltools.ratelimit.ClientKeyResolver;
@@ -50,6 +49,12 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
     /** The read-only status endpoint is exempt: saturation must stay observable while full. */
     static final String STATUS_PATH = "/api/v1/utils/bulkhead/status";
 
+    /**
+     * The quarantine operator routes are exempt: an operator must stay able to list and reset
+     * quarantines while the bulkhead is saturated or while their own client is quarantined.
+     */
+    static final String QUARANTINE_PATH = "/api/v1/utils/bulkhead/quarantine";
+
     private final RequestBulkhead bulkhead;
     private final BulkheadProperties properties;
     private final RateLimitProperties rateLimitProperties;
@@ -71,7 +76,9 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
                 || path.startsWith("/v3/api-docs")
                 || path.startsWith("/swagger-ui")
                 || path.equals(STATUS_PATH)
-                || path.startsWith(STATUS_PATH + "/");
+                || path.startsWith(STATUS_PATH + "/")
+                || path.equals(QUARANTINE_PATH)
+                || path.startsWith(QUARANTINE_PATH + "/");
     }
 
     // shouldNotFilterAsyncDispatch() is deliberately left at its default (true): the ASYNC dispatch
@@ -86,14 +93,14 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
             return;
         }
 
-        Optional<RequestBulkhead.Permit> admitted;
+        RequestBulkhead.Admission admission;
         try {
             // Resolved once, before admission: the same identity the rate limiter used for this
             // request. Resolution lives INSIDE the guard on purpose, exactly like
             // RateLimitFilter's own resolve, so a throwing resolver fails open instead of turning
             // every /api/v1/utils/* request into a 500.
             String clientKey = ClientKeyResolver.resolve(request, rateLimitProperties);
-            admitted = bulkhead.tryAdmit(clientKey);
+            admission = bulkhead.admit(clientKey);
         } catch (RuntimeException ex) {
             // Totality: a broken bulkhead must never take the utility endpoints down.
             log.warn("request bulkhead failed, failing open: {}", ex.toString());
@@ -101,13 +108,18 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
             return;
         }
 
-        if (admitted.isEmpty()) {
-            // The only rejection path; the chain is never called for a rejected request.
+        if (admission.outcome() == RequestBulkhead.Admission.Outcome.CLIENT_QUARANTINED) {
+            // Fast-fail: the attempt never enqueued a lane and never consumed a permit.
+            rejectQuarantined(response, admission);
+            return;
+        }
+        if (admission.outcome() != RequestBulkhead.Admission.Outcome.ADMITTED) {
+            // The only capacity rejection path; the chain is never called for a rejected request.
             reject(response);
             return;
         }
 
-        RequestBulkhead.Permit permit = admitted.get();
+        RequestBulkhead.Permit permit = admission.permit();
         boolean asyncStarted = false;
         try {
             chain.doFilter(request, response);
@@ -156,6 +168,39 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
             response.getWriter().flush();
         } catch (IOException | RuntimeException ex) {
             log.warn("failed to write bulkhead rejection body: {}", ex.toString());
+            if (!response.isCommitted()) {
+                response.sendError(STATUS_TOO_MANY_REQUESTS);
+            }
+        }
+    }
+
+    /**
+     * Writes the quarantined-client refusal: {@code 429} with the bounded code
+     * {@link RequestBulkhead#BULKHEAD_CLIENT_QUARANTINED} and details limited to
+     * {@code quarantineId}, {@code retryAfterSeconds} and {@code threshold}. No client key, no request
+     * path, no free text from the caller.
+     */
+    private void rejectQuarantined(HttpServletResponse response, RequestBulkhead.Admission admission)
+            throws IOException {
+        Map<String, Object> details = new LinkedHashMap<>();
+        // Exactly three keys, all bounded: the opaque id and two integers.
+        details.put("quarantineId", admission.quarantineId());
+        details.put("retryAfterSeconds", admission.retryAfterSeconds());
+        details.put("threshold", admission.threshold());
+
+        response.setStatus(STATUS_TOO_MANY_REQUESTS);
+        response.setHeader(HEADER_RETRY_AFTER, Long.toString(Math.max(1L, admission.retryAfterSeconds())));
+        response.setContentType("application/json");
+        response.setCharacterEncoding("UTF-8");
+
+        try {
+            String body = objectMapper.writeValueAsString(ApiResponse.error(
+                    "Client quarantined after repeated bulkhead wait timeouts",
+                    RequestBulkhead.BULKHEAD_CLIENT_QUARANTINED, details));
+            response.getWriter().write(body);
+            response.getWriter().flush();
+        } catch (IOException | RuntimeException ex) {
+            log.warn("failed to write bulkhead quarantine rejection body: {}", ex.toString());
             if (!response.isCommitted()) {
                 response.sendError(STATUS_TOO_MANY_REQUESTS);
             }
