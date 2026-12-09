@@ -596,14 +596,13 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
      * exceptions.
      */
     public com.example.utiltools.audit.model.AuditEntry resumeReplay(String id,
-                                                                      String suspensionId,
                                                                       String reason) {
         com.example.utiltools.audit.model.AuditEntry entry =
                 beginQuietly(OperationType.AUDIT_REPLAY_RESUME, reason);
         String entryId = entry == null ? null : entry.id();
         try {
             com.example.utiltools.audit.model.AuditEntry result =
-                    journal.resumeReplay(id, suspensionId, reason);
+                    journal.resumeReplay(id, reason);
             recordSuccess(entryId, result);
             return result;
         } catch (ReplayConflictException e) {

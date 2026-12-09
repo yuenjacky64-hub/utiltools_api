@@ -92,8 +92,7 @@ class AuditReplaySuspendTest {
                 .isEqualTo(ReplayState.SUSPENDED);
 
         // SUSPENDED -> IN_PROGRESS
-        String suspensionId = journal.find(entry.id()).orElseThrow().replay().suspensionId();
-        replayService.resume(entry.id(), suspensionId, null);
+        replayService.resume(entry.id(), null);
         assertThat(journal.find(entry.id()).orElseThrow().replay().state())
                 .isEqualTo(ReplayState.IN_PROGRESS);
     }
@@ -122,8 +121,7 @@ class AuditReplaySuspendTest {
         assertThat(suspended.reason()).isEqualTo("maintenance");
 
         // After resume: fields cleared
-        String suspensionId = suspended.suspensionId();
-        replayService.resume(entry.id(), suspensionId, "back to work");
+        replayService.resume(entry.id(), "back to work");
         ReplayRecord resumed = journal.find(entry.id()).orElseThrow().replay();
         assertThat(resumed.state()).isEqualTo(ReplayState.IN_PROGRESS);
         assertThat(resumed.suspensionId()).isNull();
@@ -150,8 +148,7 @@ class AuditReplaySuspendTest {
         assertThat(suspended.replay().state()).isEqualTo(ReplayState.SUSPENDED);
 
         int journalSizeBeforeResume = journal.size();
-        String suspensionId = suspended.replay().suspensionId();
-        AuditEntry resumed = auditedOperations.resumeReplay(entry.id(), suspensionId, "test resume");
+        AuditEntry resumed = auditedOperations.resumeReplay(entry.id(), "test resume");
         assertThat(journal.size()).isEqualTo(journalSizeBeforeResume + 1);
         AuditEntry resumeEntry = journal.list(journal.size(), null).stream()
                 .filter(candidate -> candidate.operation() == OperationType.AUDIT_REPLAY_RESUME)
@@ -170,9 +167,8 @@ class AuditReplaySuspendTest {
         String originalClaimId = claim.claimId();
 
         replayService.suspend(entry.id(), "pause");
-        String suspensionId = journal.find(entry.id()).orElseThrow().replay().suspensionId();
 
-        replayService.resume(entry.id(), suspensionId, "back");
+        replayService.resume(entry.id(), "back");
         ReplayRecord resumed = journal.find(entry.id()).orElseThrow().replay();
         assertThat(resumed.state()).isEqualTo(ReplayState.IN_PROGRESS);
         assertThat(resumed.claimId()).isNotBlank();
@@ -190,16 +186,12 @@ class AuditReplaySuspendTest {
         // Refuse: double-suspend (suspend first, then try to suspend again)
         replayService.suspend(entry.id(), "first");
         assertThatThrownBy(() -> replayService.suspend(entry.id(), "second"))
-                .isInstanceOf(ReplayConflictException.class);
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("already suspended");
 
-        // Refuse: resume without matching suspensionId
-        String suspensionId = journal.find(entry.id()).orElseThrow().replay().suspensionId();
-        assertThatThrownBy(() -> replayService.resume(entry.id(), "wrong-id", null))
-                .isInstanceOf(ReplayConflictException.class);
-
-        // Now resume with correct token, then refuse resume on IN_PROGRESS
-        replayService.resume(entry.id(), suspensionId, null);
-        assertThatThrownBy(() -> replayService.resume(entry.id(), "any", null))
+        // Refuse: resume on IN_PROGRESS (state guard)
+        replayService.resume(entry.id(), null);
+        assertThatThrownBy(() -> replayService.resume(entry.id(), null))
                 .isInstanceOf(ReplayConflictException.class);
 
         // Refuse: suspend when no live claim (entry is IN_PROGRESS but no active lease since fixed clock)
@@ -212,11 +204,40 @@ class AuditReplaySuspendTest {
         // Refuse: unknown entry
         assertThatThrownBy(() -> journal.suspendReplay("nonexistent", null))
                 .isInstanceOf(AuditEntryNotFoundException.class);
-        assertThatThrownBy(() -> journal.resumeReplay("nonexistent", "tok", null))
+        assertThatThrownBy(() -> journal.resumeReplay("nonexistent", null))
                 .isInstanceOf(AuditEntryNotFoundException.class);
 
         // The original entry is still VERIFIED
         AuditEntry after = journal.find(entry.id()).orElseThrow();
         assertThat(after.replay().state()).isEqualTo(ReplayState.VERIFIED);
+    }
+
+    /** DOD-07: suspend is rejected with 409 when the claim lease has expired. */
+    @Test
+    @DisplayName("DOD-07: suspend rejected when claim lease has expired")
+    void suspendRejectsExpiredLease() {
+        MutableAuditClock mutableClock = new MutableAuditClock(
+                Instant.parse("2025-01-01T00:00:00Z"));
+        AuditJournalService mutableJournal =
+                new AuditJournalService(objectMapper, 200, 65536, 300L, 30L, mutableClock);
+        AuditedOperations mutableOps = new AuditedOperations(
+                new DateTimeService(), new CryptoService(),
+                new JsonService(objectMapper), new TextService(), mutableJournal);
+        AuditReplayService mutableReplay = new AuditReplayService(mutableJournal, mutableOps, objectMapper);
+
+        mutableOps.hash(hashRequest());
+        AuditEntry entry = mutableJournal.list(1, null).get(0);
+        mutableJournal.claimReplay(entry.id());
+
+        // Advance the clock past the 30-second lease TTL
+        mutableClock.advanceSeconds(31);
+
+        assertThatThrownBy(() -> mutableReplay.suspend(entry.id(), "too late"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("expired replay lease");
+
+        // State is unchanged
+        assertThat(mutableJournal.find(entry.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.IN_PROGRESS);
     }
 }

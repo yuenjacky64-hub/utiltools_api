@@ -996,7 +996,8 @@ public class AuditJournalService {
      * @param reason optional operator note (bounded)
      * @return the post-suspend entry
      * @throws AuditEntryNotFoundException when no such entry exists
-     * @throws ReplayConflictException when the entry has no live claim or is already suspended
+     * @throws ReplayConflictException when the entry is already suspended, has no live claim,
+     *         or the claim lease has expired
      */
     public AuditEntry suspendReplay(String id, String reason) {
         synchronized (lock) {
@@ -1005,19 +1006,26 @@ public class AuditJournalService {
                 throw new AuditEntryNotFoundException(id);
             }
             ReplayRecord current = record.replay;
+            // Guard #2 (pinned §4.2 order): already suspended → 409 "already suspended"
+            if (current != null && current.state() == ReplayState.SUSPENDED) {
+                throw new ReplayConflictException(id, "replay claim is already suspended");
+            }
+            // Guard #3: no live claim or non-IN_PROGRESS state → 409
             if (current == null || current.state() != ReplayState.IN_PROGRESS) {
                 throw new ReplayConflictException(id, "entry has no live replay claim to suspend");
             }
-            if (current.state() == ReplayState.SUSPENDED) {
-                throw new ReplayConflictException(id, "replay claim is already suspended");
+            // Guard #4: expired lease → 409 (DOD-07; threat-model §5)
+            Instant now = Instant.now(clock);
+            if (current.leaseExpiresAt() != null && !current.leaseExpiresAt().isAfter(now)) {
+                throw new ReplayConflictException(id,
+                        "entry has an expired replay lease; claim before suspending");
             }
             String suspensionId = UUID.randomUUID().toString();
-            Instant now = Instant.now(clock);
             String note = reason == null || reason.isBlank()
                     ? "replay suspended" : "replay suspended: " + reason;
             ReplayRecord suspended = new ReplayRecord(ReplayState.SUSPENDED, current.replayedAt(),
-                    boundedDetail(ReplayState.SUSPENDED, note), current.leaseExpiresAt(),
-                    current.nextRetryAt(), current.claimId(),
+                    boundedDetail(ReplayState.SUSPENDED, note), null,
+                    null, current.claimId(),
                     suspensionId, now, reason);
             record.replayOwnerToken = null;
             record.replay = suspended;
@@ -1031,14 +1039,13 @@ public class AuditJournalService {
      * {@code SUSPENDED -> IN_PROGRESS} with a fresh {@code claimId}, no lease, no owner
      * token. The suspension fields are cleared.
      *
-     * @param id           entry id
-     * @param suspensionId the fence token minted by the corresponding {@code suspendReplay}
-     * @param reason       optional operator note
+     * @param id       entry id
+     * @param reason   optional operator note
      * @return the post-resume entry
      * @throws AuditEntryNotFoundException when no such entry exists
-     * @throws ReplayConflictException when the entry is not suspended or the token does not match
+     * @throws ReplayConflictException when the entry is not suspended
      */
-    public AuditEntry resumeReplay(String id, String suspensionId, String reason) {
+    public AuditEntry resumeReplay(String id, String reason) {
         synchronized (lock) {
             JournalRecord record = id == null ? null : entries.get(id);
             if (record == null) {
@@ -1047,11 +1054,6 @@ public class AuditJournalService {
             ReplayRecord current = record.replay;
             if (current == null || current.state() != ReplayState.SUSPENDED) {
                 throw new ReplayConflictException(id, "entry has no suspended replay claim to resume");
-            }
-            if (suspensionId == null || suspensionId.isBlank()
-                    || !suspensionId.equals(current.suspensionId())) {
-                throw new ReplayConflictException(id,
-                        "suspensionId fence does not match the active suspension");
             }
             Instant now = Instant.now(clock);
             String note = reason == null || reason.isBlank()

@@ -275,13 +275,12 @@ public class AuditReplayService {
      * AuditJournalService#resumeReplay}, which owns the lock, the state guard chain and the
      * journal entry.
      *
-     * @param id            the entry id
-     * @param suspensionId  the non-null suspension id captured at suspend time
-     * @param reason        optional operator reason
+     * @param id      the entry id
+     * @param reason  optional operator reason
      * @return the entry, now back at replay state {@code IN_PROGRESS}
      */
-    public AuditEntry resume(String id, String suspensionId, String reason) {
-        return journal.resumeReplay(id, suspensionId, reason);
+    public AuditEntry resume(String id, String reason) {
+        return journal.resumeReplay(id, reason);
     }
 
     /**

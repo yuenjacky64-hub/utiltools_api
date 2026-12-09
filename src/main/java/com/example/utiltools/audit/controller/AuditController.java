@@ -184,10 +184,11 @@ public class AuditController {
                        Operator control that temporarily suspends a live replay claim without
                        aborting it. The body carries an optional `reason` (at most 200
                        characters). The claim transitions from IN_PROGRESS to SUSPENDED; the
-                       replay-lease is preserved so the entry can be resumed later. Answers
-                       404 NOT_FOUND for an unknown entry and 409 REPLAY_CONFLICT for no live
-                       claim or when the claim is already suspended, with no mutation on any
-                       refusal. Success appends exactly one bounded, payload-free journal row.""")
+                       live lease is cleared and the claim is re-admitted under a fresh claim
+                       on resume. Answers 404 NOT_FOUND for an unknown entry and 409
+                       REPLAY_CONFLICT for no live claim, an already-suspended claim, or an
+                       expired lease, with no mutation on any refusal. Success appends exactly
+                       one bounded, payload-free journal row.""")
     public ApiResponse<AuditEntry> suspendReplay(@PathVariable String id,
                                                   @Valid @RequestBody(required = false)
                                                   AuditReplaySuspendRequest request) {
@@ -200,18 +201,16 @@ public class AuditController {
     @Operation(summary = "Resume a suspended replay claim",
                description = """
                        Operator control that resumes a previously suspended replay claim. The
-                       body carries the required `suspensionId` (at most 64 characters,
-                       captured at suspend time) and an optional `reason` (at most 200
-                       characters). The claim transitions from SUSPENDED back to IN_PROGRESS.
-                       Answers 404 NOT_FOUND for an unknown entry and 409 REPLAY_CONFLICT
-                       for no active suspension or a stale suspensionId, with no mutation on
-                       any refusal. Success appends exactly one bounded, payload-free journal
-                       row.""")
+                       body carries an optional `reason` (at most 200 characters). The claim
+                       transitions from SUSPENDED back to IN_PROGRESS. Answers 404 NOT_FOUND
+                       for an unknown entry and 409 REPLAY_CONFLICT for no active suspension,
+                       with no mutation on any refusal. Success appends exactly one bounded,
+                       payload-free journal row.""")
     public ApiResponse<AuditEntry> resumeReplay(@PathVariable String id,
                                                  @Valid @RequestBody
                                                  AuditReplayResumeRequest request) {
         return ApiResponse.success(
-                replayService.resume(id, request.suspensionId(), request.reason()),
+                replayService.resume(id, request.reason()),
                 "Replay claim resumed");
     }
 
