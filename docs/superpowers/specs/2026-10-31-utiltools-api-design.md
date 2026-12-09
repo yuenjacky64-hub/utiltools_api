@@ -115,6 +115,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - Sliding-window admission control per client key, plus the concurrency bulkhead.
    - `GET /api/v1/utils/rate-limit/status` → `RateLimitStatusResponse`, no journalled operation.
    - `GET /api/v1/utils/bulkhead/status` → `BulkheadStatusResponse`, no journalled operation.
+   - `GET /api/v1/utils/bulkhead/quarantine` → `BulkheadQuarantineListResponse`, no journalled operation.
+   - `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` → `BulkheadQuarantineResetResponse`, no journalled operation.
 
 9. **Maintenance Scheduling (`/api/v1/utils/maintenance`)**:
    - Scheduler passes, their per-pass reset guards and the scheduler clock.
@@ -380,6 +382,15 @@ com.example.utiltools/
 ├── bulkhead/
 │   ├── BulkheadConfig.java
 │   ├── BulkheadProperties.java
+│   ├── BulkheadQuarantineConflictException.java
+│   ├── BulkheadQuarantineEntry.java
+│   ├── BulkheadQuarantineListResponse.java
+│   ├── BulkheadQuarantineNotFoundException.java
+│   ├── BulkheadQuarantineResetRequest.java
+│   ├── BulkheadQuarantineResetResponse.java
+│   ├── BulkheadQuarantineState.java
+│   ├── BulkheadQuarantineTransition.java
+│   ├── BulkheadQuarantineTrigger.java
 │   ├── BulkheadStatusController.java
 │   ├── BulkheadStatusResponse.java
 │   ├── RequestBulkhead.java
@@ -695,6 +706,22 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
      ```json
      { "maxConcurrent": 32, "inFlight": 1, "queueDepth": 0 }
      ```
+4. `GET /api/v1/utils/bulkhead/quarantine`
+   - Request: none. Read-only; never mutates, admits or rejects anything.
+   - Response `BulkheadQuarantineListResponse`: effective `threshold`/`cooldownMs`,
+     aggregate `quarantinedClients`/`halfOpenClients`/`trackedClients`, a bounded
+     `clients` list (`quarantineId`, `state`, `consecutiveFailures`, `openedAt`,
+     `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded
+     newest-first `transitions` log (`fromState`, `toState`, `trigger`,
+     `quarantineId`, `consecutiveFailures`, `at`).
+5. `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset`
+   - Request `BulkheadQuarantineResetRequest`: `{ "expectedState": "OPEN", "expectedConsecutiveFailures": 3 }`
+   - Response `BulkheadQuarantineResetResponse`: the reset entry (`quarantineId`, `state`,
+     `consecutiveFailures`, `cleared`, `operatorResetCount`).
+   - 404 `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown `quarantineId`; 409
+     `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` in
+     `{STATE_MISMATCH, COUNT_MISMATCH, LIVE_PROBE}` when a fence refuses. Neither route
+     is journalled and both stay reachable while the bulkhead is saturated.
 
 #### Maintenance Scheduling Utility
 1. `GET /api/v1/utils/maintenance/passes`
@@ -825,6 +852,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 102 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
 | 103 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
 | 104 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
+| 105 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
+| 106 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it

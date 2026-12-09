@@ -1,13 +1,25 @@
 package com.example.utiltools.bulkhead;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,7 +27,8 @@ import org.slf4j.LoggerFactory;
 import com.example.utiltools.ratelimit.ClientKeyResolver;
 
 /**
- * Process-wide inbound request bulkhead with client-fair admission.
+ * Process-wide inbound request bulkhead with client-fair admission and a bounded per-client
+ * quarantine machine.
  *
  * <p>Admission decisions depend on <em>which</em> client is waiting, so a {@link java.util.concurrent.Semaphore}
  * cannot be the decision point: {@code release()} hands the permit to a waiter chosen by the
@@ -33,6 +46,14 @@ import com.example.utiltools.ratelimit.ClientKeyResolver;
  * <p>With {@code utiltools.bulkhead.per-client-fairness=false} every caller is enqueued in a single
  * arrival-ordered lane, which reproduces the previous global FIFO ordering exactly, using the same
  * accounting.</p>
+ *
+ * <p>Quarantine (INV-Q1..INV-Q9) is a plain field of this class mutated only while the same monitor is
+ * held, so a quarantine decision can never race a permit grant and no second lock is introduced. It is
+ * keyed by the <em>normalised client key</em> — never by the collapsed {@code *} lane key — so turning
+ * fairness off cannot turn one noisy caller into a process-wide quarantine. Only an attempt that
+ * entered a wait lane and lost its bounded wait (timeout or interrupt) advances the consecutive-timeout
+ * counter; a capacity rejection does not, because it is not evidence about the caller. Every time
+ * decision reads the injected {@link Clock}, so cooldown is deterministic under test.</p>
  */
 @Component
 public class RequestBulkhead {
@@ -41,6 +62,9 @@ public class RequestBulkhead {
 
     /** Stable error code published on the 429 rejection envelope. */
     public static final String BULKHEAD_FULL = "BULKHEAD_FULL";
+
+    /** Stable error code published when the caller is quarantined after repeated wait losses. */
+    public static final String BULKHEAD_CLIENT_QUARANTINED = "BULKHEAD_CLIENT_QUARANTINED";
 
     /**
      * Lane key used when per-client fairness is disabled: one arrival-ordered lane for every caller,
@@ -51,17 +75,47 @@ public class RequestBulkhead {
     private final BulkheadProperties properties;
     private final int maxConcurrent;
     private final boolean perClientFairness;
+    private final Clock clock;
+    private final boolean quarantineEnabled;
+    private final int quarantineThreshold;
+    private final long quarantineCooldownMs;
+    private final int quarantineMaxTrackedClients;
+    private final int quarantineTransitionLogCapacity;
     private final ReentrantLock lock = new ReentrantLock();
     private final ArrayDeque<Lane> lanes = new ArrayDeque<>();
+    private final Map<String, QuarantineEntry> quarantine = new LinkedHashMap<>();
+    private final ArrayDeque<BulkheadQuarantineTransition> transitions = new ArrayDeque<>();
     private int active;
     private int waiting;
+    private long operatorResetCount;
     private final AtomicLong admittedTotal = new AtomicLong();
     private final AtomicLong rejectedTotal = new AtomicLong();
 
+    /**
+     * Spring-wired form: the production clock is {@link Clock#systemUTC()}. Annotated explicitly
+     * because the class has a second (test-facing) constructor and component scanning would
+     * otherwise find no candidate.
+     */
+    @Autowired
     public RequestBulkhead(BulkheadProperties properties) {
+        this(properties, Clock.systemUTC());
+    }
+
+    /**
+     * @param properties bulkhead configuration
+     * @param clock      clock used for every quarantine time decision; injected so cooldown and
+     *                   {@code Retry-After} are deterministic under test
+     */
+    public RequestBulkhead(BulkheadProperties properties, Clock clock) {
         this.properties = properties;
         this.maxConcurrent = properties.maxConcurrent();
         this.perClientFairness = properties.perClientFairness();
+        this.clock = Objects.requireNonNull(clock, "clock");
+        this.quarantineEnabled = properties.quarantineEnabled();
+        this.quarantineThreshold = properties.quarantineThreshold();
+        this.quarantineCooldownMs = properties.quarantineCooldownMs();
+        this.quarantineMaxTrackedClients = properties.quarantineMaxTrackedClients();
+        this.quarantineTransitionLogCapacity = properties.quarantineTransitionLogCapacity();
     }
 
     /**
@@ -74,46 +128,91 @@ public class RequestBulkhead {
     }
 
     /**
-     * Client-fair admission attempt.
+     * Client-fair admission attempt preserving the original {@link Optional} contract.
      *
      * @param clientKey identity of the caller, resolved from the same rule the rate limiter uses; a
      *                  {@code null} or blank key is normalized to {@link ClientKeyResolver#UNKNOWN_CLIENT}
      * @return a permit when admitted, or empty when the bounded wait expires, the caller is
-     *         interrupted, or the bulkhead is full and does not queue
+     *         interrupted, the bulkhead is full and does not queue, or the caller is quarantined
      */
     public Optional<Permit> tryAdmit(String clientKey) {
+        Admission admission = admit(clientKey);
+        return admission.outcome() == Admission.Outcome.ADMITTED
+                ? Optional.of(admission.permit())
+                : Optional.empty();
+    }
+
+    /**
+     * Admission attempt that reports <em>why</em> it did or did not admit.
+     *
+     * @param clientKey identity of the caller; a {@code null} or blank key is normalized to
+     *                  {@link ClientKeyResolver#UNKNOWN_CLIENT}
+     * @return {@code ADMITTED} with a permit, {@code FULL} when no permit was available, or
+     *         {@code CLIENT_QUARANTINED} with the opaque id, the retry delay and the threshold
+     */
+    public Admission admit(String clientKey) {
+        String quarantineKey = quarantineKey(clientKey);
         String laneKey = laneKey(clientKey);
         long maxWaitNanos = TimeUnit.MILLISECONDS.toNanos(properties.maxWaitMs());
+        Instant now = quarantineEnabled ? clock.instant() : null;
         lock.lock();
         try {
+            QuarantineEntry entry = quarantineEnabled ? quarantine.get(quarantineKey) : null;
+            boolean probeEligible = false;
+            if (entry != null) {
+                if (entry.state == BulkheadQuarantineState.HALF_OPEN) {
+                    // Exactly one probe is live: every other attempt fails fast for the remaining cooldown.
+                    rejectedTotal.incrementAndGet();
+                    return Admission.quarantined(entry.quarantineId,
+                            retryAfterSeconds(entry.nextProbeAt, now), quarantineThreshold);
+                }
+                if (entry.state == BulkheadQuarantineState.OPEN) {
+                    if (entry.nextProbeAt != null && now.isBefore(entry.nextProbeAt)) {
+                        rejectedTotal.incrementAndGet();
+                        return Admission.quarantined(entry.quarantineId,
+                                retryAfterSeconds(entry.nextProbeAt, now), quarantineThreshold);
+                    }
+                    probeEligible = true;
+                }
+            }
+
             if (maxWaitNanos <= 0L) {
                 // Reject-instead-of-park path: never inserts a lane, never queues.
                 if (active < maxConcurrent) {
                     active++;
                     admittedTotal.incrementAndGet();
-                    return Optional.of(new Permit(this));
+                    if (probeEligible) {
+                        long generation = beginProbe(entry, now);
+                        closeAfterSucceededProbe(entry, generation, clock.instant());
+                    } else if (entry != null && entry.state == BulkheadQuarantineState.CLOSED
+                            && entry.consecutiveFailures > 0) {
+                        entry.consecutiveFailures = 0;
+                    }
+                    return Admission.admitted(new Permit(this));
                 }
                 rejectedTotal.incrementAndGet();
-                return Optional.empty();
+                return Admission.full();
             }
 
-            Waiter waiter = new Waiter(laneFor(laneKey), lock.newCondition());
+            long probeGeneration = probeEligible ? beginProbe(entry, now) : 0L;
+            Waiter waiter = new Waiter(laneFor(laneKey), lock.newCondition(), quarantineKey,
+                    probeGeneration);
             waiter.lane.queue.addLast(waiter);
             waiting++;
             drain();
             if (waiter.state == State.GRANTED) {
-                return Optional.of(new Permit(this));
+                return Admission.admitted(new Permit(this));
             }
 
             long remainingNanos = maxWaitNanos;
             for (;;) {
                 // A grant that lands exactly at the deadline wins: state is tested before the clock.
                 if (waiter.state == State.GRANTED) {
-                    return Optional.of(new Permit(this));
+                    return Admission.admitted(new Permit(this));
                 }
                 if (remainingNanos <= 0L) {
                     cancel(waiter);
-                    return Optional.empty();
+                    return Admission.full();
                 }
                 try {
                     remainingNanos = waiter.signal.awaitNanos(remainingNanos);
@@ -121,11 +220,11 @@ public class RequestBulkhead {
                     if (waiter.state == State.GRANTED) {
                         // The grant won the race: the permit is ours, so never remove the waiter.
                         Thread.currentThread().interrupt();
-                        return Optional.of(new Permit(this));
+                        return Admission.admitted(new Permit(this));
                     }
                     cancel(waiter);
                     Thread.currentThread().interrupt();
-                    return Optional.empty();
+                    return Admission.full();
                 }
             }
         } finally {
@@ -136,22 +235,125 @@ public class RequestBulkhead {
     /**
      * Read-only snapshot of the bulkhead.
      *
-     * @return current counters plus the number of client lanes currently waiting
+     * @return current counters, the number of client lanes currently waiting, and the quarantine
+     *         aggregates
      */
     public Snapshot snapshot() {
         lock.lock();
         try {
             int available = maxConcurrent - active;
             if (available < 0) {
-                // An over-admission is an accounting bug: keep the documented non-negative field
+                // The bulkhead never admits past maxConcurrent, so a negative figure is a bug. Stay
                 // honest, but make the violation audible instead of hiding it behind a clamp.
                 log.warn("bulkhead active permits ({}) exceed maxConcurrent ({}); available clamped to 0",
                         active, maxConcurrent);
                 available = 0;
             }
+            int quarantinedClients = 0;
+            int halfOpenClients = 0;
+            for (QuarantineEntry entry : quarantine.values()) {
+                if (entry.state == BulkheadQuarantineState.OPEN) {
+                    quarantinedClients++;
+                } else if (entry.state == BulkheadQuarantineState.HALF_OPEN) {
+                    halfOpenClients++;
+                }
+            }
             return new Snapshot(properties.enabled(), maxConcurrent, properties.maxWaitMs(), active,
                     available, waiting, admittedTotal.get(), rejectedTotal.get(), lanes.size(),
-                    perClientFairness);
+                    perClientFairness, quarantinedClients, halfOpenClients, quarantine.size(),
+                    operatorResetCount);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Bounded, read-only view of the quarantine registry and its transition log.
+     *
+     * @return quarantined clients newest-open first plus the newest-first transition log; mutates
+     *         nothing, so the operator route is safe to poll during an incident
+     */
+    public BulkheadQuarantineListResponse quarantineListing() {
+        lock.lock();
+        try {
+            List<BulkheadQuarantineEntry> entries = new ArrayList<>();
+            int quarantinedClients = 0;
+            int halfOpenClients = 0;
+            for (QuarantineEntry entry : quarantine.values()) {
+                if (entry.state == BulkheadQuarantineState.OPEN) {
+                    quarantinedClients++;
+                } else if (entry.state == BulkheadQuarantineState.HALF_OPEN) {
+                    halfOpenClients++;
+                }
+                if (entry.state != BulkheadQuarantineState.CLOSED) {
+                    entries.add(new BulkheadQuarantineEntry(entry.quarantineId, entry.state,
+                            entry.consecutiveFailures, entry.openedAt, entry.nextProbeAt,
+                            entry.halfOpenGeneration != 0L));
+                }
+            }
+            entries.sort(Comparator.comparing(BulkheadQuarantineEntry::openedAt,
+                    Comparator.nullsLast(Comparator.reverseOrder())));
+            return new BulkheadQuarantineListResponse(quarantine.size(), quarantinedClients,
+                    halfOpenClients, quarantineThreshold, quarantineCooldownMs, operatorResetCount,
+                    List.copyOf(entries), List.copyOf(new ArrayList<>(transitions)));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Fenced operator reset of one quarantine entry.
+     *
+     * <p>The fence order is id, state, counter, then live probe. Any refusal leaves the entry, the
+     * counters, the probe generation and the transition log untouched. A successful reset retires the
+     * id, so replaying the same request is a {@code 404} rather than a second success.</p>
+     *
+     * @param quarantineId                opaque id from the listing
+     * @param expectedState               state the operator believes is live
+     * @param expectedConsecutiveFailures counter the operator believes is live
+     * @return the reset outcome
+     * @throws BulkheadQuarantineNotFoundException when the id resolves to no live quarantine
+     * @throws BulkheadQuarantineConflictException when the state, the counter or a live probe refuses
+     */
+    public BulkheadQuarantineResetResponse resetQuarantine(String quarantineId,
+                                                           BulkheadQuarantineState expectedState,
+                                                           int expectedConsecutiveFailures) {
+        lock.lock();
+        try {
+            QuarantineEntry entry = findLiveEntry(quarantineId);
+            if (entry == null) {
+                throw new BulkheadQuarantineNotFoundException(quarantineId);
+            }
+            if (expectedState == null || entry.state != expectedState) {
+                throw new BulkheadQuarantineConflictException(quarantineId, entry.state,
+                        entry.consecutiveFailures, expectedConsecutiveFailures,
+                        BulkheadQuarantineConflictException.Reason.STATE_MISMATCH);
+            }
+            if (entry.consecutiveFailures != expectedConsecutiveFailures) {
+                throw new BulkheadQuarantineConflictException(quarantineId, entry.state,
+                        entry.consecutiveFailures, expectedConsecutiveFailures,
+                        BulkheadQuarantineConflictException.Reason.COUNT_MISMATCH);
+            }
+            if (entry.halfOpenGeneration != 0L) {
+                throw new BulkheadQuarantineConflictException(quarantineId, entry.state,
+                        entry.consecutiveFailures, expectedConsecutiveFailures,
+                        BulkheadQuarantineConflictException.Reason.LIVE_PROBE);
+            }
+            Instant now = clock.instant();
+            BulkheadQuarantineState previousState = entry.state;
+            entry.state = BulkheadQuarantineState.CLOSED;
+            entry.consecutiveFailures = 0;
+            entry.quarantineId = null;
+            entry.openedAt = null;
+            entry.nextProbeAt = null;
+            entry.halfOpenGeneration = 0L;
+            // Orphan any in-flight probe outcome: a late grant or a late loss must not resurrect state.
+            entry.probeGeneration++;
+            operatorResetCount++;
+            record(previousState, BulkheadQuarantineState.CLOSED,
+                    BulkheadQuarantineTrigger.OPERATOR_RESET, quarantineId, 0, now);
+            return new BulkheadQuarantineResetResponse(quarantineId, previousState,
+                    BulkheadQuarantineState.CLOSED, 0, operatorResetCount, now);
         } finally {
             lock.unlock();
         }
@@ -161,6 +363,15 @@ public class RequestBulkhead {
         if (!perClientFairness) {
             return LEGACY_LANE_KEY;
         }
+        return clientKey == null || clientKey.isBlank()
+                ? ClientKeyResolver.UNKNOWN_CLIENT
+                : clientKey;
+    }
+
+    /**
+     * Quarantine key: the normalised client key, never the collapsed {@code *} lane key.
+     */
+    private String quarantineKey(String clientKey) {
         return clientKey == null || clientKey.isBlank()
                 ? ClientKeyResolver.UNKNOWN_CLIENT
                 : clientKey;
@@ -199,6 +410,7 @@ public class RequestBulkhead {
                 // Rotate: a served lane cannot be selected again until every other lane had a turn.
                 lanes.addLast(lane);
             }
+            onPermitGranted(waiter);
             waiter.signal.signal();
         }
     }
@@ -217,6 +429,172 @@ public class RequestBulkhead {
         }
         waiting--;
         rejectedTotal.incrementAndGet();
+        onWaitLoss(waiter);
+    }
+
+    /**
+     * A permit was granted: a live probe closes the entry, otherwise a {@code CLOSED} entry's loss
+     * streak ends. Called only under {@link #lock}.
+     */
+    private void onPermitGranted(Waiter waiter) {
+        if (!quarantineEnabled) {
+            return;
+        }
+        QuarantineEntry entry = quarantine.get(waiter.quarantineKey);
+        if (entry == null) {
+            return;
+        }
+        if (waiter.probeGeneration > 0L) {
+            if (entry.state == BulkheadQuarantineState.HALF_OPEN
+                    && entry.halfOpenGeneration == waiter.probeGeneration) {
+                closeAfterSucceededProbe(entry, waiter.probeGeneration, clock.instant());
+            }
+            // A stale probe generation is ignored: the permit is still released normally.
+            return;
+        }
+        if (entry.state == BulkheadQuarantineState.CLOSED && entry.consecutiveFailures > 0) {
+            entry.consecutiveFailures = 0;
+        }
+    }
+
+    /**
+     * A bounded wait was lost (timeout or interrupt after the lane node existed): count it, and open or
+     * re-open the quarantine at the threshold. Called only under {@link #lock}.
+     */
+    private void onWaitLoss(Waiter waiter) {
+        if (!quarantineEnabled) {
+            return;
+        }
+        Instant now = clock.instant();
+        QuarantineEntry entry = quarantine.get(waiter.quarantineKey);
+        if (waiter.probeGeneration > 0L) {
+            if (entry != null && entry.state == BulkheadQuarantineState.HALF_OPEN
+                    && entry.halfOpenGeneration == waiter.probeGeneration) {
+                entry.consecutiveFailures = saturatedIncrement(entry.consecutiveFailures);
+                entry.state = BulkheadQuarantineState.OPEN;
+                entry.openedAt = now;
+                entry.nextProbeAt = now.plusMillis(quarantineCooldownMs);
+                entry.probeGeneration++;
+                entry.halfOpenGeneration = 0L;
+                record(BulkheadQuarantineState.HALF_OPEN, BulkheadQuarantineState.OPEN,
+                        BulkheadQuarantineTrigger.PROBE_TIMED_OUT, entry.quarantineId,
+                        entry.consecutiveFailures, now);
+            }
+            // A stale probe generation is ignored: no state change, no row, no counter change.
+            return;
+        }
+        if (entry == null) {
+            entry = register(waiter.quarantineKey);
+            if (entry == null) {
+                // Registry refused the registration: fail open on tracking, never on admission.
+                return;
+            }
+        }
+        if (entry.state != BulkheadQuarantineState.CLOSED) {
+            return;
+        }
+        entry.consecutiveFailures = saturatedIncrement(entry.consecutiveFailures);
+        if (entry.consecutiveFailures >= quarantineThreshold) {
+            openQuarantine(entry, now);
+        }
+    }
+
+    /** Registers a fresh {@code CLOSED} entry, evicting the oldest {@code CLOSED} one if needed. */
+    private QuarantineEntry register(String key) {
+        if (quarantine.size() >= quarantineMaxTrackedClients) {
+            Iterator<Map.Entry<String, QuarantineEntry>> iterator = quarantine.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Map.Entry<String, QuarantineEntry> candidate = iterator.next();
+                if (candidate.getValue().state == BulkheadQuarantineState.CLOSED) {
+                    iterator.remove();
+                    break;
+                }
+            }
+            if (quarantine.size() >= quarantineMaxTrackedClients) {
+                // Every tracked client is quarantined: never evict live quarantine state.
+                return null;
+            }
+        }
+        QuarantineEntry entry = new QuarantineEntry();
+        quarantine.put(key, entry);
+        return entry;
+    }
+
+    private void openQuarantine(QuarantineEntry entry, Instant now) {
+        entry.state = BulkheadQuarantineState.OPEN;
+        entry.quarantineId = UUID.randomUUID().toString();
+        entry.openedAt = now;
+        entry.nextProbeAt = now.plusMillis(quarantineCooldownMs);
+        entry.probeGeneration++;
+        entry.halfOpenGeneration = 0L;
+        record(BulkheadQuarantineState.CLOSED, BulkheadQuarantineState.OPEN,
+                BulkheadQuarantineTrigger.TIMEOUT_THRESHOLD, entry.quarantineId,
+                entry.consecutiveFailures, now);
+    }
+
+    private long beginProbe(QuarantineEntry entry, Instant now) {
+        entry.state = BulkheadQuarantineState.HALF_OPEN;
+        entry.probeGeneration++;
+        entry.halfOpenGeneration = entry.probeGeneration;
+        record(BulkheadQuarantineState.OPEN, BulkheadQuarantineState.HALF_OPEN,
+                BulkheadQuarantineTrigger.PROBE_GRANTED, entry.quarantineId,
+                entry.consecutiveFailures, now);
+        return entry.halfOpenGeneration;
+    }
+
+    private void closeAfterSucceededProbe(QuarantineEntry entry, long generation, Instant now) {
+        if (entry.state != BulkheadQuarantineState.HALF_OPEN
+                || entry.halfOpenGeneration != generation) {
+            return;
+        }
+        String quarantineId = entry.quarantineId;
+        entry.state = BulkheadQuarantineState.CLOSED;
+        entry.consecutiveFailures = 0;
+        entry.quarantineId = null;
+        entry.openedAt = null;
+        entry.nextProbeAt = null;
+        entry.halfOpenGeneration = 0L;
+        record(BulkheadQuarantineState.HALF_OPEN, BulkheadQuarantineState.CLOSED,
+                BulkheadQuarantineTrigger.PROBE_SUCCEEDED, quarantineId, 0, now);
+    }
+
+    private QuarantineEntry findLiveEntry(String quarantineId) {
+        if (quarantineId == null || quarantineId.isBlank()) {
+            return null;
+        }
+        for (QuarantineEntry entry : quarantine.values()) {
+            if (entry.state != BulkheadQuarantineState.CLOSED
+                    && quarantineId.equals(entry.quarantineId)) {
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    private void record(BulkheadQuarantineState fromState, BulkheadQuarantineState toState,
+                        BulkheadQuarantineTrigger trigger, String quarantineId,
+                        int consecutiveFailures, Instant at) {
+        transitions.addFirst(new BulkheadQuarantineTransition(fromState, toState, trigger,
+                quarantineId, consecutiveFailures, at));
+        while (transitions.size() > quarantineTransitionLogCapacity) {
+            transitions.removeLast();
+        }
+    }
+
+    private static int saturatedIncrement(int value) {
+        return value == Integer.MAX_VALUE ? Integer.MAX_VALUE : value + 1;
+    }
+
+    /** {@code Math.max(1, ceilDiv(nextProbeAt - now, 1000))}: always a positive integer. */
+    private static long retryAfterSeconds(Instant nextProbeAt, Instant now) {
+        if (nextProbeAt == null || now == null) {
+            return 1L;
+        }
+        long millis = Duration.between(now, nextProbeAt).toMillis();
+        if (millis <= 0L) {
+            return 1L;
+        }
+        return Math.max(1L, (millis + 999L) / 1000L);
     }
 
     /** Releases one held permit and lets the selector admit the next eligible client. */
@@ -251,16 +629,74 @@ public class RequestBulkhead {
         }
     }
 
-    /** One queued admission attempt. {@code GRANTED} and {@code CANCELLED} are terminal. */
+    /**
+     * One queued admission attempt. {@code GRANTED} and {@code CANCELLED} are terminal.
+     *
+     * <p>{@code probeGeneration} is {@code 0} for a normal attempt and the live probe generation for a
+     * {@code HALF_OPEN} probe, so a late grant or a late loss can be fenced on
+     * {@code halfOpenGeneration == probeGeneration}.</p>
+     */
     private static final class Waiter {
 
         private final Lane lane;
         private final Condition signal;
+        private final String quarantineKey;
+        private final long probeGeneration;
         private State state = State.WAITING;
 
-        private Waiter(Lane lane, Condition signal) {
+        private Waiter(Lane lane, Condition signal, String quarantineKey, long probeGeneration) {
             this.lane = lane;
             this.signal = signal;
+            this.quarantineKey = quarantineKey;
+            this.probeGeneration = probeGeneration;
+        }
+    }
+
+    /** Mutable per-client quarantine registration; mutated only under the bulkhead monitor. */
+    private static final class QuarantineEntry {
+
+        private BulkheadQuarantineState state = BulkheadQuarantineState.CLOSED;
+        private String quarantineId;
+        private int consecutiveFailures;
+        private Instant openedAt;
+        private Instant nextProbeAt;
+        private long probeGeneration;
+        private long halfOpenGeneration;
+    }
+
+    /**
+     * Why an admission attempt did or did not admit.
+     *
+     * @param outcome           {@code ADMITTED}, {@code FULL} or {@code CLIENT_QUARANTINED}
+     * @param permit            the granted permit, non-null iff {@code outcome == ADMITTED}
+     * @param quarantineId      opaque quarantine id, populated iff {@code CLIENT_QUARANTINED}
+     * @param retryAfterSeconds positive retry delay, populated iff {@code CLIENT_QUARANTINED}
+     * @param threshold         effective consecutive-timeout threshold, populated iff {@code CLIENT_QUARANTINED}
+     */
+    public record Admission(Outcome outcome, Permit permit, String quarantineId,
+                            long retryAfterSeconds, int threshold) {
+
+        /** Admission outcomes a caller can observe. */
+        public enum Outcome {
+            /** A permit was granted. */
+            ADMITTED,
+            /** No permit was available within the bounded wait, or the pool does not queue. */
+            FULL,
+            /** The caller is quarantined: the attempt never enqueued a lane and never consumed a permit. */
+            CLIENT_QUARANTINED
+        }
+
+        static Admission admitted(Permit permit) {
+            return new Admission(Outcome.ADMITTED, permit, null, 0L, 0);
+        }
+
+        static Admission full() {
+            return new Admission(Outcome.FULL, null, null, 0L, 0);
+        }
+
+        static Admission quarantined(String quarantineId, long retryAfterSeconds, int threshold) {
+            return new Admission(Outcome.CLIENT_QUARANTINED, null, quarantineId,
+                    retryAfterSeconds, threshold);
         }
     }
 
@@ -277,10 +713,15 @@ public class RequestBulkhead {
      * @param rejectedTotal    admissions refused since start-up
      * @param waitingClients   number of client lanes currently waiting (a count, never keys)
      * @param perClientFairness whether the round-robin selector is active
+     * @param quarantinedClients clients currently in {@code OPEN}
+     * @param halfOpenClients  clients currently in {@code HALF_OPEN}
+     * @param trackedClients   clients the quarantine registry currently tracks
+     * @param operatorResetCount successful fenced operator resets since start-up
      */
     public record Snapshot(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
                            int available, int waiting, long admittedTotal, long rejectedTotal,
-                           int waitingClients, boolean perClientFairness) {
+                           int waitingClients, boolean perClientFairness, int quarantinedClients,
+                           int halfOpenClients, int trackedClients, long operatorResetCount) {
     }
 
     /**

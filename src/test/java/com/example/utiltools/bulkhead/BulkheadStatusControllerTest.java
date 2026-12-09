@@ -2,8 +2,10 @@ package com.example.utiltools.bulkhead;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.example.utiltools.common.RequestIdFilter;
 import com.example.utiltools.ratelimit.RateLimitProperties;
@@ -85,10 +87,51 @@ class BulkheadStatusControllerTest {
         data.fieldNames().forEachRemaining(fields::add);
         assertThat(fields).containsExactlyInAnyOrder("enabled", "maxConcurrent", "maxWaitMs", "active",
                 "available", "waiting", "admittedTotal", "rejectedTotal", "waitingClients",
-                "perClientFairness");
+                "perClientFairness", "quarantinedClients", "halfOpenClients", "trackedClients",
+                "operatorResetCount");
 
         first.release();
         second.release();
+    }
+
+    @Test
+    @DisplayName("status reports the aggregate quarantine counts and mutates no quarantine state")
+    void statusReportsQuarantineAggregatesReadOnly() throws Exception {
+        BulkheadProperties properties =
+                new BulkheadProperties(true, 1, 50L, true, true, 1, 30_000L, 1_024, 128);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+        RequestBulkhead.Permit held = bulkhead.tryAdmit("203.0.113.5").orElseThrow();
+
+        // One wait-lane timeout at threshold 1 opens the quarantine for this client.
+        AtomicReference<Optional<RequestBulkhead.Permit>> loss = new AtomicReference<>();
+        Thread loser = new Thread(() -> loss.set(bulkhead.tryAdmit("203.0.113.5")), "quarantine-loser");
+        loser.start();
+        loser.join(5_000);
+        assertThat(loss.get()).as("the loser's bounded wait expired").isEmpty();
+
+        RequestBulkhead.Snapshot beforeStatus = bulkhead.snapshot();
+        assertThat(beforeStatus.quarantinedClients()).isEqualTo(1);
+        assertThat(beforeStatus.halfOpenClients()).isZero();
+        assertThat(beforeStatus.trackedClients()).isEqualTo(1);
+
+        MvcResult result = mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.quarantinedClients").value(1))
+                .andExpect(jsonPath("$.data.halfOpenClients").value(0))
+                .andExpect(jsonPath("$.data.trackedClients").value(1))
+                .andExpect(jsonPath("$.data.operatorResetCount").value(0))
+                .andReturn();
+
+        assertThat(result.getResponse().getContentAsString()).doesNotContain("203.0.113.5");
+        RequestBulkhead.Snapshot afterStatus = bulkhead.snapshot();
+        assertThat(afterStatus.quarantinedClients()).isEqualTo(1);
+        assertThat(afterStatus.halfOpenClients()).isZero();
+        assertThat(afterStatus.trackedClients()).isEqualTo(1);
+        assertThat(afterStatus.operatorResetCount()).isZero();
+        assertThat(afterStatus.rejectedTotal()).isEqualTo(beforeStatus.rejectedTotal());
+
+        held.release();
+        assertThat(bulkhead.snapshot().active()).isZero();
     }
 
     @Test
@@ -174,7 +217,7 @@ class BulkheadStatusControllerTest {
         assertThat(fields).contains("waitingClients", "perClientFairness");
         assertThat(fields).contains("enabled", "maxConcurrent", "maxWaitMs", "active", "available",
                 "waiting", "admittedTotal", "rejectedTotal");
-        assertThat(data.size()).isEqualTo(10);
+        assertThat(data.size()).isEqualTo(14);
         assertThat(body).doesNotContain("203.0.113.5").doesNotContain("198.51.100.7");
 
         RequestBulkhead.Snapshot afterStatus = bulkhead.snapshot();

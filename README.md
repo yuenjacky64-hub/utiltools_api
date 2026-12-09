@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1382%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1483%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1382 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1483 unit and integration tests)
 
 ---
 
@@ -245,6 +245,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header or for a body that cannot be decoded as JSON, `400` `VALIDATION_ERROR` for a decoded body that fails validation, `409` `PASS_RESET_CONFLICT` for a stale failure count, a non-`OPEN` target, an unknown fingerprint or a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
+| `GET` | `/api/v1/utils/bulkhead/quarantine` | Read-only inspection of the per-client quarantine registry: the effective `threshold`/`cooldownMs`, the `quarantinedClients`/`halfOpenClients`/`trackedClients` aggregates, a bounded `clients` list keyed by opaque `quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded newest-first `transitions` log; reachable while the bulkhead is saturated |
+| `POST` | `/api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | Operator reset of **exactly one** quarantined client: requires a body with `expectedState` (`OPEN`/`HALF_OPEN`/`CLOSED`) and the live `expectedConsecutiveFailures`, and is fenced on id, state, counter and any live `HALF_OPEN` probe; closes that entry to `CLOSED` and returns the reset `quarantineId`, `state`, `consecutiveFailures`, `cleared` and `operatorResetCount`; `404` `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown id, `409` `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` `STATE_MISMATCH`/`COUNT_MISMATCH`/`LIVE_PROBE` when a fence refuses (nothing is mutated); reachable while the bulkhead is saturated |
 
 ---
 

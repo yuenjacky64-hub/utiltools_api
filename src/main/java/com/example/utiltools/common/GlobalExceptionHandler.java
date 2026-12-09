@@ -1,5 +1,7 @@
 package com.example.utiltools.common;
 
+import com.example.utiltools.bulkhead.BulkheadQuarantineConflictException;
+import com.example.utiltools.bulkhead.BulkheadQuarantineNotFoundException;
 import com.example.utiltools.contact.ContactIdempotencyConflictException;
 import com.example.utiltools.contact.ContactQueueFullException;
 import com.example.utiltools.contact.ContactQuotaExceededException;
@@ -232,6 +234,32 @@ public class GlobalExceptionHandler {
             ContactSubmissionNotFoundException ex) {
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "CONTACT_SUBMISSION_NOT_FOUND", null);
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(response);
+    }
+
+    @ExceptionHandler(BulkheadQuarantineNotFoundException.class)
+    public ResponseEntity<ApiResponse<Void>> handleBulkheadQuarantineNotFound(
+            BulkheadQuarantineNotFoundException ex) {
+        // The id is echoed because the operator supplied it; nothing about the caller is exposed.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("quarantineId", ex.quarantineId());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
+                "BULKHEAD_QUARANTINE_NOT_FOUND", details);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(response);
+    }
+
+    @ExceptionHandler(BulkheadQuarantineConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleBulkheadQuarantineConflict(
+            BulkheadQuarantineConflictException ex) {
+        // Bounded scalars only: the fence reason, the live state and the live counter, never a key.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("quarantineId", ex.quarantineId());
+        details.put("reason", ex.reason() != null ? ex.reason().name() : null);
+        details.put("state", ex.actualState() != null ? ex.actualState().name() : null);
+        details.put("consecutiveFailures", ex.actualConsecutiveFailures());
+        details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
+                "BULKHEAD_QUARANTINE_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
     @ExceptionHandler(Exception.class)
