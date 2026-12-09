@@ -3,6 +3,8 @@ package com.example.utiltools.audit;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.OperationType;
+import com.example.utiltools.audit.dto.JournalVerifyResult;
+import com.example.utiltools.audit.dto.JournalVerifyResponse;
 import com.example.utiltools.audit.model.ReplayAbortRecord;
 import com.example.utiltools.audit.model.ReplayState;
 import com.example.utiltools.audit.service.AuditJournalService;
@@ -411,5 +413,27 @@ class AuditReplayServiceTest {
         assertThatThrownBy(() -> replayService.abort("missing-entry", "claim-1", "nope"))
                 .isInstanceOf(AuditEntryNotFoundException.class);
         assertThat(journal.abortLog(10)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("a verify sweep reports a SUSPENDED claim as SKIPPED with reason SUSPENDED_CLAIM")
+    void verifySweepSkipsSuspendedClaim() {
+        auditedOperations.hash(hashRequest());
+        AuditEntry original = journal.list(1, null).get(0);
+        journal.claimReplay(original.id());
+        journal.suspendReplay(original.id(), "operator pause");
+
+        JournalVerifyResponse response = replayService.verify(10);
+
+        assertThat(response.scanned()).isEqualTo(1);
+        assertThat(response.skipped()).isEqualTo(1);
+        assertThat(response.verified()).isZero();
+        assertThat(response.results()).hasSize(1);
+        JournalVerifyResult row = response.results().get(0);
+        assertThat(row.entryId()).isEqualTo(original.id());
+        assertThat(row.outcome()).isNull();
+        assertThat(row.skipReason()).isEqualTo("SUSPENDED_CLAIM");
+        assertThat(journal.find(original.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.SUSPENDED);
     }
 }
