@@ -13,6 +13,13 @@ package com.example.utiltools.audit.model;
  *       ({@code applyDecision});</li>
  *   <li>{@code IN_PROGRESS -> ABORTED} — written by the operator abort
  *       ({@code AuditJournalService.abortReplay}).</li>
+ *   <li>{@code IN_PROGRESS -> SUSPENDED} — written by the operator suspend
+ *       ({@code AuditJournalService.suspendReplay}); the live lease ({@code leaseExpiresAt},
+ *       {@code nextRetryAt}) is cleared, the {@code claimId} is preserved, and the entry
+ *       state moves to {@code SUSPENDED_CLAIM}.</li>
+ *   <li>{@code SUSPENDED -> IN_PROGRESS} — written by the operator resume
+ *       ({@code AuditJournalService.resumeReplay}), which mints a fresh {@code claimId}
+ *       with no lease; the suspension fields are cleared.</li>
  * </ul>
  *
  * <p>{@code ABORTED} is terminal for that claim only: it never changes the entry's {@link
@@ -26,6 +33,16 @@ public enum ReplayState {
     VERIFIED,
     MISMATCH,
     FAILED,
+    /**
+     * Operator-suspended claim: the live lease ({@code leaseExpiresAt}, {@code nextRetryAt})
+     * is cleared, the {@code claimId} is preserved, the entry state is
+     * {@code SUSPENDED_CLAIM}, and the claim is re-admitted by a fresh
+     * {@code claimReplay} when resumed.
+     *
+     * <p>Legal transitions: {@code IN_PROGRESS -> SUSPENDED} (suspend),
+     * {@code SUSPENDED -> IN_PROGRESS} (resume via a fresh claim).</p>
+     */
+    SUSPENDED,
     /** Operator-cancelled claim: terminal for that claim, entry state untouched, still replayable. */
     ABORTED
 }

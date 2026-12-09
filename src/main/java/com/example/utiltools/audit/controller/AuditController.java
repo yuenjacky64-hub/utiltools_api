@@ -5,6 +5,8 @@ import com.example.utiltools.audit.dto.JournalVerifyResponse;
 import com.example.utiltools.audit.dto.QuarantineStatusResponse;
 import com.example.utiltools.audit.dto.AuditReplayAbortRequest;
 import com.example.utiltools.audit.dto.AuditReplayQuarantineResetRequest;
+import com.example.utiltools.audit.dto.AuditReplayResumeRequest;
+import com.example.utiltools.audit.dto.AuditReplaySuspendRequest;
 import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.JournalState;
 import com.example.utiltools.audit.model.OperationType;
@@ -174,6 +176,43 @@ public class AuditController {
                                                @Valid @RequestBody AuditReplayAbortRequest request) {
         return ApiResponse.success(replayService.abort(id, request.claimId(), request.reason()),
                 "Replay claim aborted");
+    }
+
+    @PostMapping("/entries/{id}/replay/suspend")
+    @Operation(summary = "Suspend a live replay claim",
+               description = """
+                       Operator control that temporarily suspends a live replay claim without
+                       aborting it. The body is optional; when present, `reason` is a
+                       required non-blank note at most 200 characters. The claim transitions
+                       from IN_PROGRESS to SUSPENDED; the
+                       live lease is cleared and the claim is re-admitted under a fresh claim
+                       on resume. Answers 404 NOT_FOUND for an unknown entry and 409
+                       REPLAY_CONFLICT for no live claim, an already-suspended claim, or an
+                       expired lease, with no mutation on any refusal. Success appends exactly
+                       one bounded, payload-free journal row.""")
+    public ApiResponse<AuditEntry> suspendReplay(@PathVariable String id,
+                                                  @Valid @RequestBody(required = false)
+                                                  AuditReplaySuspendRequest request) {
+        String reason = request != null ? request.reason() : null;
+        return ApiResponse.success(replayService.suspend(id, reason),
+                "Replay claim suspended");
+    }
+
+    @PostMapping("/entries/{id}/replay/resume")
+    @Operation(summary = "Resume a suspended replay claim",
+               description = """
+                       Operator control that resumes a previously suspended replay claim. The
+                       body carries an optional `reason` (at most 200 characters). The claim
+                       transitions from SUSPENDED back to IN_PROGRESS. Answers 404 NOT_FOUND
+                       for an unknown entry and 409 REPLAY_CONFLICT for no active suspension,
+                       with no mutation on any refusal. Success appends exactly one bounded,
+                       payload-free journal row.""")
+    public ApiResponse<AuditEntry> resumeReplay(@PathVariable String id,
+                                                 @Valid @RequestBody
+                                                 AuditReplayResumeRequest request) {
+        return ApiResponse.success(
+                replayService.resume(id, request.reason()),
+                "Replay claim resumed");
     }
 
     @GetMapping("/replay-aborts")

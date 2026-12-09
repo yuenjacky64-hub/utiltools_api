@@ -1,0 +1,1135 @@
+10:19:54.008 [main] INFO org.hibernate.validator.internal.util.Version -- HV000001: Hibernate Validator 8.0.2.Final
+10:19:55.642 [main] INFO org.springframework.test.context.support.AnnotationConfigContextLoaderUtils -- Could not detect default configuration classes for test class [com.example.utiltools.text.TextPadControllerTest]: TextPadControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+10:19:55.861 [main] INFO org.springframework.boot.test.context.SpringBootTestContextBootstrapper -- Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.text.TextPadControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:19:56.397Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.text.TextPadControllerTest         : Starting TextPadControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:19:56.399Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.text.TextPadControllerTest         : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:19:58.197Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:19:58.197Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:19:58.201Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 2 ms
+2026-12-09T10:19:58.259Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:19:58.274Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.text.TextPadControllerTest         : Started TextPadControllerTest in 2.354 seconds (process running for 6.367)
+Mockito is currently self-attaching to enable the inline-mock-maker. This will no longer work in future releases of the JDK. Please add Mockito as an agent to your build what is described in Mockito's documentation: https://javadoc.io/doc/org.mockito/mockito-core/latest/org/mockito/Mockito.html#0.3
+OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes because bootstrap classpath has been appended
+WARNING: A Java agent has been loaded dynamically (/root/.m2/repository/net/bytebuddy/byte-buddy-agent/1.15.11/byte-buddy-agent-1.15.11.jar)
+WARNING: If a serviceability tool is in use, please run with -XX:+EnableDynamicAgentLoading to hide this warning
+WARNING: If a serviceability tool is not in use, please run with -Djdk.instrument.traceUsage for more information
+WARNING: Dynamic loading of agents will be disallowed by default in a future release
+2026-12-09T10:20:00.307Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'textService' defined in com.example.utiltools.text.TextServiceConfigTest$TextServiceConfig: Failed to instantiate [com.example.utiltools.text.service.TextService]: Factory method 'textService' threw exception with message: utiltools.text.regex-timeout-ms must be in 1..60000, got 0
+2026-12-09T10:20:00.347Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.beans.factory.BeanCreationException: Error creating bean with name 'textService' defined in com.example.utiltools.text.TextServiceConfigTest$TextServiceConfig: Failed to instantiate [com.example.utiltools.text.service.TextService]: Factory method 'textService' threw exception with message: utiltools.text.regex-timeout-ms must be in 1..60000, got 60001
+2026-12-09T10:20:00.364Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.text.TextMatchControllerTest]: TextMatchControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:20:00.375Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.text.TextMatchControllerTest
+2026-12-09T10:20:02.528Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.text.TextControllerTest]: TextControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:20:02.553Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.text.TextControllerTest
+2026-12-09T10:20:08.145Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.json.JsonControllerTest]: JsonControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:20:08.256Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.json.JsonControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:20:08.383Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : Starting JsonControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:20:08.384Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:20:09.754Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:20:09.754Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:20:09.757Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 3 ms
+2026-12-09T10:20:09.787Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:20:09.800Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : Started JsonControllerTest in 1.531 seconds (process running for 17.893)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:20:10.173Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : Starting JsonControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:20:10.176Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:20:11.389Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:20:11.391Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:20:11.392Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:20:11.416Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:20:11.419Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : Started JsonControllerTest in 1.365 seconds (process running for 19.512)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:20:12.576Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : Starting JsonControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:20:12.577Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:20:13.634Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:20:13.637Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:20:13.638Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:20:13.661Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:20:13.670Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.json.JsonControllerTest    : Started JsonControllerTest in 1.195 seconds (process running for 21.763)
+2026-12-09T10:20:19.197Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.contact.ContactControllerTest]: ContactControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:20:19.302Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.contact.ContactControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:20:19.431Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.contact.ContactControllerTest      : Starting ContactControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:20:19.431Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.contact.ContactControllerTest      : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:20:23.207Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:20:23.207Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:20:23.215Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 2 ms
+2026-12-09T10:20:23.319Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.contact.ContactControllerTest      : Started ContactControllerTest in 4.0 seconds (process running for 31.412)
+2026-12-09T10:21:59.654Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:21:59.654Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:21:59.655Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:21:59.971Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:21:59.972Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:21:59.972Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:00.450Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:00.450Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:00.451Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:00.950Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:00.950Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:00.950Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:01.299Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.scheduling.MaintenanceSchedulerPoolInvariantTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:01.384Z  INFO 9082 --- [utiltools-api] [           main] .s.MaintenanceSchedulerPoolInvariantTest : Starting MaintenanceSchedulerPoolInvariantTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:01.384Z  INFO 9082 --- [utiltools-api] [           main] .s.MaintenanceSchedulerPoolInvariantTest : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:02.171Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.171Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.172Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:02.187Z  INFO 9082 --- [utiltools-api] [           main] .s.MaintenanceSchedulerPoolInvariantTest : Started MaintenanceSchedulerPoolInvariantTest in 0.883 seconds (process running for 130.28)
+2026-12-09T10:22:02.687Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.688Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.688Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:02.750Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.750Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.750Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:02.813Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.813Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.813Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:02.868Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.868Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.868Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:02.911Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.911Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.913Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 2 ms
+2026-12-09T10:22:02.971Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.971Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:02.971Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:02.999Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:02.999Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.000Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.039Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.040Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.040Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.050Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.050Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.050Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.329Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.329Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.329Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.360Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.360Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.360Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.386Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.386Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.386Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.403Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.403Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.404Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:03.667Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.667Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.667Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.676Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.676Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.676Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.701Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.701Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.701Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.759Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.759Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.759Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:03.815Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:03.815Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:03.815Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:04.125Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:04.125Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:04.125Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:07.318Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.scheduling.MaintenanceSchedulerRejectionAuditTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:07.381Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Starting MaintenanceSchedulerRejectionAuditTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:07.382Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:07.746Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:07.746Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:07.747Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:07.757Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Started MaintenanceSchedulerRejectionAuditTest in 0.43 seconds (process running for 135.85)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:07.799Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Starting MaintenanceSchedulerRejectionAuditTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:07.799Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:08.160Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:08.160Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:08.160Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:08.170Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Started MaintenanceSchedulerRejectionAuditTest in 0.393 seconds (process running for 136.263)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:08.205Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Starting MaintenanceSchedulerRejectionAuditTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:08.206Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:08.502Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:08.503Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:08.503Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:08.514Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Started MaintenanceSchedulerRejectionAuditTest in 0.333 seconds (process running for 136.607)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:08.552Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Starting MaintenanceSchedulerRejectionAuditTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:08.553Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:08.846Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:08.848Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:08.848Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:08.855Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Started MaintenanceSchedulerRejectionAuditTest in 0.32 seconds (process running for 136.948)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:08.994Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Starting MaintenanceSchedulerRejectionAuditTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:08.994Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:09.221Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:09.221Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:09.221Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:09.233Z  INFO 9082 --- [utiltools-api] [           main] s.MaintenanceSchedulerRejectionAuditTest : Started MaintenanceSchedulerRejectionAuditTest in 0.271 seconds (process running for 137.325)
+2026-12-09T10:22:10.747Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:10.747Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:10.747Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:10.755Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:10.755Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:10.755Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:10.772Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:10.772Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:10.772Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:10.779Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:10.779Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:10.779Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.029Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.029Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.029Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.042Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.042Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.042Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.295Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.296Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.296Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.318Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.318Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.318Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.324Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.324Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.325Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.351Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.351Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.351Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.393Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.393Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.393Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.401Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.403Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.403Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.414Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.414Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.416Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:11.455Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.455Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.456Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.473Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.473Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.473Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.482Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.483Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.483Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.510Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.510Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.510Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.516Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.516Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.516Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.528Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.528Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.529Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:11.538Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:11.538Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:11.538Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:11.835Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.861Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.865Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.879Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.905Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.919Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:11.934Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.936Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:11.950Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:12.005Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:12.027Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:12.040Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:12.047Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=2
+2026-12-09T10:22:12.077Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:12.090Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:12.109Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:12.112Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=1
+2026-12-09T10:22:12.113Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:12.124Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:12.137Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:12.155Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:12.168Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:22.171Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.214Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.238Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.253Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.315Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:23.322Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.335Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.346Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.368Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.381Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:23.394Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.426Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:23.442Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.457Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.462Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.478Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.505Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.522Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.526Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.529Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.550Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:23.553Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:23.562Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.565Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.589Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.634Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=28
+2026-12-09T10:22:33.647Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.647Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.647Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.666Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.689Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.708Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.776Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:33.803Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.123Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.126Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=3
+2026-12-09T10:22:34.140Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=105
+2026-12-09T10:22:34.169Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.196Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.211Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.233Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.257Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.271Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.283Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.294Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.305Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.316Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.327Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.338Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.351Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.366Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.377Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.389Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.400Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.412Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.423Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.434Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.445Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.457Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.470Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.481Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.492Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.503Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.517Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.531Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.544Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.557Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.570Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:34.582Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.593Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.605Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.617Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.617Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.640Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.644Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=2
+2026-12-09T10:22:34.667Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.688Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.699Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:34.739Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.762Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.775Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:34.806Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.818Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:34.836Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:34.856Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.868Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.885Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.892Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.895Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.895Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.912Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.929Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.954Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:34.980Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:34.993Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.021Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.058Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.092Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.092Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.113Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.129Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.130Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.147Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.170Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.194Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:35.208Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.216Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.231Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=3
+2026-12-09T10:22:35.232Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.264Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.294Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.310Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.322Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.342Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.401Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.425Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:35.442Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.447Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=3
+2026-12-09T10:22:35.461Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.475Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.498Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.511Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.533Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.569Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.577Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:35.601Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.605Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.620Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.633Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.646Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.649Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.651Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.678Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.684Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.688Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=2
+2026-12-09T10:22:35.701Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.721Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.744Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.758Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.771Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.785Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:35.822Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.836Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.861Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.886Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.899Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.912Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.936Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.941Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.949Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=3
+2026-12-09T10:22:35.957Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.957Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:35.985Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.011Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.023Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.036Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.040Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.042Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.053Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.067Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.083Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.105Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.107Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.121Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.123Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.125Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=1
+2026-12-09T10:22:36.131Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.131Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.133Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.140Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.145Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.160Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.174Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=0
+2026-12-09T10:22:36.188Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.192Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=2
+2026-12-09T10:22:36.193Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.446Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:36.458Z  INFO 9082 --- [utiltools-api] [ol-232-thread-1] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:36.458Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:36.551Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.jobs.BatchJobControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:36.637Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.jobs.BatchJobControllerTest        : Starting BatchJobControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:36.637Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.jobs.BatchJobControllerTest        : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:37.276Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:37.276Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:37.277Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:37.281Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.jobs.BatchJobControllerTest        : Started BatchJobControllerTest in 0.721 seconds (process running for 165.374)
+2026-12-09T10:22:37.348Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:37.348Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:37.349Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:37.361Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=1
+2026-12-09T10:22:37.419Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:37.419Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:37.419Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:37.430Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=true, forced=0, failed=0
+2026-12-09T10:22:37.541Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.jobs.BatchHashJobService   : batch-hash drain: terminated=false, forced=0, failed=1
+2026-12-09T10:22:37.965Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.datetime.DateTimeControllerTest]: DateTimeControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:37.991Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.datetime.DateTimeControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:38.009Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.datetime.DateTimeControllerTest    : Starting DateTimeControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:38.009Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.datetime.DateTimeControllerTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:38.312Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:38.312Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:38.312Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:38.317Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:38.320Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.datetime.DateTimeControllerTest    : Started DateTimeControllerTest in 0.327 seconds (process running for 166.413)
+2026-12-09T10:22:38.825Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.resilience.FingerprintResetControllerTest]: FingerprintResetControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:38.881Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.resilience.FingerprintResetControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:38.924Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.r.FingerprintResetControllerTest   : Starting FingerprintResetControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:38.924Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.r.FingerprintResetControllerTest   : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:39.177Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.177Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.177Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.180Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:39.181Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.r.FingerprintResetControllerTest   : Started FingerprintResetControllerTest in 0.295 seconds (process running for 167.274)
+2026-12-09T10:22:39.360Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.360Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.360Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.370Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.370Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.370Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.387Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.387Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.387Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.411Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.411Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.411Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.438Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.438Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.439Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:39.461Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.461Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.462Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:39.479Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.resilience.FingerprintResilienceControllerTest]: FingerprintResilienceControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:39.490Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.resilience.FingerprintResilienceControllerTest
+2026-12-09T10:22:39.527Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.resilience.ResilienceControllerTest]: ResilienceControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:39.533Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.resilience.ResilienceControllerTest
+2026-12-09T10:22:39.647Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.647Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.648Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:39.683Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.683Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.683Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.706Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.706Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.706Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.730Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:39.731Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:39.731Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:39.790Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.boot.context.properties.ConfigurationPropertiesBindException: Error creating bean with name 'utiltools.resilience-com.example.utiltools.resilience.ResilienceProperties': Could not bind properties to 'ResilienceProperties' : prefix=utiltools.resilience, ignoreInvalidFields=false, ignoreUnknownFields=true
+2026-12-09T10:22:40.353Z  WARN 9082 --- [utiltools-api] [           main] c.e.u.audit.service.AuditReplayService   : replay lease heartbeat could not be scheduled for 6487b117-7fa4-4af3-bb70-fb9826434e5f: replay lease heartbeat failed: scheduler unavailable
+2026-12-09T10:22:40.470Z  WARN 9082 --- [utiltools-api] [           main] c.e.u.audit.service.AuditReplayService   : replay lease renewal failed for 994cc70e-e2b6-4a07-a18e-3b626f7f6202: replay lease renewal failed: journal unavailable
+2026-12-09T10:22:40.500Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.audit.AuditJournalOperationFilterTest]: AuditJournalOperationFilterTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:40.524Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.audit.AuditJournalOperationFilterTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:40.542Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Starting AuditJournalOperationFilterTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:40.542Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:40.822Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:40.823Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:40.823Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:40.857Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:40.860Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Started AuditJournalOperationFilterTest in 0.332 seconds (process running for 168.953)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:40.932Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Starting AuditJournalOperationFilterTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:40.933Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:41.176Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:41.176Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:41.178Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:41.182Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:41.182Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Started AuditJournalOperationFilterTest in 0.282 seconds (process running for 169.275)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:41.215Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Starting AuditJournalOperationFilterTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:41.215Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:41.468Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:41.470Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:41.471Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:41.478Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:41.479Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Started AuditJournalOperationFilterTest in 0.282 seconds (process running for 169.572)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:41.521Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Starting AuditJournalOperationFilterTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:41.521Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:41.724Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:41.725Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:41.725Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:41.730Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:41.733Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.a.AuditJournalOperationFilterTest  : Started AuditJournalOperationFilterTest in 0.232 seconds (process running for 169.825)
+2026-12-09T10:22:41.908Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.audit.AuditControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:41.937Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:41.937Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:42.236Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:42.236Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:42.236Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:42.240Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:42.241Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.33 seconds (process running for 170.334)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:42.347Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:42.347Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:42.587Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:42.587Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:42.588Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:42.592Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:42.593Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.268 seconds (process running for 170.685)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:42.678Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:42.678Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:42.889Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:42.889Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:42.889Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:42.893Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:42.894Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.235 seconds (process running for 170.986)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:42.930Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:42.930Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:43.145Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:43.145Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:43.146Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:43.149Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:43.150Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.234 seconds (process running for 171.243)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:43.253Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:43.253Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:43.466Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:43.466Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:43.467Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:43.472Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:43.473Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.238 seconds (process running for 171.566)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:43.508Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:43.508Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:43.766Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:43.767Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:43.767Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:43.771Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:43.773Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.285 seconds (process running for 171.865)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:43.916Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:43.917Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:44.138Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:44.138Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:44.138Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:44.142Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:44.144Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.258 seconds (process running for 172.237)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:44.224Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Starting AuditControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:44.224Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:44.442Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:44.442Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:44.442Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:44.445Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:44.446Z  INFO 9082 --- [utiltools-api] [           main] c.e.utiltools.audit.AuditControllerTest  : Started AuditControllerTest in 0.248 seconds (process running for 172.539)
+2026-12-09T10:22:44.519Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.audit.AuditQuarantineStatusTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:44.534Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Starting AuditQuarantineStatusTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:44.534Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:44.732Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:44.732Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:44.733Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:44.736Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:44.737Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Started AuditQuarantineStatusTest in 0.216 seconds (process running for 172.83)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:44.763Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Starting AuditQuarantineStatusTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:44.763Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:44.992Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:44.992Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:44.993Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:44.996Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:44.997Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Started AuditQuarantineStatusTest in 0.246 seconds (process running for 173.09)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:45.030Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Starting AuditQuarantineStatusTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:45.030Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:45.330Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:45.330Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:45.330Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:45.334Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:45.334Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Started AuditQuarantineStatusTest in 0.32 seconds (process running for 173.427)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:45.362Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Starting AuditQuarantineStatusTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:45.362Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:45.590Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:45.590Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:45.591Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:45.594Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:45.596Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Started AuditQuarantineStatusTest in 0.252 seconds (process running for 173.689)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:45.632Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Starting AuditQuarantineStatusTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:45.632Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:45.828Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:45.828Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:45.829Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:45.832Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:45.833Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Started AuditQuarantineStatusTest in 0.22 seconds (process running for 173.926)
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:45.866Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Starting AuditQuarantineStatusTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:45.866Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:46.064Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:46.064Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:46.065Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:46.068Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:46.070Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.audit.AuditQuarantineStatusTest    : Started AuditQuarantineStatusTest in 0.227 seconds (process running for 174.162)
+2026-12-09T10:22:46.095Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:46.095Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:46.095Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.110Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.110Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.110Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.119Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.119Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.119Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.179Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.179Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.179Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.241Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.242Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.242Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.304Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.304Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.304Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.310Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.310Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.310Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.316Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.316Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.316Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.328Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.328Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.328Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.389Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.389Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.389Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.399Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.399Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.399Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.404Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.404Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.404Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:51.513Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:51.513Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:51.513Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.129Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.129Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.129Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.145Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.145Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.145Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.154Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.154Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.154Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.162Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.162Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.162Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.225Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.226Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.226Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.241Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.241Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.242Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:52.251Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.251Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.252Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:52.273Z  WARN 9082 --- [utiltools-api] [           main] c.e.u.bulkhead.RequestBulkheadFilter     : async completion raced bulkhead listener registration, releasing permit: java.lang.IllegalStateException: async cycle already completed
+2026-12-09T10:22:52.587Z  WARN 9082 --- [utiltools-api] [           main] c.e.u.bulkhead.RequestBulkheadFilter     : request bulkhead failed, failing open: java.lang.IllegalStateException: selector exploded
+2026-12-09T10:22:52.600Z  WARN 9082 --- [utiltools-api] [           main] c.e.u.bulkhead.RequestBulkheadFilter     : request bulkhead failed, failing open: java.lang.IllegalStateException: remote address unavailable
+2026-12-09T10:22:52.604Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.604Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.604Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:22:52.660Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:52.660Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:52.660Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:52.738Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.bulkhead.BulkheadConfigTest        : Starting BulkheadConfigTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:52.738Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.bulkhead.BulkheadConfigTest        : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:53.539Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.bulkhead.BulkheadConfigTest        : Started BulkheadConfigTest in 0.829 seconds (process running for 181.632)
+2026-12-09T10:22:53.582Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.boot.context.properties.ConfigurationPropertiesBindException: Error creating bean with name 'utiltools.bulkhead-com.example.utiltools.bulkhead.BulkheadProperties': Could not bind properties to 'BulkheadProperties' : prefix=utiltools.bulkhead, ignoreInvalidFields=false, ignoreUnknownFields=true
+2026-12-09T10:22:53.589Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.boot.context.properties.ConfigurationPropertiesBindException: Error creating bean with name 'utiltools.bulkhead-com.example.utiltools.bulkhead.BulkheadProperties': Could not bind properties to 'BulkheadProperties' : prefix=utiltools.bulkhead, ignoreInvalidFields=false, ignoreUnknownFields=true
+2026-12-09T10:22:53.602Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.boot.context.properties.ConfigurationPropertiesBindException: Error creating bean with name 'utiltools.bulkhead-com.example.utiltools.bulkhead.BulkheadProperties': Could not bind properties to 'BulkheadProperties' : prefix=utiltools.bulkhead, ignoreInvalidFields=false, ignoreUnknownFields=true
+2026-12-09T10:22:56.204Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.UtiltoolsApiApplicationTests]: UtiltoolsApiApplicationTests does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:56.217Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.UtiltoolsApiApplicationTests
+2026-12-09T10:22:56.230Z  INFO 9082 --- [utiltools-api] [           main] t.c.s.AnnotationConfigContextLoaderUtils : Could not detect default configuration classes for test class [com.example.utiltools.crypto.CryptoControllerTest]: CryptoControllerTest does not declare any static, non-private, non-final, nested classes annotated with @Configuration.
+2026-12-09T10:22:56.251Z  INFO 9082 --- [utiltools-api] [           main] .b.t.c.SpringBootTestContextBootstrapper : Found @SpringBootConfiguration com.example.utiltools.UtiltoolsApiApplication for test class com.example.utiltools.crypto.CryptoControllerTest
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:22:56.266Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.crypto.CryptoControllerTest        : Starting CryptoControllerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:22:56.266Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.crypto.CryptoControllerTest        : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:22:56.472Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:22:56.472Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:22:56.473Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:22:56.476Z  INFO 9082 --- [utiltools-api] [           main] o.s.s.config.TaskSchedulerRouter         : No TaskScheduler/ScheduledExecutorService bean found for scheduled processing
+2026-12-09T10:22:56.478Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.crypto.CryptoControllerTest        : Started CryptoControllerTest in 0.224 seconds (process running for 184.57)
+2026-12-09T10:23:00.039Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.039Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.040Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.051Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.051Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.051Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.051Z  WARN 9082 --- [utiltools-api] [           main] c.e.utiltools.ratelimit.RateLimitFilter  : rate limiter failed, failing open: java.lang.IllegalStateException: boom
+2026-12-09T10:23:00.055Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.055Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.055Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.055Z  WARN 9082 --- [utiltools-api] [           main] c.e.utiltools.ratelimit.RateLimitFilter  : rate limiter failed, failing open: java.lang.IllegalStateException: boom
+2026-12-09T10:23:00.064Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.064Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.064Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.069Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.069Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.069Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.076Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.076Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.076Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.089Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.089Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.089Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.098Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.098Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.098Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.127Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.127Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.127Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.135Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.135Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.135Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.141Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.142Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.142Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.142Z  WARN 9082 --- [utiltools-api] [           main] c.e.u.r.RateLimitStatusController        : rate limit status failed, failing open: java.lang.IllegalStateException: bucket store unavailable
+2026-12-09T10:23:00.146Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.146Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.146Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.152Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.152Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.152Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.158Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.158Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.158Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.165Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.165Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.165Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.172Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.172Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.173Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:23:00.179Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.179Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.179Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.185Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.186Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.186Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.191Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.191Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.191Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.197Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.197Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.197Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.202Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.202Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.202Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.209Z  INFO 9082 --- [utiltools-api] [           main] o.s.mock.web.MockServletContext          : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.209Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.209Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 0 ms
+2026-12-09T10:23:00.458Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.boot.context.properties.ConfigurationPropertiesBindException: Error creating bean with name 'utiltools.ratelimit.costs-com.example.utiltools.ratelimit.RateLimitCostProperties': Could not bind properties to 'RateLimitCostProperties' : prefix=utiltools.ratelimit.costs, ignoreInvalidFields=false, ignoreUnknownFields=true
+2026-12-09T10:23:00.468Z  WARN 9082 --- [utiltools-api] [           main] s.c.a.AnnotationConfigApplicationContext : Exception encountered during context initialization - cancelling refresh attempt: org.springframework.boot.context.properties.ConfigurationPropertiesBindException: Error creating bean with name 'utiltools.ratelimit.costs-com.example.utiltools.ratelimit.RateLimitCostProperties': Could not bind properties to 'RateLimitCostProperties' : prefix=utiltools.ratelimit.costs, ignoreInvalidFields=false, ignoreUnknownFields=true
+
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v3.4.2)
+
+2026-12-09T10:23:00.546Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.common.GlobalExceptionHandlerTest  : Starting GlobalExceptionHandlerTest using Java 21.0.12.1 with PID 9082 (started by root in /home/crypto/aiteam/workspace/utiltools_api)
+2026-12-09T10:23:00.547Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.common.GlobalExceptionHandlerTest  : No active profile set, falling back to 1 default profile: "default"
+2026-12-09T10:23:00.746Z  INFO 9082 --- [utiltools-api] [           main] o.s.b.t.m.w.SpringBootMockServletContext : Initializing Spring TestDispatcherServlet ''
+2026-12-09T10:23:00.746Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Initializing Servlet ''
+2026-12-09T10:23:00.747Z  INFO 9082 --- [utiltools-api] [           main] o.s.t.web.servlet.TestDispatcherServlet  : Completed initialization in 1 ms
+2026-12-09T10:23:00.750Z  INFO 9082 --- [utiltools-api] [           main] c.e.u.common.GlobalExceptionHandlerTest  : Started GlobalExceptionHandlerTest in 0.239 seconds (process running for 188.843)

@@ -128,6 +128,34 @@ class AuditJournalReaperTest {
     }
 
     @Test
+    @DisplayName("a SUSPENDED claim is invisible to the reaper: one pass leaves it untouched with no tombstone")
+    void suspendedClaimIsNeverReaped() throws Exception {
+        AuditEntry succeeded = succeeded("req-00000002");
+        journal.claimReplay(succeeded.id());
+        journal.suspendReplay(succeeded.id(), "operator pause");
+
+        int exhaustionBefore = replayLeaseExhaustionCount(succeeded.id());
+        assertThat(journal.reap()).isZero();
+
+        AuditEntry after = journal.find(succeeded.id()).orElseThrow();
+        assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(after.replay().state()).isEqualTo(ReplayState.SUSPENDED);
+        assertThat(replayLeaseExhaustionCount(succeeded.id())).isEqualTo(exhaustionBefore);
+        assertThat(journal.reapLog(10)).isEmpty();
+    }
+
+    private int replayLeaseExhaustionCount(String id) throws Exception {
+        java.lang.reflect.Field entriesField = AuditJournalService.class.getDeclaredField("entries");
+        entriesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> entries = (Map<String, Object>) entriesField.get(journal);
+        Object record = entries.get(id);
+        java.lang.reflect.Field countField = record.getClass().getDeclaredField("replayLeaseExhaustionCount");
+        countField.setAccessible(true);
+        return (Integer) countField.get(record);
+    }
+
+    @Test
     @DisplayName("a non-replayable terminal entry from byte overflow is reclaimed")
     void reapsOversizeNonReplayableEntry() {
         AuditJournalService bounded = new AuditJournalService(new ObjectMapper(), MAX_ENTRIES, 20,

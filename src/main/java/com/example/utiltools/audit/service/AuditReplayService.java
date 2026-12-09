@@ -258,6 +258,39 @@ public class AuditReplayService {
     }
 
     /**
+     * Operator-initiated suspension of a live replay claim (REQ-04): one-line delegate to
+     * {@link AuditedOperations#suspendReplay}, which journals one
+     * {@code AUDIT_REPLAY_SUSPEND} row (PENDING → SUCCEEDED/FAILED) around the locked
+     * transition that {@link AuditJournalService#suspendReplay} owns. No pre-{@code find}
+     * 404 shortcut: the journal raises {@link com.example.utiltools.common.AuditEntryNotFoundException}
+     * inside the locked mutation.
+     *
+     * @param id     the entry id
+     * @param reason optional operator reason (≤ 200 chars, stored verbatim or bounded)
+     * @return the entry, now with replay state {@code SUSPENDED}
+     */
+    public AuditEntry suspend(String id, String reason) {
+        return auditedOperations.suspendReplay(id, reason);
+    }
+
+    /**
+     * Operator-initiated resume of a suspended replay claim (REQ-05): one-line delegate to
+     * {@link AuditedOperations#resumeReplay}, which journals one
+     * {@code AUDIT_REPLAY_RESUME} row (PENDING → SUCCEEDED/FAILED) around the locked
+     * transition that {@link AuditJournalService#resumeReplay} owns, re-admitting the claim
+     * under a fresh {@code claimId}. No pre-{@code find} 404 shortcut: the journal raises
+     * {@link com.example.utiltools.common.AuditEntryNotFoundException} inside the locked
+     * mutation.
+     *
+     * @param id      the entry id
+     * @param reason  optional operator reason
+     * @return the entry, now back at replay state {@code IN_PROGRESS}
+     */
+    public AuditEntry resume(String id, String reason) {
+        return auditedOperations.resumeReplay(id, reason);
+    }
+
+    /**
      * Operator-fenced exit from replay-lease quarantine (REQ-02): a single delegate to {@link
      * AuditJournalService#resetReplayQuarantine}, which owns the lock, the fence and the guard
      * chain.
@@ -291,8 +324,8 @@ public class AuditReplayService {
 
     /**
      * Classifies a rejected claim without parsing the conflict message, in the documented
-     * precedence order: evicted, live claim, bounded-retry backoff pending, not SUCCEEDED,
-     * non-deterministic, not replayable, anything else.
+     * precedence order: evicted, live claim, suspended claim, bounded-retry backoff pending,
+     * not SUCCEEDED, non-deterministic, not replayable, anything else.
      */
     private EntryAttempt skipped(String id, ReplayConflictException conflict) {
         String detail = boundedDetail(conflict.getMessage());
@@ -307,6 +340,9 @@ public class AuditReplayService {
         if (replay != null && replay.state() == ReplayState.IN_PROGRESS) {
             // A live lease is left exactly as it is: the sweep never touches another caller's claim.
             skipReason = "LIVE_CLAIM";
+        } else if (replay != null && replay.state() == ReplayState.SUSPENDED) {
+            // A suspended claim is not eligible for sweep replay until an operator resumes it.
+            skipReason = "SUSPENDED_CLAIM";
         } else if (replay != null && replay.nextRetryAt() != null
                 && entry.state() == JournalState.SUCCEEDED) {
             // A rolled-back claim waits for its bounded retry: the schedule is read structurally
