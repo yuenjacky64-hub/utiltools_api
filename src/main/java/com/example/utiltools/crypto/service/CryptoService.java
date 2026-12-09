@@ -4,6 +4,8 @@ import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
+import com.example.utiltools.crypto.dto.Base85Request;
+import com.example.utiltools.crypto.dto.Base85Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.ChecksumRequest;
@@ -100,14 +102,33 @@ public class CryptoService {
     // into an encode/decode allocation.
     private static final int CRYPTO_MAX_CONTENT_LENGTH = 8192;
     private static final int BASE58_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
+    private static final char[] BASE85_ALPHABET =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~".toCharArray(); // 85 chars
+    private static final int BASE85_RADIX = 85;
+    private static final int BASE85_GROUP_BYTES = 4;
+    private static final int BASE85_GROUP_CHARS = 5;
+    /**
+     * Decode padding digit mandated by the contract. It is the literal character {@code 'u'} = alphabet
+     * index {@value #BASE85_PAD_VALUE}, which is <em>not</em> the alphabet maximum ({@code '~'} = 84), so the
+     * padding leaves a signed residual that the decode rounding step in {@link #readBase85Group} removes.
+     */
+    private static final char BASE85_PAD_DIGIT = 'u';
+    /** Alphabet index of {@link #BASE85_PAD_DIGIT}; part of the documented remainder arithmetic. */
+    private static final int BASE85_PAD_VALUE = 56;
+    private static final int BASE85_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int HEX_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int CHECKSUM_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int[] BASE58_INDEX = new int[128];
+    private static final int[] BASE85_INDEX = new int[128];
 
     static {
         Arrays.fill(BASE58_INDEX, -1);
         for (int i = 0; i < BASE58_RADIX; i++) {
             BASE58_INDEX[BASE58_ALPHABET[i]] = i;
+        }
+        Arrays.fill(BASE85_INDEX, -1);
+        for (int i = 0; i < BASE85_RADIX; i++) {
+            BASE85_INDEX[BASE85_ALPHABET[i]] = i;
         }
     }
 
@@ -930,6 +951,180 @@ public class CryptoService {
             throw new IllegalArgumentException("content contains a non-hexadecimal character: " + ch);
         }
         return value;
+    }
+
+    /**
+     * RFC 1924 Base85 codec over the 85-character alphabet
+     * {@code 0-9A-Za-z!#$%&()*+-;<=>?@^_`{|}~}. {@code ENCODE} consumes the UTF-8 bytes four at a time as a
+     * big-endian group and emits five digits per full group; a final partial group of {@code k} bytes
+     * ({@code k} in 1..3) is zero-padded on the right, and only its first {@code k + 1} digits are emitted, so
+     * the output length is exactly {@code ceil(5 * n / 4)} characters for {@code n} bytes and {@code ""} for
+     * empty input. {@code DECODE} pads a 2/3/4-character final group with {@value #BASE85_PAD_DIGIT}
+     * (alphabet index {@value #BASE85_PAD_VALUE}) and then rounds the reconstructed group to the nearest
+     * multiple of {@code 256^r} ({@code r} = dropped bytes) before keeping its first {@code m - 1} bytes.
+     * The padding digit alone is <em>not</em> exact: {@code 'u'} is index 56 rather than the alphabet maximum
+     * 84, so the residual it leaves is signed ({@code e} in {@code (pad - 85^r, pad]}) and can borrow into a
+     * retained byte; the rounding step is what makes {@code decode(encode(x)) == x} hold on every partial
+     * group, because {@code |e| < 256^r / 2} for every {@code r} in 1..3.
+     *
+     * <p>Off-alphabet characters ({@code ch >= 128} included) and a {@code len % 5 == 1} input are rejected
+     * before any arithmetic, and decoded bytes must be well-formed UTF-8 ({@link CharsetDecoder} with
+     * {@code CodingErrorAction.REPORT}, exactly as {@code decodeBase58}). Input is capped at
+     * {@value #BASE85_MAX_CONTENT_LENGTH} characters by this guard as well as by {@code @Size(max = 8192)} on
+     * the DTO, so a direct (non-HTTP) caller cannot push unbounded content into the encoder.
+     *
+     * <p>Documented limits, inherited from the base58 posture: the invariant {@code decode(encode(x)) == x}
+     * holds for valid UTF-8 text. Content whose UTF-16 form carries an unpaired surrogate is not rejected —
+     * {@link String#getBytes(java.nio.charset.Charset)} substitutes {@code '?'} (0x3F), so such input
+     * round-trips lossily. Unlike {@code base58}, an empty {@code content} is accepted at the service level
+     * because the codec's zero-length semantics ("" ⇄ "") must be reachable, while trim-based
+     * {@code @NotBlank} still rejects it over HTTP; content made only of NUL characters is likewise
+     * unreachable over HTTP but accepted here.
+     *
+     * <p>This method is a pure function of {@code (action, content)} — no clock, no randomness, no
+     * locale-sensitive formatting — which is precisely what makes a {@code CRYPTO_BASE85} journal entry
+     * replayable.
+     */
+    public Base85Response base85(Base85Request request) {
+        if (request == null || request.action() == null || request.action().isBlank()) {
+            throw new IllegalArgumentException("action must not be blank");
+        }
+        if (request.content() == null || (request.content().isBlank() && !request.content().isEmpty())) {
+            throw new IllegalArgumentException("content must not be blank");
+        }
+        if (request.content().length() > BASE85_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + BASE85_MAX_CONTENT_LENGTH + " characters");
+        }
+        return switch (request.action().trim().toUpperCase(Locale.ROOT)) {
+            case "ENCODE" -> new Base85Response("ENCODE",
+                    encodeBase85(request.content().getBytes(StandardCharsets.UTF_8)));
+            case "DECODE" -> new Base85Response("DECODE", decodeBase85(request.content()));
+            default -> throw new IllegalArgumentException(
+                    "action must be ENCODE or DECODE, got: " + request.action());
+        };
+    }
+
+    /**
+     * RFC 1924 encoder: five big-endian base-85 digits per 4-byte group, with a zero-padded final partial
+     * group emitting only {@code k + 1} digits so the total is {@code ceil(5 * n / 4)} characters.
+     */
+    private static String encodeBase85(byte[] bytes) {
+        StringBuilder encoded = new StringBuilder(
+                (bytes.length / BASE85_GROUP_BYTES) * BASE85_GROUP_CHARS + BASE85_GROUP_CHARS);
+        int offset = 0;
+        while (offset + BASE85_GROUP_BYTES <= bytes.length) {
+            appendBase85Group(encoded, base85GroupValue(bytes, offset), BASE85_GROUP_CHARS);
+            offset += BASE85_GROUP_BYTES;
+        }
+        int remaining = bytes.length - offset;
+        if (remaining > 0) {
+            int value = 0;
+            for (int i = 0; i < BASE85_GROUP_BYTES; i++) {
+                value = (value << 8) | (i < remaining ? (bytes[offset + i] & 0xFF) : 0);
+            }
+            appendBase85Group(encoded, value, remaining + 1);
+        }
+        return encoded.toString();
+    }
+
+    /** Big-endian 32-bit value of the four bytes starting at {@code offset}. */
+    private static int base85GroupValue(byte[] bytes, int offset) {
+        return ((bytes[offset] & 0xFF) << 24)
+                | ((bytes[offset + 1] & 0xFF) << 16)
+                | ((bytes[offset + 2] & 0xFF) << 8)
+                | (bytes[offset + 3] & 0xFF);
+    }
+
+    /** Appends the {@code digits} most significant base-85 digits of an unsigned 32-bit {@code value}. */
+    private static void appendBase85Group(StringBuilder encoded, int value, int digits) {
+        char[] group = new char[BASE85_GROUP_CHARS];
+        long remainder = Integer.toUnsignedLong(value);
+        for (int i = BASE85_GROUP_CHARS - 1; i >= 0; i--) {
+            group[i] = BASE85_ALPHABET[(int) (remainder % BASE85_RADIX)];
+            remainder /= BASE85_RADIX;
+        }
+        encoded.append(group, 0, digits);
+    }
+
+    /**
+     * Strict RFC 1924 decoder: the alphabet is gated character by character first (no trimming, no case
+     * folding — the alphabet is case-sensitive), {@code len % 5 == 1} is rejected as unrepresentable, a
+     * 2/3/4-character final group is padded with {@value #BASE85_PAD_DIGIT}, round-to-nearest-{@code 256^r}
+     * corrected and reduced to its leading bytes, and the accumulated bytes must be well-formed UTF-8.
+     */
+    private static String decodeBase85(String content) {
+        for (int i = 0; i < content.length(); i++) {
+            char ch = content.charAt(i);
+            if (ch >= 128 || BASE85_INDEX[ch] < 0) {
+                throw new IllegalArgumentException(
+                        "content contains a character outside the RFC 1924 Base85 alphabet: " + ch);
+            }
+        }
+        int length = content.length();
+        int remainderChars = length % BASE85_GROUP_CHARS;
+        if (remainderChars == 1) {
+            throw new IllegalArgumentException(
+                    "content is not a valid RFC 1924 Base85 length: a final group of 1 character cannot be "
+                            + "produced by the encoder, got: " + length + " characters");
+        }
+        byte[] decoded = new byte[(length / BASE85_GROUP_CHARS) * BASE85_GROUP_BYTES
+                + (remainderChars == 0 ? 0 : remainderChars - 1)];
+        int written = 0;
+        int offset = 0;
+        while (offset + BASE85_GROUP_CHARS <= length) {
+            writeBase85Group(decoded, written, readBase85Group(content, offset, BASE85_GROUP_CHARS),
+                    BASE85_GROUP_BYTES);
+            written += BASE85_GROUP_BYTES;
+            offset += BASE85_GROUP_CHARS;
+        }
+        if (remainderChars > 0) {
+            writeBase85Group(decoded, written, readBase85Group(content, offset, remainderChars),
+                    remainderChars - 1);
+        }
+
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return decoder.decode(ByteBuffer.wrap(decoded)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(
+                    "content decodes to bytes that are not valid UTF-8: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Value of one group: the {@code digits} present characters then {@value #BASE85_PAD_DIGIT} for the
+     * remainder, folded most-significant first.
+     *
+     * <p>Because {@code 'u'} is alphabet index {@value #BASE85_PAD_VALUE} rather than the maximum 84, the
+     * padding contributes a signed residual to the reconstructed group. A partial group therefore rounds to
+     * the nearest multiple of {@code 256^r} for {@code r = 4 - (digits - 1)} dropped bytes, which recovers
+     * the encoder's zero-padded group exactly. The result is masked to 32 bits so that a group only
+     * non-canonical input can reach (above {@code 2^32}) stays a total, deterministic transform instead of
+     * overflowing a narrowing conversion. {@code long} is required throughout: {@code 85^5 - 1} exceeds
+     * {@code Integer.MAX_VALUE}.
+     */
+    private static long readBase85Group(String content, int offset, int digits) {
+        long value = 0;
+        for (int i = 0; i < BASE85_GROUP_CHARS; i++) {
+            int digit = i < digits ? BASE85_INDEX[content.charAt(offset + i)] : BASE85_PAD_VALUE;
+            value = value * BASE85_RADIX + digit;
+        }
+        int droppedBytes = BASE85_GROUP_BYTES - (digits - 1); // 0 for a full 5-character group
+        if (droppedBytes > 0) {
+            long half = 1L << (8 * droppedBytes - 1);
+            value = ((value + half) >>> (8 * droppedBytes)) << (8 * droppedBytes); // nearest 256^r
+        }
+        return value & 0xFFFF_FFFFL;
+    }
+
+    /** Writes the {@code count} most significant bytes of the big-endian 32-bit {@code value}. */
+    private static void writeBase85Group(byte[] decoded, int offset, long value, int count) {
+        for (int i = 0; i < count; i++) {
+            decoded[offset + i] = (byte) (value >>> (8 * (BASE85_GROUP_BYTES - 1 - i)));
+        }
     }
 
     /**
