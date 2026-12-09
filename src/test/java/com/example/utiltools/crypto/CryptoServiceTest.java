@@ -2444,16 +2444,19 @@ class CryptoServiceTest {
     @Test
     @DisplayName("shouldRejectUnknownRandomEncodingCaseInsensitively")
     void shouldRejectUnknownRandomEncodingCaseInsensitively() {
-        for (String encoding : List.of("BASE32", "BASE58", "RAW", "HEX64", " hex ")) {
+        for (String encoding : List.of("BASE32", "BASE58", "RAW", "HEX64", "UUID")) {
             assertThatThrownBy(() -> cryptoService.random(16, encoding))
                     .as("encoding %s", encoding)
                     .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("encoding must be one of HEX, BASE64, BASE64URL");
+                    .hasMessageContaining("Unsupported random encoding: expected HEX, BASE64 or BASE64URL");
         }
         // the published tokens themselves are accepted case-insensitively and echoed canonically
         assertThat(cryptoService.random(16, "hex").encoding()).isEqualTo("HEX");
         assertThat(cryptoService.random(16, "base64").encoding()).isEqualTo("BASE64");
         assertThat(cryptoService.random(16, "Base64Url").encoding()).isEqualTo("BASE64URL");
+        // surrounding whitespace is trimmed before normalisation (plan 4.2 order 2)
+        assertThat(cryptoService.random(16, " hex ").encoding()).isEqualTo("HEX");
+        assertThat(cryptoService.random(16, "  ").encoding()).isEqualTo("HEX");
     }
 
     @Test

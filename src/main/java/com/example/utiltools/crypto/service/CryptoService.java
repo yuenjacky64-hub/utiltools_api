@@ -1358,10 +1358,10 @@ public class CryptoService {
         }
         String resolvedEncoding = encoding == null || encoding.isBlank()
                 ? RANDOM_DEFAULT_ENCODING
-                : encoding.toUpperCase(Locale.ROOT);
+                : encoding.trim().toUpperCase(Locale.ROOT);
         if (!RANDOM_ENCODINGS.contains(resolvedEncoding)) {
             throw new IllegalArgumentException(
-                    "encoding must be one of HEX, BASE64, BASE64URL");
+                    "Unsupported random encoding: expected HEX, BASE64 or BASE64URL");
         }
         byte[] bytes = new byte[length];
         RANDOM_SOURCE.nextBytes(bytes);

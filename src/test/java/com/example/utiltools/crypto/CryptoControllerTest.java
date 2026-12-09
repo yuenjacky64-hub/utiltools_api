@@ -2752,7 +2752,7 @@ class CryptoControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
                 .andExpect(jsonPath("$.message")
-                        .value(org.hamcrest.Matchers.containsString("encoding must be one of HEX, BASE64, BASE64URL")));
+                        .value(org.hamcrest.Matchers.containsString("Unsupported random encoding: expected HEX, BASE64 or BASE64URL")));
     }
 
     @Test
