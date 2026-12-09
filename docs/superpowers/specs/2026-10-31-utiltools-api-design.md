@@ -117,6 +117,10 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/bulkhead/status` → `BulkheadStatusResponse`, no journalled operation.
    - `GET /api/v1/utils/bulkhead/quarantine` → `BulkheadQuarantineListResponse`, no journalled operation.
    - `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` → `BulkheadQuarantineResetResponse`, no journalled operation.
+   - The inbound bulkhead filter rejects without a journalled operation and with the bounded codes
+     `BULKHEAD_FULL` (429, server at capacity) and `BULKHEAD_CLIENT_QUARANTINED` (429, the caller key is
+     quarantined for losing its bounded wait `threshold` times consecutively; `Retry-After` is the positive
+     integer `retryAfterSeconds` and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold`).
 
 9. **Maintenance Scheduling (`/api/v1/utils/maintenance`)**:
    - Scheduler passes, their per-pass reset guards and the scheduler clock.
@@ -710,14 +714,14 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
    - Request: none. Read-only; never mutates, admits or rejects anything.
    - Response `BulkheadQuarantineListResponse`: effective `threshold`/`cooldownMs`,
      aggregate `quarantinedClients`/`halfOpenClients`/`trackedClients`, a bounded
-     `clients` list (`quarantineId`, `state`, `consecutiveFailures`, `openedAt`,
+     `entries` list (`quarantineId`, `state`, `consecutiveFailures`, `openedAt`,
      `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded
      newest-first `transitions` log (`fromState`, `toState`, `trigger`,
      `quarantineId`, `consecutiveFailures`, `at`).
 5. `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset`
    - Request `BulkheadQuarantineResetRequest`: `{ "expectedState": "OPEN", "expectedConsecutiveFailures": 3 }`
-   - Response `BulkheadQuarantineResetResponse`: the reset entry (`quarantineId`, `state`,
-     `consecutiveFailures`, `cleared`, `operatorResetCount`).
+   - Response `BulkheadQuarantineResetResponse`: the reset entry (`quarantineId`,
+     `previousState`, `state` (`CLOSED`), `consecutiveFailures` (`0`), `operatorResetCount`, `at`).
    - 404 `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown `quarantineId`; 409
      `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` in
      `{STATE_MISMATCH, COUNT_MISMATCH, LIVE_PROBE}` when a fence refuses. Neither route
