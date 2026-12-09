@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1505%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1508%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1505 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1508 unit and integration tests)
 
 ---
 
@@ -244,7 +244,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/maintenance/resume` | The token-fenced release of the gate: requires the exact active `suspensionId`; a missing, blank, oversized or stale token, or a resume with no gate active, is `409` `PASS_SUSPENSION_CONFLICT` and leaves the gate and every pass row byte-identical; resume resets no circuit, cooldown, probe lease or counter, so a pass that was `OPEN` stays `OPEN` |
 | `GET` | `/api/v1/utils/resilience` | Inspect live circuit breaker state, failure/success counters, cooldown, probe claim, transitions, per-fingerprint state and fallback cache stats |
 | `POST` | `/api/v1/utils/resilience/probe` | Drive one guarded JSONPath probe in the HALF_OPEN window for the X-Client-Fingerprint breaker |
-| `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header or for a body that cannot be decoded as JSON, `400` `VALIDATION_ERROR` for a decoded body that fails validation, `409` `PASS_RESET_CONFLICT` for a stale failure count, a non-`OPEN` target, an unknown fingerprint or a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
+| `POST` | `/api/v1/utils/resilience/reset` | Operator reset of exactly one quarantined fingerprint: requires the `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) and a body with `expectedState` = `OPEN` plus the live `expectedConsecutiveFailures` (positive int); closes that fingerprint `OPEN` -> `CLOSED`, writes exactly one `OPERATOR_RESET` transition row and returns the post-reset snapshot (`state` `CLOSED`, `consecutiveFailures` `0`, `consecutiveSuccesses` `0`, `resetAt` / `probeLeaseExpiresAt` `null`, `probeInFlight` `false`, `transition`) with that row; `400` `BAD_REQUEST` for a missing, blank or malformed header or for a body that cannot be decoded as JSON, `400` `VALIDATION_ERROR` for a decoded body that fails validation, `409` `PASS_RESET_CONFLICT` with `details.reason` `COUNT_MISMATCH` for a stale failure count, `STATE_MISMATCH` for a non-`OPEN` target, `UNKNOWN_PASS` for an unknown fingerprint or `LIVE_PROBE` for a live `HALF_OPEN` probe lease (nothing is mutated); an operator action, so no `OperationType` journal entry is written |
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
 | `GET` | `/api/v1/utils/bulkhead/quarantine` | Read-only inspection of the per-client quarantine registry: the effective `threshold`/`cooldownMs`, the `quarantinedClients`/`halfOpenClients`/`trackedClients` aggregates, a bounded `entries` list keyed by opaque `quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded newest-first `transitions` log; reachable while the bulkhead is saturated |
@@ -4734,17 +4734,22 @@ counters, deadlines and the audit trail are unchanged, and no `OPERATOR_RESET` r
 | `details.reason` | Meaning |
 | :--- | :--- |
 | `UNKNOWN_PASS` | The breaker tracks no machine for that fingerprint; an operator cannot reset a fingerprint that never failed |
-| `NOT_OPEN` | The fingerprint is `CLOSED` or `HALF_OPEN` — it is not quarantined any more |
-| `FAILURE_COUNT_MISMATCH` | The fingerprint moved since the operator read its count (it failed again, or recovered) |
-| `PROBE_LEASE_LIVE` | A `HALF_OPEN` probe holds its lease; the reset cannot pre-empt it |
+| `STATE_MISMATCH` | The fingerprint is `CLOSED` or `HALF_OPEN` — it is not quarantined any more |
+| `COUNT_MISMATCH` | The fingerprint moved since the operator read its count (it failed again, or recovered) |
+| `LIVE_PROBE` | A `HALF_OPEN` probe holds its lease; the reset cannot pre-empt it |
 
 `details` also echoes the bounded `pass` (the normalised fingerprint, at most 40 characters),
-`actualState`, `actualConsecutiveFailures` and `expectedConsecutiveFailures`. The message is
+`actualState`, `actualConsecutiveFailures`, `expectedState` and `expectedConsecutiveFailures`.
+These four tokens are this route's own vocabulary: the maintenance-pass reset route keeps
+`UNKNOWN_PASS` / `NOT_OPEN` / `FAILURE_COUNT_MISMATCH` / `PROBE_LEASE_LIVE` unchanged, so a client
+that reads both routes should treat `NOT_OPEN` and `STATE_MISMATCH` as the same fence,
+`FAILURE_COUNT_MISMATCH` and `COUNT_MISMATCH` as the same fence and `PROBE_LEASE_LIVE` and
+`LIVE_PROBE` as the same fence. The message is
 clamped to 200 characters and is assembled only from the normalised `pass` (the caller-named
 fingerprint, bounded to 40 printable characters with control characters replaced),
 `CircuitState` enum names and integer counters: it never echoes the caller's request body or free
 text, and the fingerprint it does echo is the bounded, sanitised header value. Concurrent or
-retried resets are single-winner: the loser sees `NOT_OPEN` (or `FAILURE_COUNT_MISMATCH`) with no
+retried resets are single-winner: the loser sees `STATE_MISMATCH` (or `COUNT_MISMATCH`) with no
 extra audit row.
 
 **This is an operator action, not a utility operation.** Unlike `/api/v1/utils/json/query` and

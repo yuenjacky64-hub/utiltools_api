@@ -15,6 +15,7 @@ import com.example.utiltools.jobs.JobQueueFullException;
 import com.example.utiltools.jobs.JobQuotaExceededException;
 import com.example.utiltools.jobs.JobRetryConflictException;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
+import com.example.utiltools.resilience.FingerprintResetConflictException;
 import com.example.utiltools.resilience.PassResetConflictException;
 import com.example.utiltools.scheduling.PassSuspensionConflictException;
 import com.example.utiltools.text.exception.RegexTimeoutException;
@@ -171,6 +172,22 @@ public class GlobalExceptionHandler {
         details.put("pass", ex.pass());
         details.put("actualState", ex.actualState() != null ? ex.actualState().name() : null);
         details.put("actualConsecutiveFailures", ex.actualConsecutiveFailures());
+        details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
+        details.put("reason", ex.reason() != null ? ex.reason().name() : null);
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "PASS_RESET_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(FingerprintResetConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleFingerprintResetConflict(
+            FingerprintResetConflictException ex) {
+        // Bounded fingerprint/state/count only: the exception already clamps and never carries
+        // request text, so the 409 body stays byte-identical across refusal cycles.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("pass", ex.fingerprint());
+        details.put("actualState", ex.actualState() != null ? ex.actualState().name() : null);
+        details.put("actualConsecutiveFailures", ex.actualConsecutiveFailures());
+        details.put("expectedState", ex.expectedState() != null ? ex.expectedState().name() : null);
         details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
         details.put("reason", ex.reason() != null ? ex.reason().name() : null);
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "PASS_RESET_CONFLICT", details);
