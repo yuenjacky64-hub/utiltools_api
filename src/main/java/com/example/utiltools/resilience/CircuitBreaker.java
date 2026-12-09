@@ -187,7 +187,7 @@ public final class CircuitBreaker {
      * created: an operator cannot reset a pass the breaker has not seen fail (REQ-01).</p>
      *
      * @return the {@link CircuitTrigger#OPERATOR_RESET} row that was written
-     * @throws PassResetConflictException when the reset is refused; nothing has been mutated
+     * @throws FingerprintResetConflictException when the reset is refused; nothing has been mutated
      * @throws IllegalArgumentException when the fingerprint is null, blank or malformed; a
      *         privileged reset never falls back to {@link Fingerprints#DEFAULT}
      */
@@ -196,20 +196,20 @@ public final class CircuitBreaker {
         String key = Fingerprints.requireWellFormed(fingerprint);
         Machine machine = existingMachine(key);
         if (machine == null) {
-            throw PassResetConflictException.unknownPass(key);
+            throw FingerprintResetConflictException.unknownPass(key);
         }
         Instant now = clock.instant();
         CircuitState current = machine.state;
         if (isLeaseLive(machine, now)) {
-            throw PassResetConflictException.probeLeaseLive(key, current,
+            throw FingerprintResetConflictException.liveProbe(key, current,
                     machine.consecutiveFailures);
         }
         if (current != CircuitState.OPEN || expectedState != CircuitState.OPEN) {
-            throw PassResetConflictException.notOpen(key, current, machine.consecutiveFailures,
-                    expectedState);
+            throw FingerprintResetConflictException.stateMismatch(key, current,
+                    machine.consecutiveFailures, expectedState);
         }
         if (machine.consecutiveFailures != expectedConsecutiveFailures) {
-            throw PassResetConflictException.failureCountMismatch(key, current,
+            throw FingerprintResetConflictException.countMismatch(key, current,
                     machine.consecutiveFailures, expectedConsecutiveFailures);
         }
 
