@@ -110,7 +110,8 @@ public class CryptoController {
                     + "0-9A-Za-z!#$%&()*+-;<=>?@^_`{|}~); encoding consumes 4-byte big-endian groups and emits "
                     + "5 characters each, zero-padding a final partial group and emitting ceil(5n/4) characters "
                     + "overall, decoding pads the final group with the digit 'u' and rounds the reconstructed "
-                    + "group to the nearest 4-byte boundary before keeping its leading bytes, and off-alphabet "
+                    + "group to the nearest multiple of 256^r (r = missing bytes, so 256^3 for a 1-byte tail) "
+                    + "before keeping its leading bytes, and off-alphabet "
                     + "characters or bytes that are not valid UTF-8 are rejected with "
                     + "400 BAD_REQUEST. Content is capped at 8192 characters.")
     public ApiResponse<Base85Response> base85(@Valid @RequestBody Base85Request request) {

@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1504%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1505%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -47,7 +47,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, custom-pattern parsing, current global time |
-| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58, RFC 1924 Base85 (85-character alphabet, `ceil(5n/4)` output, `'u'`-padded final group rounded to the nearest 4-byte boundary on decode) and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 random batch generation, RFC 4122 UUID v1 / RFC 9562 UUID v6 time-based generation with a random per-service multicast node and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V1|V4|V6|V7|V8`); `hash` `content` and `secretKey` are capped at 8192 characters |
+| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58, RFC 1924 Base85 (85-character alphabet, `ceil(5n/4)` output, `'u'`-padded final group rounded to the nearest `256^r` boundary on decode) and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 random batch generation, RFC 4122 UUID v1 / RFC 9562 UUID v6 time-based generation with a random per-service multicast node and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V1|V4|V6|V7|V8`); `hash` `content` and `secretKey` are capped at 8192 characters |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, code-point padding/alignment, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1504 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1505 unit and integration tests)
 
 ---
 
@@ -899,7 +899,8 @@ emitted as exactly 5 base-85 digits (most significant first).
   length of the content in bytes — so 1 byte → 2 characters, 2 bytes → 3, 3 bytes → 4 and 4 bytes → 5. The
   padding bytes are *not* transmitted, only the leading characters of the group, so `"foo"` (3 bytes) encodes to
   `W^Zo` (4 characters).
-- **Decoding** re-pads a short final group with the maximum digit `'u'` (index 56, not `'~'`) and then rounds the
+- **Decoding** re-pads a short final group with the brief-mandated pad digit `'u'` (index 56 — not `'~'`, which is
+  the alphabet maximum) and then rounds the
   recovered integer to the **nearest multiple of `256^r`** (`r` = number of missing bytes) instead of truncating
   it. Rounding is what makes the round-trip exact: the `'u'` padding alone is only an approximation for about a
   third of partial final groups, so truncation would lose the low-order byte. Text of an impossible length
@@ -908,8 +909,9 @@ emitted as exactly 5 base-85 digits (most significant first).
 
 `content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`) and re-checked by the
 service guard (`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. As with Base58, an unpaired UTF-16
-surrogate is substituted with `?` by the UTF-8 conversion (the round-trip guarantee covers valid UTF-8 text), and
-the service guard also caps the encoded result at 10240 characters.
+surrogate is substituted with `?` by the UTF-8 conversion (the round-trip guarantee covers valid UTF-8 text). The
+cap is on `content` in *characters* while the codec works on *bytes*, so there is **no separate cap on the encoded
+result**: 8192 characters of 4-byte UTF-8 text is 32,768 bytes and encodes to 40,960 characters.
 
 ```bash
 # Encode
