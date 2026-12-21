@@ -216,6 +216,8 @@ utiltools_api/
 | `GET` | `/api/v1/utils/audit/entries/{id}` | Fetch a single journal entry (redacted request/result) |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay` | Replay a deterministic SUCCEEDED entry and verify the outcome |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/abort` | Operator abort of a live `IN_PROGRESS` replay claim: `200` with the untouched entry and `replay.state` `ABORTED`; `400` `VALIDATION_ERROR` for a blank/oversized `claimId` or an oversized `reason`, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live claim, a stale `claimId`, an expired lease or a terminal replay; idempotent for the current `claimId` |
+| `POST` | `/api/v1/utils/audit/entries/{id}/replay/suspend` | Operator suspend of a live `IN_PROGRESS` replay claim: the body is optional, but a present body requires a non-blank `reason` of at most 200 characters; `200` with the entry and `replay.state` `SUSPENDED` (entry stays `SUCCEEDED`, `suspensionId`/`suspendedAt`/`reason` set, lease cleared); `400` `VALIDATION_ERROR` for a blank or oversized `reason`, `400` `BAD_REQUEST` for an unreadable body, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live claim, an already-suspended claim or an expired lease, and nothing is mutated on refusal |
+| `POST` | `/api/v1/utils/audit/entries/{id}/replay/resume` | Operator resume of a `SUSPENDED` replay claim: accepts an optional `reason` of at most 200 characters; `200` with the entry and `replay.state` `IN_PROGRESS` (suspension fields cleared and a fresh `claimId` re-admitted, no lease); `400` `VALIDATION_ERROR` for an oversized `reason`, `400` `BAD_REQUEST` for an absent or unreadable body (the body itself is required), `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` when there is no active suspension to resume, and nothing is mutated on refusal |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/reset` | Operator-fenced exit from replay-lease quarantine: `200` with the entry restored to `SUCCEEDED` (pre-quarantine `completedAt`, `result` and `replayable`, `errorCode` cleared) and `replay.state` left `FAILED` so a fresh claim is admitted; `400` `VALIDATION_ERROR` for a missing, non-positive or oversized `expectedExhaustionCount` or an oversized `reason`; `404` `NOT_FOUND` for an unknown or evicted entry; `409` `REPLAY_CONFLICT` for an entry that is not quarantined, is not `FAILED` with `REPLAY_LEASE_QUARANTINED`, carries a stale `expectedExhaustionCount` or holds a live claim; every refusal leaves the journal byte-identical |
 | `GET` | `/api/v1/utils/audit/replay-aborts` | List operator replay-abort rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
 | `GET` | `/api/v1/utils/audit/replay-resets` | List operator replay-reset rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
@@ -2426,11 +2428,15 @@ claim:  (no replay | expired IN_PROGRESS) -> IN_PROGRESS   (writes replay.state,
 result: IN_PROGRESS -> VERIFIED | MISMATCH | FAILED         (by the owning claim only)
         IN_PROGRESS -> FAILED                               (by the lease reaper: REPLAY_LEASE_EXPIRED / REPLAY_LEASE_QUARANTINED)
         IN_PROGRESS -> ABORTED                              (by the operator abort, fenced by claimId)
+        IN_PROGRESS -> SUSPENDED                             (by the operator suspend, needs a live unexpired claim)
+        SUSPENDED -> IN_PROGRESS                             (by the operator resume, re-admits a fresh claimId, no lease)
 ```
 
-Those are the **only four exits** from `IN_PROGRESS`. A live claim ends by its owning replay
+Those are the **only five exits** from `IN_PROGRESS`. While a record is `SUSPENDED` the journal entry stays `SUCCEEDED`, the lease is cleared, and a fresh `POST /api/v1/utils/audit/entries/{id}/replay` is refused with `409` `REPLAY_CONFLICT`. A live claim ends by its owning replay
 (`VERIFIED` / `MISMATCH` / `FAILED`), by the lease reaper rolling back an expired claim (`FAILED`),
-or by an operator abort (`ABORTED`); heartbeat renewal is not an exit, it only extends the lease.
+by an operator abort (`ABORTED`), or by an operator suspend (`SUSPENDED`, which clears the lease and
+is continued under a fresh `claimId` by the operator resume); heartbeat renewal is not an exit, it
+only extends the lease.
 A replay record is never rewritten by anyone except the winner of the lock, and `ABORTED` is
 terminal for that claim. `ABORTED` is a **claim outcome, not an entry state** — the entry stays
 `SUCCEEDED` with its `result` and `completedAt` untouched, so it remains replayable under a fresh
