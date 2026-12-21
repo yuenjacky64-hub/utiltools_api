@@ -86,7 +86,7 @@ public class ResilienceController {
             @RequestBody @Valid FingerprintResetRequest request,
             @RequestHeader(value = Fingerprints.HEADER, required = false) String fingerprintHeader) {
         String fingerprint = Fingerprints.requireWellFormed(fingerprintHeader);
-        AuditEntry transition = circuitBreaker.reset(fingerprint, request.expectedState(),
+        AuditEntry transition = circuitBreaker.reset(fingerprint, CircuitState.OPEN,
                 request.expectedConsecutiveFailures());
         FingerprintResetResponse response = new FingerprintResetResponse(
                 fingerprint,

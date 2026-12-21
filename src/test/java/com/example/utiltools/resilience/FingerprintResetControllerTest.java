@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -57,6 +59,7 @@ class FingerprintResetControllerTest {
     private static final String ISOLATED_A = "op-reset-iso-a";
     private static final String ISOLATED_B = "op-reset-iso-b";
     private static final String PURITY_TARGET = "op-reset-purity";
+    private static final String TOKEN_TARGET = "op-reset-token";
 
     private static final String OPEN_AT_FIVE =
             "{\"expectedState\": \"OPEN\", \"expectedConsecutiveFailures\": 5}";
@@ -236,6 +239,44 @@ class FingerprintResetControllerTest {
         assertThat(snapshot()).isEqualTo(before);
         mockMvc.perform(get(STATE))
                 .andExpect(jsonPath(filter(UNSEEN_TARGET), org.hamcrest.Matchers.hasSize(0)));
+    }
+
+    @Test
+    @DisplayName("An unknown, case-mismatched, padded, blank or missing expectedState is a 400 VALIDATION_ERROR")
+    void shouldRejectUnknownAndMalformedExpectedStateTokens() throws Exception {
+        trip(TOKEN_TARGET);
+        String before = snapshot();
+
+        for (String token : new String[]{"MELTED", "open", "Open", "OPEN ", " OPEN", " OPEN ", "", "   "}) {
+            mockMvc.perform(post(RESET)
+                            .header(Fingerprints.HEADER, TOKEN_TARGET)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedState\": \"" + token + "\", \"expectedConsecutiveFailures\": 5}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details", hasItem(containsString("expectedState must be OPEN"))));
+        }
+
+        for (String missing : new String[]{
+                "{\"expectedConsecutiveFailures\": 5}",
+                "{\"expectedState\": null, \"expectedConsecutiveFailures\": 5}"}) {
+            mockMvc.perform(post(RESET)
+                            .header(Fingerprints.HEADER, TOKEN_TARGET)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(missing))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details", hasItem(containsString("expectedState must be OPEN"))));
+        }
+
+        // Every refusal happened before the machine was touched: still OPEN at five failures, no reset.
+        assertThat(snapshot()).isEqualTo(before);
+        mockMvc.perform(get(STATE))
+                .andExpect(jsonPath(filter(TOKEN_TARGET) + ".state").value(contains("OPEN")))
+                .andExpect(jsonPath(filter(TOKEN_TARGET) + ".consecutiveFailures").value(contains(5)))
+                .andExpect(jsonPath(filter(TOKEN_TARGET) + ".quarantined").value(contains(true)));
     }
 
     @Test
