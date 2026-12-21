@@ -7,7 +7,7 @@
 
 ## 1. Overview
 The **Util Tools API Server** is a lightweight, high-performance RESTful utility service built from scratch using
-**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **80 HTTP routes** under
+**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **110 HTTP routes** under
 `/api/v1/utils`, grouped into the tool families of §2. Every state-changing utility call is journalled through
 `AuditJournalService` (§4.4), every response uses the envelope of §4.1, and every route, DTO and operation type named
 below is verified against the shipped sources by `tools/check_design_spec.sh`.
@@ -105,6 +105,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/audit/reaps` → `JournalReapResponse`, no journalled operation.
    - `GET /api/v1/utils/audit/reaps` → `List<ReapRecord>`, no journalled operation.
    - `POST /api/v1/utils/audit/entries/{id}/replay/abort` → `AuditEntry`, no journalled operation.
+   - `POST /api/v1/utils/audit/entries/{id}/replay/suspend` → `AuditEntry`, journals `AUDIT_REPLAY_SUSPEND`.
+   - `POST /api/v1/utils/audit/entries/{id}/replay/resume` → `AuditEntry`, journals `AUDIT_REPLAY_RESUME`.
    - `GET /api/v1/utils/audit/replay-aborts` → `List<ReplayAbortRecord>`, no journalled operation.
    - `GET /api/v1/utils/audit/quarantine-status` → `QuarantineStatusResponse`, no journalled operation.
 
@@ -347,6 +349,8 @@ com.example.utiltools/
 │   ├── dto/
 │   │   ├── AuditReplayAbortRequest.java
 │   │   ├── AuditReplayQuarantineResetRequest.java
+│   │   ├── AuditReplayResumeRequest.java
+│   │   ├── AuditReplaySuspendRequest.java
 │   │   ├── JournalReapResponse.java
 │   │   ├── JournalVerifyResponse.java
 │   │   ├── JournalVerifyResult.java
@@ -376,6 +380,7 @@ com.example.utiltools/
 │   ├── CircuitBreakerOpenException.java
 │   ├── CircuitState.java
 │   ├── CircuitTrigger.java
+│   ├── FingerprintResetConflictException.java
 │   ├── FingerprintResetRequest.java
 │   ├── FingerprintResetResponse.java
 │   ├── Fingerprints.java
@@ -873,6 +878,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 106 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
 | 107 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
 | 108 | `POST /api/v1/utils/crypto/base85` | `CryptoController.base85` | `@PostMapping("/base85")` | `Base85Request` | `Base85Response` | `CRYPTO_BASE85` |
+| 109 | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` | `AuditController.suspendReplay` | `@PostMapping("/entries/{id}/replay/suspend")` | `AuditReplaySuspendRequest` | `AuditEntry` | `AUDIT_REPLAY_SUSPEND` |
+| 110 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -970,6 +977,8 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `JSON_ESCAPE` | true | `POST /api/v1/utils/json/escape` |
 | `JSON_UNESCAPE` | true | `POST /api/v1/utils/json/unescape` |
 | `MAINTENANCE_SCHEDULER_REJECT` | false | defined, not routed — emitted by `MaintenanceSchedulerRejectHandler.rejectedExecution` on the submitting thread when the shared `MaintenanceTaskScheduler` pool refuses a task; no controller route submits to that pool today, and the caller still sees the refusal as `429 RESOURCE_EXHAUSTED` with the same `requestId` as the journal entry |
+| `AUDIT_REPLAY_SUSPEND` | false | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` |
+| `AUDIT_REPLAY_RESUME` | false | `POST /api/v1/utils/audit/entries/{id}/replay/resume` |
 
 ---
 
