@@ -74,6 +74,9 @@ public class TextController {
             description = "Replaces every (or, with all=false, the first) occurrence of a literal or regular-expression pattern. "
                     + "Literal mode quotes the pattern and the replacement; regex mode supports $n group references. "
                     + "The response reports the result, the number of replacements, whether it changed and the code-point length. "
+                    + "The optional timeoutMs tightens the regex wall-clock budget (0 or absent means the configured budget) "
+                    + "— it can only shorten the budget, never raise it — and an exhausted budget returns 422 "
+                    + "REGEX_TIMEOUT with details.timeoutMs. "
                     + "Every call is journalled as TEXT_REPLACE and can be replayed.")
     public ApiResponse<TextReplaceResponse> replace(@Valid @RequestBody TextReplaceRequest request) {
         return ApiResponse.success(auditedOperations.replace(request), "Text replaced successfully");

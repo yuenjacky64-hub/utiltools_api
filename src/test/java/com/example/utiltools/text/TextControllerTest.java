@@ -596,6 +596,98 @@ class TextControllerTest {
     }
 
     @Test
+    @DisplayName("a replace request carrying timeoutMs is journalled with the field and replays as VERIFIED (REQ-05, DOD-08)")
+    void replaceAcceptsTimeoutMsJournalsAndReplays() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/text/replace")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "a1 b2", "pattern": "(\\\\w)(\\\\d)", "replacement": "$2$1",
+                                 "timeoutMs": 50}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").value("1a 2b"))
+                .andExpect(jsonPath("$.data.replacements").value(2));
+
+        MvcResult entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_REPLACE"))
+                .andExpect(jsonPath("$.data[0].state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data[0].request.timeoutMs").value(50))
+                .andReturn();
+
+        JsonNode entry = objectMapper.readTree(entries.getResponse().getContentAsString()).get("data").get(0);
+        String id = entry.get("id").asText();
+        AuditEntry before = journal.find(id).orElseThrow();
+        int entriesBefore = journal.size();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", id))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operation").value("TEXT_REPLACE"))
+                .andExpect(jsonPath("$.data.request.timeoutMs").value(50))
+                .andExpect(jsonPath("$.data.result.result").value("1a 2b"))
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.replay.detail").value("results match"));
+
+        AuditEntry after = journal.find(id).orElseThrow();
+        assertThat(after.result()).isEqualTo(before.result());
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/replace - timeoutMs below 0 or above 60000 is a 400 that never reaches the journal (REQ-01, REQ-05, DOD-09)")
+    void replaceRejectsOutOfRangeTimeoutMsBeforeJournalling() throws Exception {
+        int entriesBefore = journal.size();
+
+        mockMvc.perform(post("/api/v1/utils/text/replace")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "abc", "pattern": "a", "replacement": "b", "timeoutMs": -1}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("timeoutMs must be at least 0")));
+
+        mockMvc.perform(post("/api/v1/utils/text/replace")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"text": "abc", "pattern": "a", "replacement": "b", "timeoutMs": 60001}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", hasItem("timeoutMs must be at most 60000")));
+
+        // The rejected calls never reached the audited operation, so the journal did not grow and no
+        // TEXT_REPLACE entry was written for either of them.
+        assertThat(journal.size()).isEqualTo(entriesBefore);
+        mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(entriesBefore));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/text/replace - an exhausted pattern reports the tightened timeoutMs in details (REQ-03, REQ-04, DOD-10)")
+    void replaceReportsTightenedBudgetOnRegexTimeout() throws Exception {
+        String body = objectMapper.writeValueAsString(java.util.Map.of(
+                "text", "a".repeat(8000) + "b", "pattern", "(a+)+$", "replacement", "X", "timeoutMs", 1));
+
+        mockMvc.perform(post("/api/v1/utils/text/replace")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("REGEX_TIMEOUT"))
+                .andExpect(jsonPath("$.details.timeoutMs").value(1));
+
+        mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_REPLACE"))
+                .andExpect(jsonPath("$.data[0].state").value("FAILED"))
+                .andExpect(jsonPath("$.data[0].errorCode").value("REGEX_TIMEOUT"));
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/text/html-entities - encodes with ampersand first and returns the envelope")
     void shouldEncodeHtmlEntities() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/html-entities")

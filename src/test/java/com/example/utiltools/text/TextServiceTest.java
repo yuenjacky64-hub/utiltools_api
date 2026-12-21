@@ -434,42 +434,42 @@ class TextServiceTest {
     @Test
     @DisplayName("regex mode expands $n group references for every match")
     void shouldReplaceRegexWithGroupReferences() {
-        assertThat(service.replace(new TextReplaceRequest("a1 b2", "(\\w)(\\d)", "$2$1", null, null, null)))
+        assertThat(service.replace(new TextReplaceRequest("a1 b2", "(\\w)(\\d)", "$2$1", null, null, null, null)))
                 .isEqualTo(new TextReplaceResponse("1a 2b", 2, true, 5));
     }
 
     @Test
     @DisplayName("literal mode replaces regex metacharacters verbatim")
     void shouldReplaceLiteralMetacharacters() {
-        assertThat(service.replace(new TextReplaceRequest("a.b", ".", "X", null, true, null)))
+        assertThat(service.replace(new TextReplaceRequest("a.b", ".", "X", null, true, null, null)))
                 .isEqualTo(new TextReplaceResponse("aXb", 1, true, 3));
     }
 
     @Test
     @DisplayName("all=false replaces only the first match")
     void shouldReplaceFirstMatchOnlyWhenAllFalse() {
-        assertThat(service.replace(new TextReplaceRequest("aaa", "a", "b", false, null, null)))
+        assertThat(service.replace(new TextReplaceRequest("aaa", "a", "b", false, null, null, null)))
                 .isEqualTo(new TextReplaceResponse("baa", 1, true, 3));
     }
 
     @Test
     @DisplayName("caseInsensitive=true matches regardless of case")
     void shouldReplaceCaseInsensitively() {
-        assertThat(service.replace(new TextReplaceRequest("Hello HELLO", "hello", "bye", null, null, true)))
+        assertThat(service.replace(new TextReplaceRequest("Hello HELLO", "hello", "bye", null, null, true, null)))
                 .isEqualTo(new TextReplaceResponse("bye bye", 2, true, 7));
     }
 
     @Test
     @DisplayName("a no-match request leaves the text unchanged")
     void shouldReportNoMatchUnchanged() {
-        assertThat(service.replace(new TextReplaceRequest("xyz", "q", "b", null, null, null)))
+        assertThat(service.replace(new TextReplaceRequest("xyz", "q", "b", null, null, null, null)))
                 .isEqualTo(new TextReplaceResponse("xyz", 0, false, 3));
     }
 
     @Test
     @DisplayName("an invalid regex fails with a BAD_REQUEST-shaped message")
     void shouldRejectInvalidRegex() {
-        assertThatThrownBy(() -> service.replace(new TextReplaceRequest("abc", "(", "x", null, null, null)))
+        assertThatThrownBy(() -> service.replace(new TextReplaceRequest("abc", "(", "x", null, null, null, null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageStartingWith("Invalid regex pattern '('");
     }
@@ -477,7 +477,7 @@ class TextServiceTest {
     @Test
     @DisplayName("length measures code points of the result")
     void shouldMeasureCodePointLengthAfterReplace() {
-        assertThat(service.replace(new TextReplaceRequest("\uD83D\uDE00a\uD83D\uDE00", "\uD83D\uDE00", "", null, null, null)))
+        assertThat(service.replace(new TextReplaceRequest("\uD83D\uDE00a\uD83D\uDE00", "\uD83D\uDE00", "", null, null, null, null)))
                 .isEqualTo(new TextReplaceResponse("a", 2, true, 1));
     }
 
@@ -487,39 +487,117 @@ class TextServiceTest {
         try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
             Validator validator = factory.getValidator();
 
-            assertThat(validator.validate(new TextReplaceRequest("   ", "a", "b", null, null, null)))
+            assertThat(validator.validate(new TextReplaceRequest("   ", "a", "b", null, null, null, null)))
                     .extracting(ConstraintViolation::getMessage)
                     .contains("text is required");
 
-            assertThat(validator.validate(new TextReplaceRequest("abc", " ", "b", null, null, null)))
+            assertThat(validator.validate(new TextReplaceRequest("abc", " ", "b", null, null, null, null)))
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("pattern is required");
 
-            assertThat(validator.validate(new TextReplaceRequest("abc", "a", null, null, null, null)))
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", null, null, null, null, null)))
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("replacement is required");
 
-            assertThat(validator.validate(new TextReplaceRequest("a".repeat(100001), "a", "b", null, null, null)))
+            assertThat(validator.validate(new TextReplaceRequest("a".repeat(100001), "a", "b", null, null, null, null)))
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("text must be at most 100000 characters");
 
-            assertThat(validator.validate(new TextReplaceRequest("abc", "a".repeat(513), "b", null, null, null)))
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a".repeat(513), "b", null, null, null, null)))
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("pattern must be at most 512 characters");
 
-            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b".repeat(100001), null, null, null)))
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b".repeat(100001), null, null, null, null)))
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("replacement must be at most 100000 characters");
 
-            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null))).isEmpty();
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null, null))).isEmpty();
         }
+    }
+
+    @Test
+    @DisplayName("replace - TextReplaceRequest timeoutMs validation: 0..60000 with exact messages (REQ-01, DOD-01)")
+    void replaceRequestValidationIncludesTimeoutMsBounds() {
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null, -1)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("timeoutMs must be at least 0");
+
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null, 60001)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("timeoutMs must be at most 60000");
+
+            // absent/null, 0 and the maximum are all accepted: 0 is the documented "use the configured budget".
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null, null))).isEmpty();
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null, 0))).isEmpty();
+            assertThat(validator.validate(new TextReplaceRequest("abc", "a", "b", null, null, null, 60000))).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("replace - absent and 0 timeoutMs keep the configured 200 ms budget (REQ-03, DOD-03)")
+    void replaceUsesConfiguredBudgetWhenTimeoutMsIsNullOrZero() {
+        String text = "a".repeat(500) + "b";
+        for (Integer timeoutMs : new Integer[] {null, 0}) {
+            TextService stepping = new TextService(200, new SteppingClock(0L, 1L));
+            assertThatThrownBy(() -> stepping.replace(
+                    new TextReplaceRequest(text, "(a+)+$", "X", null, null, null, timeoutMs)))
+                    .isInstanceOf(RegexTimeoutException.class)
+                    .hasMessageContaining("timed out after 200 ms")
+                    .satisfies(thrown -> assertThat(((RegexTimeoutException) thrown).timeoutMs()).isEqualTo(200));
+        }
+    }
+
+    @Test
+    @DisplayName("replace - a smaller timeoutMs tightens the deadline to start + timeoutMs (REQ-03, DOD-04)")
+    void replaceSmallerTimeoutMsTightensBudget() {
+        // Identical work, identical 10 ms stepping clock: only the requested budget differs, so the
+        // comparison is deterministic and never depends on elapsed wall time.
+        String text = "a".repeat(3000);
+        TextReplaceRequest tightened = new TextReplaceRequest(text, "a", "b", null, null, null, 50);
+        TextReplaceRequest configured = new TextReplaceRequest(text, "a", "b", null, null, null, null);
+
+        TextService tight = new TextService(200, new SteppingClock(0L, 10L));
+        assertThatThrownBy(() -> tight.replace(tightened))
+                .isInstanceOf(RegexTimeoutException.class)
+                .hasMessageContaining("timed out after 50 ms")
+                .satisfies(thrown -> assertThat(((RegexTimeoutException) thrown).timeoutMs()).isEqualTo(50));
+
+        // The same work finishes under the configured 200 ms deadline, so the tight deadline was
+        // start + 50 and not start + 200.
+        TextService atCeiling = new TextService(200, new SteppingClock(0L, 10L));
+        assertThat(atCeiling.replace(configured).replacements()).isEqualTo(3000);
+    }
+
+    @Test
+    @DisplayName("replace - a timeoutMs above the configured ceiling is clamped, never raised (REQ-02, REQ-03, DOD-05)")
+    void replaceTimeoutMsAboveConfiguredCeilingIsClamped() {
+        TextService stepping = new TextService(200, new SteppingClock(0L, 1L));
+        assertThatThrownBy(() -> stepping.replace(new TextReplaceRequest(
+                "a".repeat(500) + "b", "(a+)+$", "X", null, null, null, 50000)))
+                .isInstanceOf(RegexTimeoutException.class)
+                .hasMessageContaining("timed out after 200 ms")
+                .satisfies(thrown -> assertThat(((RegexTimeoutException) thrown).timeoutMs()).isEqualTo(200));
+    }
+
+    @Test
+    @DisplayName("replace - exhaustion reports the effective (tightened) budget, not the configured one (REQ-03, DOD-06)")
+    void replaceExhaustedTightenedBudgetReportsEffectiveTimeoutMs() {
+        TextService stepping = new TextService(200, new SteppingClock(0L, 1L));
+        assertThatThrownBy(() -> stepping.replace(new TextReplaceRequest(
+                "a".repeat(500) + "b", "(a+)+$", "X", null, null, null, 50)))
+                .isInstanceOf(RegexTimeoutException.class)
+                .hasMessage("regex evaluation timed out after 50 ms")
+                .satisfies(thrown -> assertThat(((RegexTimeoutException) thrown).timeoutMs()).isEqualTo(50));
     }
 
     @Test
     @DisplayName("an oversized replacement result is rejected before it is materialised")
     void shouldRejectOversizedReplacementResult() {
         assertThatThrownBy(() -> service.replace(
-                new TextReplaceRequest("a".repeat(2000), "a", "b".repeat(2000), null, null, null)))
+                new TextReplaceRequest("a".repeat(2000), "a", "b".repeat(2000), null, null, null, null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("replacement result exceeds 1000000 characters");
     }
@@ -531,7 +609,7 @@ class TextServiceTest {
         String pattern = "(a{100000})";
         String replacement = "$1".repeat(50000);
 
-        assertThatThrownBy(() -> service.replace(new TextReplaceRequest(text, pattern, replacement, null, null, null)))
+        assertThatThrownBy(() -> service.replace(new TextReplaceRequest(text, pattern, replacement, null, null, null, null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("replacement result exceeds 1000000 characters");
     }
@@ -540,7 +618,7 @@ class TextServiceTest {
     @DisplayName("all=false is bounded by the first match, not by every match")
     void shouldAcceptFirstMatchOnlyWithLargeReplacement() {
         TextReplaceResponse response = service.replace(
-                new TextReplaceRequest("a".repeat(100000), "a", "b".repeat(11), false, null, null));
+                new TextReplaceRequest("a".repeat(100000), "a", "b".repeat(11), false, null, null, null));
 
         assertThat(response.replacements()).isEqualTo(1);
         assertThat(response.changed()).isTrue();

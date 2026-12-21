@@ -2,7 +2,7 @@ package com.example.utiltools.text.exception;
 
 /**
  * Raised when the request-scoped wall-clock budget for a {@code text/replace} regex evaluation is
- * exhausted. The message carries only the configured timeout, never caller text, so a 422 body
+ * exhausted. The message carries only the effective request budget, never caller text, so a 422 body
  * built from it stays bounded.
  */
 public final class RegexTimeoutException extends RuntimeException {
@@ -14,7 +14,7 @@ public final class RegexTimeoutException extends RuntimeException {
         this.timeoutMs = timeoutMs;
     }
 
-    /** The configured {@code utiltools.text.regex-timeout-ms} value that bound this evaluation. */
+    /** The effective request budget (ms) that bound this evaluation — at most the configured {@code utiltools.text.regex-timeout-ms} value. */
     public int timeoutMs() {
         return timeoutMs;
     }
