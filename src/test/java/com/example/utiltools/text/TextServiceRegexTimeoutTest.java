@@ -64,7 +64,7 @@ class TextServiceRegexTimeoutTest {
 
     private static TextReplaceRequest replace(String text, String pattern, String replacement,
                                               Boolean all, Boolean literal) {
-        return new TextReplaceRequest(text, pattern, replacement, all, literal, null);
+        return new TextReplaceRequest(text, pattern, replacement, all, literal, null, null);
     }
 
     @Test

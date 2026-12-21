@@ -64,7 +64,7 @@ class TextReplaceConcurrencyTest {
     }
 
     private static TextReplaceRequest replace(String text, String pattern, String replacement) {
-        return new TextReplaceRequest(text, pattern, replacement, null, null, null);
+        return new TextReplaceRequest(text, pattern, replacement, null, null, null, null);
     }
 
     @Test

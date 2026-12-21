@@ -193,7 +193,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/text/normalize` | Compose or decompose Unicode text with `java.text.Normalizer` in form `NFC`, `NFD`, `NFKC` or `NFKD` (matched case-insensitively), echoing the form, the result, `changed` and the code-point `length`; a result that would exceed the 1,000,000-character bound is rejected with `400 BAD_REQUEST`; journalled as `TEXT_NORMALIZE` |
 | `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware); `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it); journalled as `TEXT_STATS` |
 | `POST` | `/api/v1/utils/text/truncate` | Bound text to maxLength code points, appending an ellipsis without splitting surrogate pairs; wordBoundary is required |
-| `POST` | `/api/v1/utils/text/replace` | Replace every (or, with `all=false`, the first) occurrence of a literal or regex `pattern`, reporting `replacements`, `changed` and code-point `length` |
+| `POST` | `/api/v1/utils/text/replace` | Replace every (or, with `all=false`, the first) occurrence of a literal or regex `pattern`, reporting `replacements`, `changed` and code-point `length`; the optional `timeoutMs` can only tighten the configured regex budget |
 | `POST` | `/api/v1/utils/text/html-entities` | `ENCODE` a string for safe HTML embedding (`&`, `<`, `>`, `"`, `'`) or `DECODE` the five named entities plus decimal/hex numeric references, reporting `changed` and code-point `length`; `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it), an encode/decode result over 1,000,000 characters answers `400 BAD_REQUEST`, and every call is journalled as `TEXT_HTML_ENTITIES` |
 | `POST` | `/api/v1/utils/text/word-frequency` | Count `totalWords`, `distinctWords` and a bounded `topWords` list (`limit` defaults to `10`, `caseSensitive` defaults to `false`, optional `ignoreWords`) in deterministic count-desc/word-asc order, journalled as `TEXT_WORD_FREQUENCY` |
 | `POST` | `/api/v1/utils/text/similarity` | Compare two texts (`left`, `right`) with a code-point-aware Levenshtein distance (two-row DP), reporting `distance`, `maxLength`, `similarity` (`1 - distance/maxLength` rounded to 6 decimals), `identical` and the effective `caseSensitive` flag (defaults to `false`, folded with `Locale.ROOT`, so `Hello`/`hello` is identical); either input over 2000 code points is rejected with `400 BAD_REQUEST` before any matrix allocation, and the call is journalled as `TEXT_SIMILARITY`; the optional `tokenizer` (`letter` — the default, the project's `Character.isLetterOrDigit` run tokenizer whose runs are joined by one space — `digit`, `alphanum`, `whitespace` or `regex` with a `pattern` of 1..512 characters for the `regex` scheme only — a longer `pattern` with `tokenizer=regex` is a `400 VALIDATION_ERROR` from bean validation and is not journalled, while a `pattern` sent with any other tokenizer is ignored whatever its length) selects which tokens are compared, and the stored `tokenizer`/`pattern` are re-applied on replay |
@@ -2950,6 +2950,7 @@ curl -X POST http://localhost:8080/api/v1/utils/text/replace \
 | `all` | boolean | no | `true` | `true` replaces every match, `false` replaces only the first |
 | `literal` | boolean | no | `false` | `true` treats `pattern` and `replacement` verbatim, `false` treats `pattern` as a regex |
 | `caseInsensitive` | boolean | no | `false` | `true` matches regardless of case, folding **ASCII letters only** (`Pattern.CASE_INSENSITIVE` without `UNICODE_CASE`) |
+| `timeoutMs` | integer | no | configured ceiling | Regex budget in ms, `0..60000`; it can only **tighten** `utiltools.text.regex-timeout-ms`, never raise it. `0` means "use the configured ceiling". |
 
 | Response field | Definition |
 | :--- | :--- |
@@ -2988,8 +2989,12 @@ by every match. Regex evaluation is bounded by a request-scoped wall-clock budge
 (default `200`, accepted range `1`..`60000`; out-of-range values fail application startup): one deadline is
 computed when the request starts and the **count pass and the replacement pass share it** — the combined regex
 work of a request never exceeds the budget, a timed-out call returns no partial replacement, and the single
-journalled `TEXT_REPLACE` entry fails as `REGEX_TIMEOUT`. A pattern that exhausts the budget answers `422` `REGEX_TIMEOUT` (`success: false`) with bounded details
-carrying the configured `timeoutMs` — the caller text is never echoed back. The budget bounds the regex engine cooperatively (a bounded `charAt` cadence against the deadline); the
+journalled `TEXT_REPLACE` entry fails as `REGEX_TIMEOUT`. The optional `timeoutMs` request field overrides that
+budget for one request only, and it can only **tighten** it: the effective budget is
+`min(timeoutMs, configured)` when a positive `timeoutMs` is supplied, while `null`, absent and `0` all use the
+configured `utiltools.text.regex-timeout-ms` value, so a request can never raise the budget. A pattern that
+exhausts the budget answers `422` `REGEX_TIMEOUT` (`success: false`) with bounded details carrying the
+**effective** `timeoutMs` (the tightened value when one was supplied) — the caller text is never echoed back. The budget bounds the regex engine cooperatively (a bounded `charAt` cadence against the deadline); the
 route still sits behind the standard `/api/v1/utils/**` rate limit, so keep untrusted patterns simple.
 
 #### Matches

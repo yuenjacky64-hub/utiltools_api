@@ -244,8 +244,13 @@ public class TextService {
         }
         // One request-scoped deadline bounds the combined count-plus-replace regex work (REQ-02);
         // the same guarded sequence is reused for the replacement pass below.
-        long deadlineMs = clock.millis() + regexTimeoutMs;
-        BudgetedCharSequence guarded = new BudgetedCharSequence(text, clock, deadlineMs, regexTimeoutMs);
+        // REQ-02/REQ-03: a request may tighten the configured regex budget, never raise it.
+        Integer requestedTimeoutMs = request.timeoutMs();
+        int budgetMs = requestedTimeoutMs != null && requestedTimeoutMs > 0
+                ? Math.min(requestedTimeoutMs, regexTimeoutMs)
+                : regexTimeoutMs;
+        long deadlineMs = clock.millis() + budgetMs;
+        BudgetedCharSequence guarded = new BudgetedCharSequence(text, clock, deadlineMs, budgetMs);
         Matcher counter = compiled.matcher(guarded);
         int matches = 0;
         while (counter.find()) {
