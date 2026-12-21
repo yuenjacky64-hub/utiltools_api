@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import com.example.utiltools.common.ApiResponse;
+import com.example.utiltools.resilience.CircuitState;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -109,7 +110,7 @@ public class SchedulerStatusController {
     public ApiResponse<MaintenancePassesResponse.Row> resetPass(@PathVariable("pass") String pass,
             @Valid @RequestBody PassResetRequest request) {
         MaintenancePass target = resolvePass(pass);
-        MaintenancePassGuard.PassSnapshot snapshot = guard.reset(target, request.expectedState(),
+        MaintenancePassGuard.PassSnapshot snapshot = guard.reset(target, CircuitState.OPEN,
                 request.expectedConsecutiveFailures());
         return ApiResponse.success(row(snapshot));
     }

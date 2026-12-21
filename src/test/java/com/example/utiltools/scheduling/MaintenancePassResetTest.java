@@ -466,6 +466,44 @@ final class MaintenancePassResetTest {
     }
 
     @Test
+    @DisplayName("POST /passes/{pass}/reset rejects an unknown or case-mismatched expectedState with VALIDATION_ERROR")
+    void shouldRejectUnknownAndCaseMismatchedExpectedStateWithoutMutation() throws Exception {
+        quarantineThreeTimes(guard, PASS);
+        MaintenancePassGuard.PassSnapshot before = row(guard, PASS);
+        int auditBefore = guard.auditSize();
+        String path = "/api/v1/utils/maintenance/passes/" + PASS.name() + "/reset";
+
+        for (String token : new String[]{"MELTED", "open", "Open", "OPEN ", " OPEN", " OPEN ", "", "   "}) {
+            mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedState\":\"" + token + "\",\"expectedConsecutiveFailures\":3}"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details", org.hamcrest.Matchers.hasItem(
+                            org.hamcrest.Matchers.containsString("expectedState must be OPEN"))));
+        }
+
+        for (String missing : new String[]{
+                "{\"expectedConsecutiveFailures\":3}",
+                "{\"expectedState\":null,\"expectedConsecutiveFailures\":3}"}) {
+            mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(missing))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details", org.hamcrest.Matchers.hasItem(
+                            org.hamcrest.Matchers.containsString("expectedState must be OPEN"))));
+        }
+
+        // the quarantined pass is untouched: still OPEN at three failures, never reset, no audit row
+        assertThat(row(guard, PASS)).isEqualTo(before);
+        assertThat(row(guard, PASS).state()).isEqualTo(CircuitState.OPEN);
+        assertThat(row(guard, PASS).consecutiveFailures()).isEqualTo(3);
+        assertThat(row(guard, PASS).resets()).isZero();
+        assertThat(row(guard, PASS).lastResetAt()).isNull();
+        assertThat(guard.auditSize()).isEqualTo(auditBefore);
+    }
+
+    @Test
     @DisplayName("POST /passes/{pass}/reset returns 409 PASS_RESET_CONFLICT for a stale expectation")
     void shouldReturn409ForStaleExpectation() throws Exception {
         quarantineThreeTimes(guard, PASS);
