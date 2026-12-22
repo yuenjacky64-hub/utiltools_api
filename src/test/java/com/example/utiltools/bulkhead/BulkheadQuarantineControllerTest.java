@@ -123,6 +123,10 @@ class BulkheadQuarantineControllerTest {
                 + expectedConsecutiveFailures + "}";
     }
 
+    private static String resetBody(String expectedState) {
+        return "{\"expectedState\":\"" + expectedState + "\"}";
+    }
+
     @Test
     @DisplayName("GET quarantine lists the effective threshold, cooldown and the opaque entry")
     void listingShape() throws Exception {
@@ -367,6 +371,134 @@ class BulkheadQuarantineControllerTest {
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
 
         permit.orElseThrow().release();
+    }
+
+    @Test
+    @DisplayName("an omitted expectedConsecutiveFailures is a 400 VALIDATION_ERROR and mutates nothing")
+    void resetRejectsMissingCount() throws Exception {
+        MutableClock clock = new MutableClock(BASE);
+        BulkheadProperties properties = properties(1, 50L, 1, 30_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties, clock);
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("holder").orElseThrow();
+
+        loseWait(bulkhead, CLIENT_KEY);
+        BulkheadQuarantineEntry before = bulkhead.quarantineListing().entries().get(0);
+        int rowsBefore = bulkhead.quarantineListing().transitions().size();
+
+        mockMvc(bulkhead).perform(post(QUARANTINE_PATH + "/" + before.quarantineId() + "/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody("OPEN")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("expectedConsecutiveFailures is required"));
+
+        mockMvc(bulkhead).perform(get(QUARANTINE_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.entries.length()").value(1))
+                .andExpect(jsonPath("$.data.entries[0].quarantineId").value(before.quarantineId()))
+                .andExpect(jsonPath("$.data.entries[0].state").value("OPEN"))
+                .andExpect(jsonPath("$.data.entries[0].consecutiveFailures")
+                        .value(before.consecutiveFailures()))
+                .andExpect(jsonPath("$.data.operatorResetCount").value(0))
+                .andExpect(jsonPath("$.data.transitions.length()").value(rowsBefore));
+
+        BulkheadQuarantineListResponse after = bulkhead.quarantineListing();
+        assertThat(after.entries()).containsExactly(before);
+        assertThat(after.operatorResetCount()).isZero();
+        assertThat(after.transitions()).hasSize(rowsBefore);
+        holder.release();
+    }
+
+    @Test
+    @DisplayName("an explicit null expectedConsecutiveFailures is a 400 VALIDATION_ERROR and mutates nothing")
+    void resetRejectsNullCount() throws Exception {
+        MutableClock clock = new MutableClock(BASE);
+        BulkheadProperties properties = properties(1, 50L, 1, 30_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties, clock);
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("holder").orElseThrow();
+
+        loseWait(bulkhead, CLIENT_KEY);
+        BulkheadQuarantineEntry before = bulkhead.quarantineListing().entries().get(0);
+        int rowsBefore = bulkhead.quarantineListing().transitions().size();
+
+        mockMvc(bulkhead).perform(post(QUARANTINE_PATH + "/" + before.quarantineId() + "/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedState\":\"OPEN\",\"expectedConsecutiveFailures\":null}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("expectedConsecutiveFailures is required"));
+
+        BulkheadQuarantineListResponse after = bulkhead.quarantineListing();
+        assertThat(after.entries()).containsExactly(before);
+        assertThat(after.operatorResetCount()).isZero();
+        assertThat(after.transitions()).hasSize(rowsBefore);
+        holder.release();
+    }
+
+    @Test
+    @DisplayName("a negative expectedConsecutiveFailures is a 400 VALIDATION_ERROR and mutates nothing")
+    void resetRejectsNegativeCount() throws Exception {
+        MutableClock clock = new MutableClock(BASE);
+        BulkheadProperties properties = properties(1, 50L, 1, 30_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties, clock);
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("holder").orElseThrow();
+
+        loseWait(bulkhead, CLIENT_KEY);
+        BulkheadQuarantineEntry before = bulkhead.quarantineListing().entries().get(0);
+        int rowsBefore = bulkhead.quarantineListing().transitions().size();
+
+        mockMvc(bulkhead).perform(post(QUARANTINE_PATH + "/" + before.quarantineId() + "/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody("OPEN", -1)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("expectedConsecutiveFailures must be >= 0"));
+
+        BulkheadQuarantineListResponse after = bulkhead.quarantineListing();
+        assertThat(after.entries()).containsExactly(before);
+        assertThat(after.operatorResetCount()).isZero();
+        assertThat(after.transitions()).hasSize(rowsBefore);
+        holder.release();
+    }
+
+    @Test
+    @DisplayName("an omitted expectedConsecutiveFailures with an unknown id is a 400, never a 404")
+    void resetRejectsMissingCountWithUnknownId() throws Exception {
+        BulkheadProperties properties = properties(1, 50L, 1, 30_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties, new MutableClock(BASE));
+
+        mockMvc(bulkhead).perform(post(QUARANTINE_PATH + "/00000000-0000-0000-0000-000000000000/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody("OPEN")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("expectedConsecutiveFailures is required"));
+    }
+
+    @Test
+    @DisplayName("a present zero counter reaches the fence as a 409 COUNT_MISMATCH")
+    void resetPresentZeroReachesTheFence() throws Exception {
+        MutableClock clock = new MutableClock(BASE);
+        BulkheadProperties properties = properties(1, 50L, 1, 30_000L);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties, clock);
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit("holder").orElseThrow();
+
+        loseWait(bulkhead, CLIENT_KEY);
+        BulkheadQuarantineEntry before = bulkhead.quarantineListing().entries().get(0);
+
+        mockMvc(bulkhead).perform(post(QUARANTINE_PATH + "/" + before.quarantineId() + "/reset")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(resetBody("OPEN", 0)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("BULKHEAD_QUARANTINE_CONFLICT"))
+                .andExpect(jsonPath("$.details.reason").value("COUNT_MISMATCH"))
+                .andExpect(jsonPath("$.details.consecutiveFailures")
+                        .value(before.consecutiveFailures()));
+
+        assertThat(bulkhead.quarantineListing().entries()).containsExactly(before);
+        assertThat(bulkhead.quarantineListing().operatorResetCount()).isZero();
+        holder.release();
     }
 
     @Test

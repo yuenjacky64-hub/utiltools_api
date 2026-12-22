@@ -744,6 +744,10 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
      `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` in
      `{STATE_MISMATCH, COUNT_MISMATCH, LIVE_PROBE}` when a fence refuses. Neither route
      is journalled and both stay reachable while the bulkhead is saturated.
+   - `expectedConsecutiveFailures` is required: it is a boxed `Integer` with `@NotNull`,
+     `@Min(0)` and `@Max(Integer.MAX_VALUE)`, so a missing or `null` value is a `400`
+     `VALIDATION_ERROR` decided by request validation before the `quarantineId` lookup;
+     it is never reported as `404`/`409`.
 
 #### Maintenance Scheduling Utility
 1. `GET /api/v1/utils/maintenance/passes`
