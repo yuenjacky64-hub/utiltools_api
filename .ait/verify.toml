@@ -6,5 +6,5 @@
 # "no tests ran". Pin the real contract used by Plan §8 DOD-01.
 [[command]]
 name = "test"
-run = "bash ./mvnw -q clean test"
+run = "bash ./mvnw -B clean test"
 timeout_sec = 900
