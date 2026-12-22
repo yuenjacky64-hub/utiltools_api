@@ -250,7 +250,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/rate-limit/status` | Read the caller's sliding-window limit, remaining, resetAt and allowed without consuming rate limit budget |
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
 | `GET` | `/api/v1/utils/bulkhead/quarantine` | Read-only inspection of the per-client quarantine registry: the effective `threshold`/`cooldownMs`, the `quarantinedClients`/`halfOpenClients`/`trackedClients` aggregates, a bounded `entries` list keyed by opaque `quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded newest-first `transitions` log; reachable while the bulkhead is saturated |
-| `POST` | `/api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | Operator reset of **exactly one** quarantined client: requires a body with `expectedState` (`OPEN`/`HALF_OPEN`/`CLOSED`) and the live `expectedConsecutiveFailures`, and is fenced on id, state, counter and any live `HALF_OPEN` probe; closes that entry to `CLOSED` and returns the reset `quarantineId`, `previousState`, `state` (`CLOSED`), `consecutiveFailures` (`0`), `operatorResetCount` and the reset instant `at`; `404` `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown id, `409` `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` `STATE_MISMATCH`/`COUNT_MISMATCH`/`LIVE_PROBE` when a fence refuses (nothing is mutated); reachable while the bulkhead is saturated |
+| `POST` | `/api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | Operator reset of **exactly one** quarantined client: requires a body with `expectedState` (`OPEN`/`HALF_OPEN`/`CLOSED`) and the live `expectedConsecutiveFailures`, and is fenced on id, state, counter and any live `HALF_OPEN` probe; closes that entry to `CLOSED` and returns the reset `quarantineId`, `previousState`, `state` (`CLOSED`), `consecutiveFailures` (`0`), `operatorResetCount` and the reset instant `at`; `404` `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown id, `409` `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` `STATE_MISMATCH`/`COUNT_MISMATCH`/`LIVE_PROBE` when a fence refuses (nothing is mutated), and `400` `VALIDATION_ERROR` for a missing, `null` or negative `expectedConsecutiveFailures` — request validation precedes the `quarantineId` lookup, so a malformed body is never reported as `404`/`409`; reachable while the bulkhead is saturated |
 
 ---
 
@@ -4246,7 +4246,9 @@ name in the message.
 The quarantine registry itself is inspected and reset through
 `GET /api/v1/utils/bulkhead/quarantine` and
 `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` — both remain reachable while the
-bulkhead is saturated, and neither exposes a raw client key.
+bulkhead is saturated, and neither exposes a raw client key. Reset request bodies are validated
+before any `quarantineId` lookup: a body that omits `expectedConsecutiveFailures` or names it as
+`null` is a `400` `VALIDATION_ERROR` and mutates nothing.
 
 ---
 
