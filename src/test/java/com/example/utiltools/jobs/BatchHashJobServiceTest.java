@@ -3940,32 +3940,36 @@ class BatchHashJobServiceTest {
         AuditJournalService journal = newJournal();
         MutableJobClock clock = new MutableJobClock(LEASE_START);
         LeaseCryptoService crypto = new LeaseCryptoService("stalled");
-        service = new BatchHashJobService(crypto, 1, 10, 300, 3, LEASE_SECONDS, 5000, clock, journal);
+        try {
+            service = new BatchHashJobService(crypto, 1, 10, 300, 3, LEASE_SECONDS, 5000, clock, journal);
 
-        RequestContext.set("req-reaper001");
-        BatchHashJobResponse accepted = service.submit(
-                new BatchHashRequest("SHA-256", List.of("stalled"), null, null));
-        assertThat(crypto.awaitEntered("stalled")).isTrue();
-        RequestContext.clear();
+            RequestContext.set("req-reaper001");
+            BatchHashJobResponse accepted = service.submit(
+                    new BatchHashRequest("SHA-256", List.of("stalled"), null, null));
+            assertThat(crypto.awaitEntered("stalled")).isTrue();
+            RequestContext.clear();
 
-        clock.advanceSeconds(LEASE_SECONDS);
-        assertThat(service.reapExpiredExecutions(clock.instant())).isEqualTo(1);
-        BatchHashJobResponse reaped = service.getJob(accepted.jobId());
-        assertThat(reaped.status()).isEqualTo(JobStatus.FAILED);
-        assertThat(reaped.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
+            clock.advanceSeconds(LEASE_SECONDS);
+            assertThat(service.reapExpiredExecutions(clock.instant())).isEqualTo(1);
+            BatchHashJobResponse reaped = service.getJob(accepted.jobId());
+            assertThat(reaped.status()).isEqualTo(JobStatus.FAILED);
+            assertThat(reaped.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
 
-        List<AuditEntry> reapedEntries = batchHashEntries(journal, accepted.jobId());
-        assertThat(reapedEntries).hasSize(1);
-        AuditEntry reapedEntry = reapedEntries.get(0);
-        assertThat(reapedEntry.state()).isEqualTo(JournalState.FAILED);
-        assertThat(reapedEntry.errorCode()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
-        assertThat(reapedEntry.requestId()).isEqualTo("req-reaper001");
-        assertThat(reaped.attempts()).hasSize(1);
-        assertThat(reaped.attempts().get(0).auditEntryId()).isEqualTo(reapedEntry.id());
+            List<AuditEntry> reapedEntries = batchHashEntries(journal, accepted.jobId());
+            assertThat(reapedEntries).hasSize(1);
+            AuditEntry reapedEntry = reapedEntries.get(0);
+            assertThat(reapedEntry.state()).isEqualTo(JournalState.FAILED);
+            assertThat(reapedEntry.errorCode()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
+            assertThat(reapedEntry.requestId()).isEqualTo("req-reaper001");
+            assertThat(reaped.attempts()).hasSize(1);
+            assertThat(reaped.attempts().get(0).auditEntryId()).isEqualTo(reapedEntry.id());
 
-        // A second pass reaps and journals nothing: the FAILED fence already closed this attempt.
-        assertThat(service.reapExpiredExecutions(clock.instant())).isZero();
-        assertThat(batchHashEntries(journal, accepted.jobId())).hasSize(1);
+            // A second pass reaps and journals nothing: the FAILED fence already closed this attempt.
+            assertThat(service.reapExpiredExecutions(clock.instant())).isZero();
+            assertThat(batchHashEntries(journal, accepted.jobId())).hasSize(1);
+        } finally {
+            crypto.unblock("stalled");
+        }
     }
 
     /**
@@ -4460,32 +4464,36 @@ class BatchHashJobServiceTest {
     void shouldRenewLeaseAndHeartbeatAcrossItemFailures() throws Exception {
         MutableJobClock clock = new MutableJobClock(LEASE_START);
         ItemFaultCryptoService crypto = new ItemFaultCryptoService(Set.of("faulty"), Set.of("stall"));
-        service = new BatchHashJobService(crypto, 1, 10, 300, 3, LEASE_SECONDS, 5000, clock);
+        try {
+            service = new BatchHashJobService(crypto, 1, 10, 300, 3, LEASE_SECONDS, 5000, clock);
 
-        // Item 0 fails, item 1 stalls: the batch survives the failure with the lease still live.
-        BatchHashJobResponse accepted = service.submit(
-                new BatchHashRequest("SHA-256", List.of("faulty", "stall", "tail"), null, null));
-        assertThat(crypto.awaitEntered("stall")).isTrue();
-        BatchHashJobResponse running = service.getJob(accepted.jobId());
-        assertThat(running.status()).isEqualTo(JobStatus.RUNNING);
-        assertThat(running.failedItems()).containsExactly(0);
-        assertThat(running.executionLeaseExpiresAt()).isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
+            // Item 0 fails, item 1 stalls: the batch survives the failure with the lease still live.
+            BatchHashJobResponse accepted = service.submit(
+                    new BatchHashRequest("SHA-256", List.of("faulty", "stall", "tail"), null, null));
+            assertThat(crypto.awaitEntered("stall")).isTrue();
+            BatchHashJobResponse running = service.getJob(accepted.jobId());
+            assertThat(running.status()).isEqualTo(JobStatus.RUNNING);
+            assertThat(running.failedItems()).containsExactly(0);
+            assertThat(running.executionLeaseExpiresAt()).isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
 
-        // A heartbeat after the item failure still extends the running attempt.
-        clock.advanceSeconds(LEASE_SECONDS - 1);
-        BatchHashJobResponse renewed = service.heartbeat(accepted.jobId());
-        assertThat(renewed.lastHeartbeatAt()).isEqualTo(clock.instant());
-        assertThat(renewed.executionLeaseExpiresAt()).isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
-        assertThat(renewed.failedItems()).containsExactly(0);
+            // A heartbeat after the item failure still extends the running attempt.
+            clock.advanceSeconds(LEASE_SECONDS - 1);
+            BatchHashJobResponse renewed = service.heartbeat(accepted.jobId());
+            assertThat(renewed.lastHeartbeatAt()).isEqualTo(clock.instant());
+            assertThat(renewed.executionLeaseExpiresAt()).isEqualTo(clock.instant().plusSeconds(LEASE_SECONDS));
+            assertThat(renewed.failedItems()).containsExactly(0);
 
-        // Let the lease lapse: the reaper still moves the job to FAILED with the unchanged error code.
-        clock.advanceSeconds(LEASE_SECONDS);
-        assertThat(service.reapExpiredExecutions(clock.instant())).isEqualTo(1);
-        BatchHashJobResponse reaped = service.getJob(accepted.jobId());
-        assertThat(reaped.status()).isEqualTo(JobStatus.FAILED);
-        assertThat(reaped.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
-        assertThat(reaped.results()).isNull();
-        assertThat(crypto.count("tail")).isZero();
+            // Let the lease lapse: the reaper still moves the job to FAILED with the unchanged error code.
+            clock.advanceSeconds(LEASE_SECONDS);
+            assertThat(service.reapExpiredExecutions(clock.instant())).isEqualTo(1);
+            BatchHashJobResponse reaped = service.getJob(accepted.jobId());
+            assertThat(reaped.status()).isEqualTo(JobStatus.FAILED);
+            assertThat(reaped.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
+            assertThat(reaped.results()).isNull();
+            assertThat(crypto.count("tail")).isZero();
+        } finally {
+            crypto.unblock("stall");
+        }
     }
 
     /**

@@ -49,6 +49,11 @@ class ContactSubmissionServiceTest {
 
     @AfterEach
     void tearDown() {
+        if (dispatcher != null) {
+            dispatcher.holdAll = false;
+            dispatcher.holdGenerations.clear();
+            dispatcher.release().countDown();
+        }
         if (service != null) {
             service.shutdown();
         }
