@@ -131,8 +131,10 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
      `utiltools.bulkhead.quarantine-threshold` (`3`, `1..100`),
      `utiltools.bulkhead.quarantine-cooldown-ms` (`30000`, `0..3600000`),
      `utiltools.bulkhead.quarantine-max-tracked-clients` (`1024`, `1..100000`) and
-     `utiltools.bulkhead.quarantine-transition-log-capacity` (`128`, `1..4096`). Every numeric bound is
-     validated at startup and fails the application with the offending property name in the message.
+     `utiltools.bulkhead.quarantine-transition-log-capacity` (`128`, `1..4096`), plus
+     `utiltools.bulkhead.max-concurrent-per-client` (`0`, `0` or `1..maxConcurrent`). Every numeric
+     bound is validated at startup and fails the application with the offending property name in the
+     message.
 
 9. **Maintenance Scheduling (`/api/v1/utils/maintenance`)**:
    - Scheduler passes, their per-pass reset guards and the scheduler clock.

@@ -106,6 +106,64 @@ class BulkheadConfigTest {
     }
 
     @Test
+    @DisplayName("max-concurrent-per-client defaults to 0, binds 0 and maxConcurrent, and rejects out-of-range values")
+    void maxConcurrentPerClientBindsAndRejectsOutOfRange() {
+        // Default: no per-client cap, so today's work-conserving behaviour is untouched.
+        new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesOnlyConfig.class)
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx.getBean(BulkheadProperties.class).maxConcurrentPerClient()).isZero();
+                });
+
+        // Explicit 0 disables the cap.
+        new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesOnlyConfig.class)
+                .withPropertyValues("utiltools.bulkhead.max-concurrent=4",
+                        "utiltools.bulkhead.max-concurrent-per-client=0")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    BulkheadProperties properties = ctx.getBean(BulkheadProperties.class);
+                    assertThat(properties.maxConcurrent()).isEqualTo(4);
+                    assertThat(properties.maxConcurrentPerClient()).isZero();
+                });
+
+        // The cap may equal maxConcurrent: the upper bound is inclusive.
+        new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesOnlyConfig.class)
+                .withPropertyValues("utiltools.bulkhead.max-concurrent=4",
+                        "utiltools.bulkhead.max-concurrent-per-client=4")
+                .run(ctx -> {
+                    assertThat(ctx).hasNotFailed();
+                    assertThat(ctx.getBean(BulkheadProperties.class).maxConcurrentPerClient())
+                            .isEqualTo(4);
+                });
+
+        // Negative and greater-than-maxConcurrent values fail startup naming the offending property.
+        new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesOnlyConfig.class)
+                .withPropertyValues("utiltools.bulkhead.max-concurrent=4",
+                        "utiltools.bulkhead.max-concurrent-per-client=-1")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                            .hasStackTraceContaining("utiltools.bulkhead.max-concurrent-per-client");
+                });
+
+        new ApplicationContextRunner()
+                .withUserConfiguration(PropertiesOnlyConfig.class)
+                .withPropertyValues("utiltools.bulkhead.max-concurrent=4",
+                        "utiltools.bulkhead.max-concurrent-per-client=5")
+                .run(ctx -> {
+                    assertThat(ctx).hasFailed();
+                    assertThat(ctx.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                            .hasStackTraceContaining("utiltools.bulkhead.max-concurrent-per-client");
+                });
+    }
+
+    @Test
     @DisplayName("maxWaitMs=60001 fails startup naming the offending property")
     void excessiveMaxWaitFailsStartup() {
         new ApplicationContextRunner()

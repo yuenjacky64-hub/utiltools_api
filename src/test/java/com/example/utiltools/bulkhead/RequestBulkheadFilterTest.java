@@ -801,4 +801,110 @@ class RequestBulkheadFilterTest {
         assertThat(exploding.snapshot().rejectedTotal()).isZero();
         assertThat(exploding.snapshot().waitingClients()).isZero();
     }
+
+    private static final String CAPPED_CLIENT = "198.51.100.23";
+
+    private static BulkheadProperties cappedProperties(int maxConcurrent, int maxConcurrentPerClient) {
+        return new BulkheadProperties(true, maxConcurrent, 0L, true, true, 3, 30_000L, 1_024, 128,
+                maxConcurrentPerClient);
+    }
+
+    private static MockHttpServletRequest cappedRequest() {
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", UTILS_PATH);
+        request.setRemoteAddr(CAPPED_CLIENT);
+        return request;
+    }
+
+    @Test
+    @DisplayName("async complete/error/timeout release the capped client's count once so its next "
+            + "request is admitted only after the permit actually releases, and a listener-"
+            + "registration race releases it exactly once too")
+    void asyncReleasePathsDecrementPerClientCountExactlyOnce() throws Exception {
+        for (String terminal : List.of("complete", "error", "timeout")) {
+            BulkheadProperties properties = cappedProperties(4, 1);
+            RequestBulkhead bulkhead = new RequestBulkhead(properties);
+            RequestBulkheadFilter filter = filter(bulkhead, properties);
+
+            AsyncMockRequest asyncRequest = new AsyncMockRequest(UTILS_PATH);
+            asyncRequest.setRemoteAddr(CAPPED_CLIENT);
+            RecordingAsyncContext asyncContext = asyncRequest.asyncContext();
+            filter.doFilter(asyncRequest, new MockHttpServletResponse(), (req, res) -> {
+                ((jakarta.servlet.http.HttpServletRequest) req).startAsync();
+            });
+
+            assertThat(bulkhead.snapshot().active()).as("%s: permit held by the async cycle", terminal)
+                    .isEqualTo(1);
+            assertThat(bulkhead.clientActiveCounts()).containsOnlyKeys(CAPPED_CLIENT)
+                    .containsEntry(CAPPED_CLIENT, 1);
+
+            // While the async cycle owns the only permit for this client, the cap refuses the next one.
+            AtomicBoolean whileHeld = new AtomicBoolean();
+            MockHttpServletResponse refused = new MockHttpServletResponse();
+            filter.doFilter(cappedRequest(), refused, (req, res) -> whileHeld.set(true));
+            assertThat(whileHeld).as("%s: capped client refused while its permit is held", terminal)
+                    .isFalse();
+            assertThat(refused.getStatus()).isEqualTo(429);
+            assertThat(bulkhead.clientActiveCounts()).containsEntry(CAPPED_CLIENT, 1);
+
+            Runnable fire = switch (terminal) {
+                case "error" -> asyncContext::fireError;
+                case "timeout" -> asyncContext::fireTimeout;
+                default -> asyncContext::complete;
+            };
+            fire.run();
+            assertThat(bulkhead.snapshot().active()).as("%s releases the permit", terminal).isZero();
+            assertThat(bulkhead.clientActiveCounts())
+                    .as("%s decrements the client count to zero and keeps no zero entry", terminal)
+                    .isEmpty();
+
+            // A repeated terminal event must not push the count below zero or leak a permit.
+            fire.run();
+            assertThat(bulkhead.snapshot().active()).isZero();
+            assertThat(bulkhead.clientActiveCounts()).isEmpty();
+            assertThat(bulkhead.snapshot().available()).isEqualTo(4);
+
+            // Now the capped client's next request is admitted, and its synchronous release returns
+            // the count to zero.
+            AtomicBoolean afterRelease = new AtomicBoolean();
+            filter.doFilter(cappedRequest(), new MockHttpServletResponse(),
+                    (req, res) -> afterRelease.set(true));
+            assertThat(afterRelease).as("%s: next request admitted after the release", terminal).isTrue();
+            assertThat(bulkhead.snapshot().active()).isZero();
+            assertThat(bulkhead.clientActiveCounts()).isEmpty();
+        }
+
+        // A listener-registration race must release the capped client's count exactly once as well.
+        BulkheadProperties raceProperties = cappedProperties(4, 1);
+        RequestBulkhead raceBulkhead = new RequestBulkhead(raceProperties);
+        RequestBulkheadFilter raceFilter = filter(raceBulkhead, raceProperties);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            AsyncMockRequest racing = new AsyncMockRequest(UTILS_PATH) {
+                @Override
+                public AsyncContext getAsyncContext() {
+                    throw new IllegalStateException("async cycle already completed");
+                }
+            };
+            racing.setRemoteAddr(CAPPED_CLIENT);
+
+            raceFilter.doFilter(racing, new MockHttpServletResponse(), (req, res) -> {
+                ((jakarta.servlet.http.HttpServletRequest) req).startAsync();
+            });
+
+            assertThat(raceBulkhead.snapshot().active()).as("attempt %s leaked no permit", attempt)
+                    .isZero();
+            assertThat(raceBulkhead.clientActiveCounts())
+                    .as("attempt %s released the client count exactly once", attempt).isEmpty();
+            assertThat(raceBulkhead.snapshot().available()).isEqualTo(4);
+        }
+
+        // Because the raced permit released, the cap does not refuse this client's next request.
+        AtomicBoolean afterRace = new AtomicBoolean();
+        raceFilter.doFilter(cappedRequest(), new MockHttpServletResponse(),
+                (req, res) -> afterRace.set(true));
+        assertThat(afterRace).isTrue();
+        assertThat(raceBulkhead.snapshot().active()).isZero();
+        assertThat(raceBulkhead.clientActiveCounts()).isEmpty();
+        assertThat(raceBulkhead.snapshot().admittedTotal()).isEqualTo(3);
+        assertThat(raceBulkhead.snapshot().rejectedTotal()).isZero();
+    }
 }

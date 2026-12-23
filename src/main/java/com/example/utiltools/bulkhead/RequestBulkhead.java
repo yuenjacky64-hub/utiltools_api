@@ -43,6 +43,15 @@ import com.example.utiltools.ratelimit.ClientKeyResolver;
  * free permit (work-conserving). A lane exists only while its queue is non-empty, so per-client state
  * is bounded by the number of threads actually waiting, never by caller-supplied keys.</p>
  *
+ * <p>Invariant INV-BULKHEAD-CAP: when {@code utiltools.bulkhead.max-concurrent-per-client} is
+ * positive, a normalized client key may hold at most that many permits at once. The bound is decided
+ * under the same monitor as global admission: a capped client is refused (when no queueing) or stays
+ * parked in its own lane without consuming a permit, and its lane is skipped — not dropped — by the
+ * round-robin selector until a permit release lowers its count. The per-client count map holds only
+ * clients currently holding a permit, so it is bounded by live permits, never by caller-supplied
+ * keys. With {@code 0} (the default) the bound is disabled and the work-conserving behaviour above
+ * is unchanged.</p>
+ *
  * <p>With {@code utiltools.bulkhead.per-client-fairness=false} every caller is enqueued in a single
  * arrival-ordered lane, which reproduces the previous global FIFO ordering exactly, using the same
  * accounting.</p>
@@ -74,6 +83,7 @@ public class RequestBulkhead {
 
     private final BulkheadProperties properties;
     private final int maxConcurrent;
+    private final int maxConcurrentPerClient;
     private final boolean perClientFairness;
     private final Clock clock;
     private final boolean quarantineEnabled;
@@ -83,6 +93,8 @@ public class RequestBulkhead {
     private final int quarantineTransitionLogCapacity;
     private final ReentrantLock lock = new ReentrantLock();
     private final ArrayDeque<Lane> lanes = new ArrayDeque<>();
+    /** Permits currently held per normalized client key; entries are removed at zero. */
+    private final Map<String, Integer> clientActive = new LinkedHashMap<>();
     private final Map<String, QuarantineEntry> quarantine = new LinkedHashMap<>();
     private final ArrayDeque<BulkheadQuarantineTransition> transitions = new ArrayDeque<>();
     private int active;
@@ -109,6 +121,7 @@ public class RequestBulkhead {
     public RequestBulkhead(BulkheadProperties properties, Clock clock) {
         this.properties = properties;
         this.maxConcurrent = properties.maxConcurrent();
+        this.maxConcurrentPerClient = properties.maxConcurrentPerClient();
         this.perClientFairness = properties.perClientFairness();
         this.clock = Objects.requireNonNull(clock, "clock");
         this.quarantineEnabled = properties.quarantineEnabled();
@@ -178,8 +191,9 @@ public class RequestBulkhead {
 
             if (maxWaitNanos <= 0L) {
                 // Reject-instead-of-park path: never inserts a lane, never queues.
-                if (active < maxConcurrent) {
+                if (active < maxConcurrent && clientBelowCap(quarantineKey)) {
                     active++;
+                    clientActive.merge(quarantineKey, 1, Integer::sum);
                     admittedTotal.incrementAndGet();
                     if (probeEligible) {
                         long generation = beginProbe(entry, now);
@@ -188,7 +202,7 @@ public class RequestBulkhead {
                             && entry.consecutiveFailures > 0) {
                         entry.consecutiveFailures = 0;
                     }
-                    return Admission.admitted(new Permit(this));
+                    return Admission.admitted(new Permit(this, quarantineKey));
                 }
                 rejectedTotal.incrementAndGet();
                 return Admission.full();
@@ -201,14 +215,14 @@ public class RequestBulkhead {
             waiting++;
             drain();
             if (waiter.state == State.GRANTED) {
-                return Admission.admitted(new Permit(this));
+                return Admission.admitted(waiter.grantedPermit);
             }
 
             long remainingNanos = maxWaitNanos;
             for (;;) {
                 // A grant that lands exactly at the deadline wins: state is tested before the clock.
                 if (waiter.state == State.GRANTED) {
-                    return Admission.admitted(new Permit(this));
+                    return Admission.admitted(waiter.grantedPermit);
                 }
                 if (remainingNanos <= 0L) {
                     cancel(waiter);
@@ -220,7 +234,7 @@ public class RequestBulkhead {
                     if (waiter.state == State.GRANTED) {
                         // The grant won the race: the permit is ours, so never remove the waiter.
                         Thread.currentThread().interrupt();
-                        return Admission.admitted(new Permit(this));
+                        return Admission.admitted(waiter.grantedPermit);
                     }
                     cancel(waiter);
                     Thread.currentThread().interrupt();
@@ -261,7 +275,22 @@ public class RequestBulkhead {
             return new Snapshot(properties.enabled(), maxConcurrent, properties.maxWaitMs(), active,
                     available, waiting, admittedTotal.get(), rejectedTotal.get(), lanes.size(),
                     perClientFairness, quarantinedClients, halfOpenClients, quarantine.size(),
-                    operatorResetCount);
+                    operatorResetCount, maxConcurrentPerClient);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Package-private test seam: a copy of the per-client active permit counts.
+     *
+     * @return immutable view of the per-client active counts, keyed by normalized client key; never
+     *         an empty-valued entry, and its values sum to {@link Snapshot#active()}
+     */
+    Map<String, Integer> clientActiveCounts() {
+        lock.lock();
+        try {
+            return Map.copyOf(clientActive);
         } finally {
             lock.unlock();
         }
@@ -388,30 +417,79 @@ public class RequestBulkhead {
         return lane;
     }
 
+    /** Whether the normalized client key may be granted another permit right now. */
+    private boolean clientBelowCap(String clientKey) {
+        return maxConcurrentPerClient <= 0
+                || clientActive.getOrDefault(clientKey, 0) < maxConcurrentPerClient;
+    }
+
+    /**
+     * The next grantable waiter of one lane: the head when no per-client cap is configured,
+     * otherwise the first waiter whose client is below the cap. With fairness on every waiter in a
+     * lane shares one client key, so this is the head or nothing; with fairness off it lifts a capped
+     * client's waiter out of the shared {@code *} lane's way without removing it from the queue.
+     */
+    private Waiter eligibleWaiter(Lane lane) {
+        if (maxConcurrentPerClient <= 0) {
+            return lane.queue.peekFirst();
+        }
+        for (Waiter waiter : lane.queue) {
+            if (clientBelowCap(waiter.quarantineKey)) {
+                return waiter;
+            }
+        }
+        return null;
+    }
+
     /**
      * The single grant site: called only under {@link #lock}.
      *
      * <p>One iteration admits at most one waiter, so one release can never admit two waiters for the
      * same permit, and the loop stops the moment {@code active} reaches {@code maxConcurrent}.</p>
+     *
+     * <p>Each outer iteration probes every live lane at most once, in the existing round-robin
+     * order. A lane whose client is at the per-client cap is rotated to the tail without dropping its
+     * waiters, so the loop returns with permits still free rather than spinning or stealing the lane's
+     * place in the queue; the release that lowers the cap re-runs this method and admits it.</p>
      */
     private void drain() {
         while (active < maxConcurrent && !lanes.isEmpty()) {
-            Lane lane = lanes.pollFirst();
-            Waiter waiter = lane.queue.pollFirst();
-            if (waiter == null) {
-                // Empty lanes never live in `lanes`; defensive only.
-                continue;
+            int probeBudget = lanes.size();
+            boolean granted = false;
+            while (probeBudget-- > 0) {
+                Lane lane = lanes.pollFirst();
+                if (lane.queue.isEmpty()) {
+                    // Empty lanes never live in `lanes`; defensive only.
+                    continue;
+                }
+                Waiter waiter = eligibleWaiter(lane);
+                if (waiter == null) {
+                    // Client at the per-client cap: keep its waiters parked, keep its turn.
+                    lanes.addLast(lane);
+                    continue;
+                }
+                // The granted waiter leaves its lane; a capped client's waiter skipped over inside the
+                // shared "*" lane stays queued in arrival order.
+                lane.queue.remove(waiter);
+                waiter.state = State.GRANTED;
+                active++;
+                clientActive.merge(waiter.quarantineKey, 1, Integer::sum);
+                admittedTotal.incrementAndGet();
+                waiting--;
+                if (!lane.queue.isEmpty()) {
+                    // Rotate: a served lane cannot be selected again until every other lane had a turn.
+                    lanes.addLast(lane);
+                }
+                waiter.grantedPermit = new Permit(this, waiter.quarantineKey);
+                onPermitGranted(waiter);
+                waiter.signal.signal();
+                granted = true;
+                break;
             }
-            waiter.state = State.GRANTED;
-            active++;
-            admittedTotal.incrementAndGet();
-            waiting--;
-            if (!lane.queue.isEmpty()) {
-                // Rotate: a served lane cannot be selected again until every other lane had a turn.
-                lanes.addLast(lane);
+            if (!granted) {
+                // No eligible lane: stop, permits may remain free for a client at its cap.
+                return;
             }
-            onPermitGranted(waiter);
-            waiter.signal.signal();
         }
     }
 
@@ -598,7 +676,7 @@ public class RequestBulkhead {
     }
 
     /** Releases one held permit and lets the selector admit the next eligible client. */
-    private void releasePermit() {
+    private void releasePermit(String clientKey) {
         lock.lock();
         try {
             if (active > 0) {
@@ -607,6 +685,17 @@ public class RequestBulkhead {
                 // The bound is kept, but an underflow means a permit was released without ever
                 // being counted: surface it at debug level instead of hiding the accounting bug.
                 log.debug("bulkhead permit released with no active permit held; active stays {}", active);
+            }
+            Integer held = clientActive.get(clientKey);
+            if (held != null && held > 0) {
+                if (held == 1) {
+                    clientActive.remove(clientKey);
+                } else {
+                    clientActive.put(clientKey, held - 1);
+                }
+            } else {
+                // Same principle per client: never go negative, never retain a zero-valued entry.
+                log.debug("bulkhead permit released for a client with no active permit held; count stays 0");
             }
             drain();
         } finally {
@@ -643,6 +732,7 @@ public class RequestBulkhead {
         private final String quarantineKey;
         private final long probeGeneration;
         private State state = State.WAITING;
+        private Permit grantedPermit;
 
         private Waiter(Lane lane, Condition signal, String quarantineKey, long probeGeneration) {
             this.lane = lane;
@@ -717,30 +807,35 @@ public class RequestBulkhead {
      * @param halfOpenClients  clients currently in {@code HALF_OPEN}
      * @param trackedClients   clients the quarantine registry currently tracks
      * @param operatorResetCount successful fenced operator resets since start-up
+     * @param maxConcurrentPerClient configured per-client cap; 0 means no per-client cap
      */
     public record Snapshot(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
                            int available, int waiting, long admittedTotal, long rejectedTotal,
                            int waitingClients, boolean perClientFairness, int quarantinedClients,
-                           int halfOpenClients, int trackedClients, long operatorResetCount) {
+                           int halfOpenClients, int trackedClients, long operatorResetCount,
+                           int maxConcurrentPerClient) {
     }
 
     /**
      * A granted admission. {@link #release()} is idempotent: at most one {@code active--} and at most
-     * one selector wake-up happen per permit, whatever the completion path.
+     * one selector wake-up happen per permit, whatever the completion path. The permit carries the
+     * normalized client key it was granted to so the release decrements that client's count too.
      */
     public static final class Permit {
 
         private final RequestBulkhead bulkhead;
+        private final String clientKey;
         private final AtomicBoolean released = new AtomicBoolean();
 
-        private Permit(RequestBulkhead bulkhead) {
+        private Permit(RequestBulkhead bulkhead, String clientKey) {
             this.bulkhead = bulkhead;
+            this.clientKey = clientKey;
         }
 
         /** Releases the permit; later calls are no-ops. */
         public void release() {
             if (released.compareAndSet(false, true)) {
-                bulkhead.releasePermit();
+                bulkhead.releasePermit(clientKey);
             }
         }
 

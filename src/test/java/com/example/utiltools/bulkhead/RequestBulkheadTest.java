@@ -625,4 +625,187 @@ class RequestBulkheadTest {
         // The three-argument constructor stays source-compatible and keeps the switch on.
         assertThat(new BulkheadProperties(true, 4, 0L).perClientFairness()).isTrue();
     }
+
+    private static BulkheadProperties cappedProperties(int maxConcurrent, long maxWaitMs,
+                                                       int maxConcurrentPerClient) {
+        return new BulkheadProperties(true, maxConcurrent, maxWaitMs, true, true, 3, 30_000L,
+                1_024, 128, maxConcurrentPerClient);
+    }
+
+    @Test
+    @DisplayName("a capped client is refused a third permit while another client still gets free ones, "
+            + "and a release admits its parked waiter exactly once")
+    void perClientCapRefusesThirdPermitAndAdmitsParkedWaiterExactlyOnceOnRelease() throws Exception {
+        // Reject-instead-of-park: the capped client is refused while other clients still fit.
+        RequestBulkhead rejectBulkhead = new RequestBulkhead(cappedProperties(4, 0L, 2));
+        List<RequestBulkhead.Permit> capped = new ArrayList<>();
+        capped.add(rejectBulkhead.tryAdmit("client-A").orElseThrow());
+        capped.add(rejectBulkhead.tryAdmit("client-A").orElseThrow());
+
+        assertThat(rejectBulkhead.tryAdmit("client-A")).as("third permit for the capped client")
+                .isEmpty();
+        assertThat(rejectBulkhead.snapshot().active()).as("refusal consumed no permit").isEqualTo(2);
+        assertThat(rejectBulkhead.snapshot().available()).isEqualTo(2);
+        assertThat(rejectBulkhead.snapshot().waiting()).as("refusal inserted no lane").isZero();
+        assertThat(rejectBulkhead.snapshot().waitingClients()).isZero();
+        assertThat(rejectBulkhead.snapshot().rejectedTotal()).isEqualTo(1);
+        assertThat(rejectBulkhead.clientActiveCounts()).containsOnlyKeys("client-A").containsEntry(
+                "client-A", 2);
+
+        Optional<RequestBulkhead.Permit> otherPermit = rejectBulkhead.tryAdmit("client-B");
+        assertThat(otherPermit)
+                .as("another client still obtains a free permit while client-A is at its cap")
+                .isPresent();
+        RequestBulkhead.Permit otherFirst = otherPermit.orElseThrow();
+        assertThat(rejectBulkhead.snapshot().active()).isEqualTo(3);
+        RequestBulkhead.Permit otherSecond = rejectBulkhead.tryAdmit("client-B").orElseThrow();
+        assertThat(rejectBulkhead.snapshot().active()).isEqualTo(4);
+        assertThat(rejectBulkhead.snapshot().available()).isZero();
+        assertThat(rejectBulkhead.tryAdmit("client-C")).as("the shared pool is full for everyone")
+                .isEmpty();
+        assertThat(rejectBulkhead.clientActiveCounts()).containsOnlyKeys("client-A", "client-B")
+                .containsEntry("client-A", 2).containsEntry("client-B", 2);
+        capped.forEach(RequestBulkhead.Permit::release);
+        otherFirst.release();
+        otherSecond.release();
+        assertThat(rejectBulkhead.snapshot().active()).isZero();
+        assertThat(rejectBulkhead.clientActiveCounts()).isEmpty();
+
+        // Waiting path: the capped client parks in its lane without a permit and is admitted by the
+        // single release that lowers its count, exactly once.
+        RequestBulkhead bulkhead = new RequestBulkhead(cappedProperties(4, 5_000L, 2));
+        RequestBulkhead.Permit first = bulkhead.tryAdmit("client-A").orElseThrow();
+        RequestBulkhead.Permit second = bulkhead.tryAdmit("client-A").orElseThrow();
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(2);
+
+        CountDownLatch granted = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        AtomicReference<Optional<RequestBulkhead.Permit>> parked = new AtomicReference<>();
+        Thread waiter = new Thread(() -> {
+            Optional<RequestBulkhead.Permit> permit = bulkhead.tryAdmit("client-A");
+            parked.set(permit);
+            if (permit.isPresent()) {
+                granted.countDown();
+                try {
+                    finish.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                }
+                permit.orElseThrow().release();
+            }
+        }, "bulkhead-capped-waiter");
+        waiter.start();
+        awaitTrue("client-A's third request to park in its lane", () -> bulkhead.snapshot().waiting() == 1);
+
+        RequestBulkhead.Snapshot whileParked = bulkhead.snapshot();
+        assertThat(whileParked.active()).as("a capped waiter consumes no permit").isEqualTo(2);
+        assertThat(whileParked.admittedTotal()).isEqualTo(2);
+        assertThat(whileParked.waitingClients()).isEqualTo(1);
+        assertThat(bulkhead.clientActiveCounts()).containsOnlyKeys("client-A").containsEntry(
+                "client-A", 2);
+
+        // Another client is not blocked by the capped client's parked waiter.
+        RequestBulkhead.Permit forOther = bulkhead.tryAdmit("client-B").orElseThrow();
+        assertThat(bulkhead.snapshot().active()).isEqualTo(3);
+
+        first.release();
+        assertThat(granted.await(5, TimeUnit.SECONDS)).isTrue();
+        RequestBulkhead.Snapshot afterRelease = bulkhead.snapshot();
+        assertThat(afterRelease.active()).isEqualTo(3);
+        assertThat(afterRelease.waiting()).isZero();
+        assertThat(afterRelease.admittedTotal()).as("the parked waiter was admitted exactly once")
+                .isEqualTo(4);
+        assertThat(bulkhead.clientActiveCounts()).containsEntry("client-A", 2)
+                .containsEntry("client-B", 1);
+
+        // A second release with no waiter left changes nothing: no double admission, no double count.
+        second.release();
+        assertThat(bulkhead.snapshot().admittedTotal()).isEqualTo(4);
+        assertThat(bulkhead.snapshot().active()).isEqualTo(2);
+        assertThat(bulkhead.clientActiveCounts()).containsEntry("client-A", 1)
+                .containsEntry("client-B", 1);
+
+        finish.countDown();
+        waiter.join(5_000);
+        assertThat(parked.get()).as("the parked waiter was granted a permit").isPresent();
+        forOther.release();
+
+        RequestBulkhead.Snapshot drained = bulkhead.snapshot();
+        assertThat(drained.active()).isZero();
+        assertThat(drained.available()).isEqualTo(4);
+        assertThat(drained.waiting()).isZero();
+        assertThat(bulkhead.clientActiveCounts()).as("no client key is retained at zero")
+                .isEmpty();
+    }
+
+    private static int sumCounts(RequestBulkhead bulkhead) {
+        return bulkhead.clientActiveCounts().values().stream().mapToInt(Integer::intValue).sum();
+    }
+
+    @Test
+    @DisplayName("default cap 0 preserves work-conserving admission and client counts sum to active")
+    void defaultCapZeroPreservesWorkConservingBehaviourAndClientCountsSumToActive() throws Exception {
+        assertThat(properties(4, 0L).maxConcurrentPerClient()).as("default cap is 0").isZero();
+
+        // Work-conserving: with the cap disabled one client may hold every free permit.
+        RequestBulkhead bulkhead = new RequestBulkhead(properties(4, 0L));
+        List<RequestBulkhead.Permit> held = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            held.add(bulkhead.tryAdmit("client-A").orElseThrow());
+            assertThat(sumCounts(bulkhead)).isEqualTo(bulkhead.snapshot().active());
+        }
+        assertThat(bulkhead.tryAdmit("client-A")).isEmpty();
+        assertThat(bulkhead.clientActiveCounts()).containsOnlyKeys("client-A")
+                .containsEntry("client-A", 4);
+        assertThat(bulkhead.clientActiveCounts().values()).noneMatch(count -> count == 0);
+        assertThat(sumCounts(bulkhead)).isEqualTo(4);
+
+        held.forEach(RequestBulkhead.Permit::release);
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.clientActiveCounts()).as("no zero-valued entry survives release")
+                .isEmpty();
+        assertThat(sumCounts(bulkhead)).isZero();
+
+        // Interrupted admission: the loser leaves no lane, no permit and no zero-valued entry.
+        RequestBulkhead interruptBulkhead = new RequestBulkhead(properties(1, 5_000L));
+        RequestBulkhead.Permit holder = interruptBulkhead.tryAdmit("client-A").orElseThrow();
+        AtomicReference<Optional<RequestBulkhead.Permit>> interrupted = new AtomicReference<>();
+        Thread loser = new Thread(() -> interrupted.set(interruptBulkhead.tryAdmit("client-B")),
+                "bulkhead-interrupted-loser");
+        loser.start();
+        awaitTrue("the waiter to park", () -> interruptBulkhead.snapshot().waiting() == 1);
+        loser.interrupt();
+        loser.join(5_000);
+
+        assertThat(interrupted.get()).as("an interrupted wait admits nothing").isEmpty();
+        RequestBulkhead.Snapshot afterInterrupt = interruptBulkhead.snapshot();
+        assertThat(afterInterrupt.active()).isEqualTo(1);
+        assertThat(afterInterrupt.waiting()).isZero();
+        assertThat(afterInterrupt.waitingClients()).isZero();
+        assertThat(afterInterrupt.rejectedTotal()).isEqualTo(1);
+        assertThat(interruptBulkhead.clientActiveCounts()).containsOnlyKeys("client-A")
+                .containsEntry("client-A", 1);
+        assertThat(interruptBulkhead.clientActiveCounts().values()).noneMatch(count -> count == 0);
+        assertThat(sumCounts(interruptBulkhead)).isEqualTo(afterInterrupt.active());
+        holder.release();
+        assertThat(interruptBulkhead.clientActiveCounts()).isEmpty();
+
+        // Timed-out admission: same accounting, the map still sums to active and keeps no zero entry.
+        RequestBulkhead timeoutBulkhead = new RequestBulkhead(properties(1, 50L));
+        RequestBulkhead.Permit timedHolder = timeoutBulkhead.tryAdmit("client-A").orElseThrow();
+        assertThat(timeoutBulkhead.tryAdmit("client-B")).as("the bounded wait expired").isEmpty();
+
+        RequestBulkhead.Snapshot afterTimeout = timeoutBulkhead.snapshot();
+        assertThat(afterTimeout.active()).isEqualTo(1);
+        assertThat(afterTimeout.waiting()).isZero();
+        assertThat(afterTimeout.waitingClients()).isZero();
+        assertThat(afterTimeout.rejectedTotal()).isEqualTo(1);
+        assertThat(timeoutBulkhead.clientActiveCounts()).containsOnlyKeys("client-A")
+                .containsEntry("client-A", 1);
+        assertThat(timeoutBulkhead.clientActiveCounts().values()).noneMatch(count -> count == 0);
+        assertThat(sumCounts(timeoutBulkhead)).isEqualTo(afterTimeout.active());
+        timedHolder.release();
+        assertThat(timeoutBulkhead.snapshot().active()).isZero();
+        assertThat(timeoutBulkhead.clientActiveCounts()).isEmpty();
+    }
 }

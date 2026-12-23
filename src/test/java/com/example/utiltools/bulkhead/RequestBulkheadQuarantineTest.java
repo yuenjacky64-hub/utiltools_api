@@ -720,4 +720,64 @@ class RequestBulkheadQuarantineTest {
 
         holder.release();
     }
+
+    @Test
+    @DisplayName("a waiter timed out by the per-client cap counts as a wait loss and opens quarantine "
+            + "without leaking a lane entry or a permit")
+    void perClientCapTimeoutAdvancesWaitLossAndOpensQuarantine() {
+        MutableClock clock = new MutableClock(BASE);
+        // Four global permits but one per client: every lost wait below is caused by the cap alone.
+        BulkheadProperties properties = new BulkheadProperties(true, 4, 50L, true, true, 3, 30_000L,
+                1_024, 128, 1);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties, clock);
+        RequestBulkhead.Permit holder = bulkhead.tryAdmit(CLIENT).orElseThrow();
+
+        loseWait(bulkhead, CLIENT);
+        assertThat(bulkhead.snapshot().quarantinedClients()).as("one wait loss is below threshold")
+                .isZero();
+        RequestBulkhead.Snapshot midway = bulkhead.snapshot();
+        assertThat(midway.active()).as("the capped wait consumed no permit").isEqualTo(1);
+        assertThat(midway.available()).isEqualTo(3);
+        assertThat(midway.waiting()).isZero();
+        assertThat(midway.waitingClients()).isZero();
+
+        loseWait(bulkhead, CLIENT);
+        assertThat(bulkhead.snapshot().quarantinedClients()).isZero();
+        loseWait(bulkhead, CLIENT);
+
+        RequestBulkhead.Snapshot opened = bulkhead.snapshot();
+        assertThat(opened.quarantinedClients()).isEqualTo(1);
+        assertThat(opened.halfOpenClients()).isZero();
+        assertThat(opened.rejectedTotal()).isEqualTo(3L);
+        assertThat(opened.active()).as("no active permit was leaked").isEqualTo(1);
+        assertThat(opened.available()).isEqualTo(3);
+        assertThat(opened.waiting()).as("no lane entry was leaked").isZero();
+        assertThat(opened.waitingClients()).isZero();
+        assertThat(bulkhead.clientActiveCounts()).containsOnlyKeys(CLIENT)
+                .containsEntry(CLIENT, 1);
+
+        BulkheadQuarantineListResponse listing = bulkhead.quarantineListing();
+        assertThat(listing.entries()).hasSize(1);
+        BulkheadQuarantineEntry entry = listing.entries().get(0);
+        assertThat(entry.state()).isEqualTo(BulkheadQuarantineState.OPEN);
+        assertThat(entry.consecutiveFailures()).isEqualTo(3);
+        assertThat(entry.nextProbeAt()).isEqualTo(BASE.plusMillis(30_000L));
+        assertThat(entry.quarantineId()).isNotBlank().isNotEqualTo(CLIENT);
+        assertThat(listing.transitions()).hasSize(1);
+        assertThat(listing.transitions().get(0).trigger())
+                .isEqualTo(BulkheadQuarantineTrigger.TIMEOUT_THRESHOLD);
+
+        // The quarantine is keyed by client identity, not by a lane key: another client is unaffected.
+        RequestBulkhead.Permit other = bulkhead.tryAdmit("client-Y").orElseThrow();
+        assertThat(bulkhead.snapshot().active()).isEqualTo(2);
+        other.release();
+        holder.release();
+
+        RequestBulkhead.Snapshot drained = bulkhead.snapshot();
+        assertThat(drained.active()).isZero();
+        assertThat(drained.available()).isEqualTo(4);
+        assertThat(drained.waiting()).isZero();
+        assertThat(drained.quarantinedClients()).as("quarantine outlives the permit").isEqualTo(1);
+        assertThat(bulkhead.clientActiveCounts()).isEmpty();
+    }
 }

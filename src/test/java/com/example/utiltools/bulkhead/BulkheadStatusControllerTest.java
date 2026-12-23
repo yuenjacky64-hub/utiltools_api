@@ -88,7 +88,7 @@ class BulkheadStatusControllerTest {
         assertThat(fields).containsExactlyInAnyOrder("enabled", "maxConcurrent", "maxWaitMs", "active",
                 "available", "waiting", "admittedTotal", "rejectedTotal", "waitingClients",
                 "perClientFairness", "quarantinedClients", "halfOpenClients", "trackedClients",
-                "operatorResetCount");
+                "operatorResetCount", "maxConcurrentPerClient");
 
         first.release();
         second.release();
@@ -217,7 +217,7 @@ class BulkheadStatusControllerTest {
         assertThat(fields).contains("waitingClients", "perClientFairness");
         assertThat(fields).contains("enabled", "maxConcurrent", "maxWaitMs", "active", "available",
                 "waiting", "admittedTotal", "rejectedTotal");
-        assertThat(data.size()).isEqualTo(14);
+        assertThat(data.size()).isEqualTo(15);
         assertThat(body).doesNotContain("203.0.113.5").doesNotContain("198.51.100.7");
 
         RequestBulkhead.Snapshot afterStatus = bulkhead.snapshot();
@@ -235,5 +235,55 @@ class BulkheadStatusControllerTest {
         assertThat(after.rejectedTotal()).isZero();
         assertThat(after.active()).isZero();
         assertThat(after.waitingClients()).isZero();
+    }
+
+    @Test
+    @DisplayName("status reports the configured maxConcurrentPerClient read-only and exposes no client keys")
+    void statusReportsMaxConcurrentPerClientReadOnly() throws Exception {
+        BulkheadProperties properties =
+                new BulkheadProperties(true, 4, 0L, true, true, 3, 30_000L, 1_024, 128, 2);
+        RequestBulkhead bulkhead = new RequestBulkhead(properties);
+
+        mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.maxConcurrent").value(4))
+                .andExpect(jsonPath("$.data.maxConcurrentPerClient").value(2))
+                .andExpect(jsonPath("$.data.active").value(0))
+                .andExpect(jsonPath("$.data.available").value(4));
+
+        // Fill the capped client's two permits and prove neither the status read nor its payload
+        // exposes the client identity or admits anything beyond the configured cap.
+        RequestBulkhead.Permit first = bulkhead.tryAdmit("203.0.113.5").orElseThrow();
+        RequestBulkhead.Permit second = bulkhead.tryAdmit("203.0.113.5").orElseThrow();
+        assertThat(bulkhead.tryAdmit("203.0.113.5")).as("capped client refused a third permit").isEmpty();
+        RequestBulkhead.Snapshot before = bulkhead.snapshot();
+        assertThat(bulkhead.clientActiveCounts()).containsOnlyKeys("203.0.113.5");
+
+        MvcResult result = mockMvc(bulkhead, properties).perform(get(STATUS_PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.maxConcurrentPerClient").value(2))
+                .andExpect(jsonPath("$.data.active").value(2))
+                .andExpect(jsonPath("$.data.available").value(2))
+                .andExpect(jsonPath("$.data.waiting").value(0))
+                .andReturn();
+
+        JsonNode data = objectMapper.readTree(result.getResponse().getContentAsString()).get("data");
+        assertThat(data.get("maxConcurrentPerClient").isInt()).isTrue();
+        assertThat(data.has("clientActive")).isFalse();
+        assertThat(result.getResponse().getContentAsString()).doesNotContain("203.0.113.5");
+        RequestBulkhead.Snapshot after = bulkhead.snapshot();
+        assertThat(after.active()).isEqualTo(before.active());
+        assertThat(after.admittedTotal()).isEqualTo(before.admittedTotal());
+        assertThat(after.rejectedTotal()).isEqualTo(before.rejectedTotal());
+
+        // A second client still obtains a free permit while the first sits at its cap.
+        RequestBulkhead.Permit other = bulkhead.tryAdmit("198.51.100.7").orElseThrow();
+        assertThat(bulkhead.snapshot().active()).isEqualTo(3);
+
+        first.release();
+        second.release();
+        other.release();
+        assertThat(bulkhead.snapshot().active()).isZero();
+        assertThat(bulkhead.clientActiveCounts()).isEmpty();
     }
 }

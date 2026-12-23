@@ -20,11 +20,12 @@ package com.example.utiltools.bulkhead;
  * @param halfOpenClients  clients currently running a {@code HALF_OPEN} probe
  * @param trackedClients   clients the quarantine registry currently tracks
  * @param operatorResetCount successful fenced operator resets since start-up
+ * @param maxConcurrentPerClient configured per-client cap; 0 means no per-client cap
  */
 public record BulkheadStatusResponse(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
                                      int available, int waiting, long admittedTotal,
                                      long rejectedTotal, int waitingClients,
                                      boolean perClientFairness, int quarantinedClients,
                                      int halfOpenClients, int trackedClients,
-                                     long operatorResetCount) {
+                                     long operatorResetCount, int maxConcurrentPerClient) {
 }
