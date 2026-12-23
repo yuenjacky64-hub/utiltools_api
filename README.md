@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1544%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1553%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1544 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1553 unit and integration tests)
 
 ---
 
@@ -176,6 +176,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col |
 | `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes; the optional `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) selects the isolated circuit breaker machine and an absent, blank or malformed header uses the `default` machine (never a `400`), so one caller's `OPEN` machine fast-fails only that fingerprint |
 | `POST` | `/api/v1/utils/json/patch` | Apply an ordered RFC 6902-style patch atomically, with reverse-order rollback and audit |
+| `POST` | `/api/v1/utils/json/patch/generate` | Generate the deterministic RFC 6902 `add`/`remove`/`replace` operations that turn `jsonA` into `jsonB` (objects by member, arrays by index with highest-first trailing removals and ascending appends, `replace` for scalar/type changes including the `""` root, RFC 6901 `~0`/`~1` key escaping, 100-operation cap, both documents fenced at depth 64), returning `operations`, `operationCount` and `summary`, journalled as `JSON_PATCH_GENERATE` |
 | `POST` | `/api/v1/utils/json/merge-patch` | Apply an RFC 7396 merge-patch document (`null` deletes, objects merge recursively, arrays/scalars replace) as a journalled `JSON_MERGE_PATCH` |
 | `POST` | `/api/v1/utils/json/to-ndjson` | Export a JSON array as NDJSON / JSON Lines: one compact value per line, `lineCount` and `sizeBytes`, journalled as `JSON_TO_NDJSON` |
 | `POST` | `/api/v1/utils/json/from-ndjson` | Import NDJSON / JSON Lines into a JSON array: blank lines and CRLF tolerated, errors name the 1-based line number, 10000-record bound, journalled as `JSON_FROM_NDJSON` |
@@ -1833,6 +1834,51 @@ curl -X POST http://localhost:8080/api/v1/utils/json/patch \
 }
 ```
 
+#### D2. Generate an RFC 6902 Patch from Two Documents
+
+`POST /api/v1/utils/json/patch/generate` is the inverse of `/json/patch`: instead of applying a caller-authored
+operation list it emits the deterministic RFC 6902 operations that turn `jsonA` (old side) into `jsonB` (new side).
+Both fields are required JSON documents parsed with the same depth fence (`MAX_DEPTH = 64`) the other JSON routes use.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/json/patch/generate \
+  -H "Content-Type: application/json" \
+  -d '{"jsonA": "{\"a/b\":1,\"list\":[1,2,3]}", "jsonB": "{\"a/b\":9,\"list\":[1]}"}'
+```
+
+**Response (200):**
+
+```json
+{
+  "success": true,
+  "message": "JSON patch generated successfully",
+  "data": {
+    "operations": [
+      { "op": "replace", "path": "/a~1b", "value": 9 },
+      { "op": "remove", "path": "/list/2" },
+      { "op": "remove", "path": "/list/1" }
+    ],
+    "operationCount": 3,
+    "summary": "3 operations: 0 add, 3 remove, 1 replace"
+  }
+}
+```
+
+Generation rules:
+
+- **Objects** are compared by member: a `jsonB`-only member becomes an `add`, a `jsonA`-only member a `remove`, and a
+  common member recurses.
+- **Arrays** are compared by common index; surplus trailing `jsonA` indices are removed **highest-first** so earlier
+  indices stay valid, and missing `jsonB` elements are appended **ascending**.
+- A **scalar or type change** (including the whole-root `""` case, e.g. `1` → `2` or `{"a":1}` → `[1,2]`) becomes a
+  `replace`, the only operation that may carry the empty pointer.
+- Object keys are escaped per RFC 6901 (`~` → `~0`, `/` → `~1`); `value` is present for `add`/`replace` only.
+- Identical documents produce an empty `operations` list and the summary `0 operations: identical documents`.
+- Malformed `jsonA`/`jsonB`, a document deeper than 64 levels or a patch requiring more than **100 operations** is a
+  `400 BAD_REQUEST` (`VALIDATION_ERROR` for a blank field) rather than an invalid or unapplicable patch.
+
+The call is journalled as `JSON_PATCH_GENERATE`, so it replays to the identical response through the audit replay path.
+
 #### E. Declarative Merge Patch (RFC 7396)
 
 `POST /api/v1/utils/json/merge-patch` applies a *merge-patch document* instead of an ordered operation list:
@@ -2310,14 +2356,14 @@ curl -X POST http://localhost:8080/api/v1/utils/json/summary \
 
 ## 🧾 Operation Journal & Replay Verification
 
-All fifty-one journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All fifty-two journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/base85`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
-`json/summary`,
+`json/patch/generate`, `json/summary`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
 `text/diff`, `text/matches`, `text/wrap`, `text/lines`, `text/pad` — are recorded in a **bounded
 in-memory journal** so a failed

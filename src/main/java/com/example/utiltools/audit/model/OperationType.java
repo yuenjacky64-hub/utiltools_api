@@ -47,6 +47,7 @@ public enum OperationType {
     JSON_TO_NDJSON(true),
     JSON_FROM_NDJSON(true),
     JSON_DIFF(true),
+    JSON_PATCH_GENERATE(true),
     JSON_POINTER(true),
     JSON_ESCAPE(true),
     JSON_UNESCAPE(true),

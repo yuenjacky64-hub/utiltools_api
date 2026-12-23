@@ -63,6 +63,8 @@ import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffRequest;
 import com.example.utiltools.json.dto.JsonDiffResponse;
+import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
+import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
 import com.example.utiltools.json.dto.JsonEscapeRequest;
 import com.example.utiltools.json.dto.JsonEscapeResponse;
 import com.example.utiltools.json.dto.JsonFlattenRequest;
@@ -377,6 +379,11 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         return record(OperationType.JSON_DIFF, request, () -> jsonService.diff(request));
     }
 
+    public JsonGeneratePatchResponse generatePatch(JsonGeneratePatchRequest request) {
+        return record(OperationType.JSON_PATCH_GENERATE, request,
+                () -> jsonService.generatePatch(request));
+    }
+
     public JsonPointerResponse pointer(JsonPointerRequest request) {
         return record(OperationType.JSON_POINTER, request, () -> jsonService.pointer(request));
     }
@@ -521,6 +528,8 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             case JSON_TO_NDJSON -> jsonService.toNdjson((JsonToNdjsonRequest) request);
             case JSON_FROM_NDJSON -> jsonService.fromNdjson((JsonFromNdjsonRequest) request);
             case JSON_DIFF -> jsonService.diff((JsonDiffRequest) request);
+            case JSON_PATCH_GENERATE -> jsonService.generatePatch(
+                    (JsonGeneratePatchRequest) request);
             case JSON_POINTER -> jsonService.pointer((JsonPointerRequest) request);
             case JSON_ESCAPE -> jsonService.escape((JsonEscapeRequest) request);
             case JSON_UNESCAPE -> jsonService.unescape((JsonUnescapeRequest) request);
