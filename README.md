@@ -4274,14 +4274,17 @@ Setting all four `utiltools.ratelimit.costs.*` values to `1` restores unit-value
 `RequestBulkheadFilter` is the sibling admission gate on the same `/api/v1/utils/**` requests: it
 admits at most `max-concurrent` in-flight requests, parks a caller for at most `max-wait-ms`, and
 keys its per-client quarantine on the resolved `ClientKeyResolver` key (see
-[Rate Limiting](#-rate-limiting)). The whole surface binds under `utiltools.bulkhead`; every numeric
-bound is validated at startup and a bad value fails the application with the offending property
-name in the message.
+[Rate Limiting](#-rate-limiting)). `per-client-fairness` orders admission (round-robin across waiting
+clients) while `max-concurrent-per-client` bounds it: with the cap set, one client can no longer
+hold every free permit. The whole surface binds under `utiltools.bulkhead`; every numeric bound is
+validated at startup and a bad value fails the application with the offending property name in the
+message.
 
 | Property | Default | Purpose |
 | :--- | :--- | :--- |
 | `utiltools.bulkhead.enabled` | `true` | Master switch for the filter; `false` passes every request through with no permit, no counters and no quarantine |
 | `utiltools.bulkhead.max-concurrent` | `64` | Permits (concurrent in-flight requests) the bulkhead admits; a value below `1` fails startup |
+| `utiltools.bulkhead.max-concurrent-per-client` | `0` | Ceiling on the permits one client (normalized `ClientKeyResolver` key) may hold at once. `0` disables the cap and keeps the work-conserving behaviour; `1..maxConcurrent` bounds one client's concurrent permits while the other permits stay available to other clients; anything else (negative, or greater than `max-concurrent`) fails startup. The cap never overrides `max-concurrent`: a grant requires both. A waiter whose client is at the cap stays parked in its lane, still loses its bounded wait, and still counts towards `quarantine-threshold` |
 | `utiltools.bulkhead.max-wait-ms` | `0` | Bounded wait for a free permit; `0` rejects immediately with `429 BULKHEAD_FULL` instead of parking a worker thread. Range `0..60000`; outside fails startup |
 | `utiltools.bulkhead.per-client-fairness` | `true` | Round-robin admission (one waiter per client lane per round) so a deep single-client backlog cannot starve a new caller; `false` restores the single arrival-ordered FIFO lane with identical accounting |
 | `utiltools.bulkhead.quarantine-enabled` | `true` | Master switch for the per-client quarantine machine; `false` records no timeouts, fast-fails no client and appends no transition |

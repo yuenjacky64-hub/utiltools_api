@@ -41,7 +41,8 @@ public class BulkheadStatusController {
     @Operation(summary = "Inspect the process-wide inbound request bulkhead",
             description = "Returns enabled, maxConcurrent, maxWaitMs, active, available, waiting, "
                     + "admittedTotal, rejectedTotal, waitingClients, perClientFairness and the "
-                    + "quarantine aggregates without admitting, denying or consuming anything")
+                    + "quarantine aggregates plus maxConcurrentPerClient without admitting, denying "
+                    + "or consuming anything")
     public ApiResponse<BulkheadStatusResponse> status() {
         RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
         return ApiResponse.success(
@@ -50,7 +51,8 @@ public class BulkheadStatusController {
                         snapshot.waiting(), snapshot.admittedTotal(), snapshot.rejectedTotal(),
                         snapshot.waitingClients(), snapshot.perClientFairness(),
                         snapshot.quarantinedClients(), snapshot.halfOpenClients(),
-                        snapshot.trackedClients(), snapshot.operatorResetCount()),
+                        snapshot.trackedClients(), snapshot.operatorResetCount(),
+                        snapshot.maxConcurrentPerClient()),
                 "Bulkhead status retrieved");
     }
 

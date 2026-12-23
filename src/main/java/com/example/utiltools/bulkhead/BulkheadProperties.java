@@ -17,6 +17,12 @@ import org.springframework.boot.context.properties.bind.DefaultValue;
  * newly arriving caller; off, every caller shares one arrival-ordered FIFO lane — the previous global
  * ordering — with identical accounting.</p>
  *
+ * <p>{@code max-concurrent-per-client} bounds how many of the instantaneous permits one normalized
+ * client key may hold at the same time: {@code 0} (the default) disables the bound and keeps the
+ * work-conserving behaviour where one active client may hold every free permit; a value in
+ * {@code 1..max-concurrent} caps one client at that many concurrent permits while leaving the
+ * remaining permits to the other clients.</p>
+ *
  * <p>The {@code quarantine-*} block configures the per-client quarantine machine: only an attempt that
  * entered a wait lane and lost its bounded wait counts towards {@code quarantine-threshold}, an
  * {@code OPEN} client fails fast for {@code quarantine-cooldown-ms}, then exactly one
@@ -34,7 +40,8 @@ public record BulkheadProperties(
         @DefaultValue("3") int quarantineThreshold,
         @DefaultValue("30000") long quarantineCooldownMs,
         @DefaultValue("1024") int quarantineMaxTrackedClients,
-        @DefaultValue("128") int quarantineTransitionLogCapacity
+        @DefaultValue("128") int quarantineTransitionLogCapacity,
+        @DefaultValue("0") int maxConcurrentPerClient
 ) {
 
     /**
@@ -42,7 +49,7 @@ public record BulkheadProperties(
      * and the whole quarantine block default to their bound defaults.
      */
     public BulkheadProperties(boolean enabled, int maxConcurrent, long maxWaitMs) {
-        this(enabled, maxConcurrent, maxWaitMs, true, true, 3, 30_000L, 1_024, 128);
+        this(enabled, maxConcurrent, maxWaitMs, true, true, 3, 30_000L, 1_024, 128, 0);
     }
 
     /**
@@ -51,7 +58,21 @@ public record BulkheadProperties(
      */
     public BulkheadProperties(boolean enabled, int maxConcurrent, long maxWaitMs,
                               boolean perClientFairness) {
-        this(enabled, maxConcurrent, maxWaitMs, perClientFairness, true, 3, 30_000L, 1_024, 128);
+        this(enabled, maxConcurrent, maxWaitMs, perClientFairness, true, 3, 30_000L, 1_024, 128, 0);
+    }
+
+    /**
+     * Nine-argument form kept source-compatible for the existing canonical call sites: the per-client
+     * concurrency cap defaults to {@code 0} (no per-client cap).
+     */
+    public BulkheadProperties(boolean enabled, int maxConcurrent, long maxWaitMs,
+                              boolean perClientFairness, boolean quarantineEnabled,
+                              int quarantineThreshold, long quarantineCooldownMs,
+                              int quarantineMaxTrackedClients,
+                              int quarantineTransitionLogCapacity) {
+        this(enabled, maxConcurrent, maxWaitMs, perClientFairness, quarantineEnabled,
+                quarantineThreshold, quarantineCooldownMs, quarantineMaxTrackedClients,
+                quarantineTransitionLogCapacity, 0);
     }
 
     @ConstructorBinding
@@ -63,6 +84,11 @@ public record BulkheadProperties(
         if (maxWaitMs < 0 || maxWaitMs > 60_000L) {
             throw new IllegalArgumentException(
                     "utiltools.bulkhead.max-wait-ms must be between 0 and 60000, got " + maxWaitMs);
+        }
+        if (maxConcurrentPerClient < 0 || maxConcurrentPerClient > maxConcurrent) {
+            throw new IllegalArgumentException(
+                    "utiltools.bulkhead.max-concurrent-per-client must be 0 (no per-client cap) or "
+                            + "between 1 and " + maxConcurrent + ", got " + maxConcurrentPerClient);
         }
         if (quarantineThreshold < 1 || quarantineThreshold > 100) {
             throw new IllegalArgumentException(
