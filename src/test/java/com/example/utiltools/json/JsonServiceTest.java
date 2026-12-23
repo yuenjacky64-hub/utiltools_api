@@ -14,6 +14,8 @@ import com.example.utiltools.json.dto.JsonFromNdjsonRequest;
 import com.example.utiltools.json.dto.JsonFlattenResponse;
 import com.example.utiltools.json.dto.JsonFormatRequest;
 import com.example.utiltools.json.dto.JsonFormatResponse;
+import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
+import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
 import com.example.utiltools.json.dto.JsonMergePatchRequest;
 import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPatchOperation;
@@ -1153,6 +1155,164 @@ class JsonServiceTest {
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("jsonB content is required");
             assertThat(validator.validate(new JsonDiffRequest("{}", "{}"))).isEmpty();
+        }
+    }
+
+    // ---------------------------------------------------------------- JSON Patch generation
+
+    @Test
+    @DisplayName("Should generate a patch that applies through the patch route endpoint for every shape")
+    void generatedPatchRoundTripsThroughApplyPatch() {
+        List<String[]> cases = List.of(
+                new String[]{"{\"a\":1,\"b\":2}", "{\"a\":1,\"b\":3,\"c\":[1,2]}"},
+                new String[]{"{\"list\":[1,2,3]}", "{\"list\":[1,9]}"},
+                new String[]{"{\"list\":[1]}", "{\"list\":[1,2,3]}"},
+                new String[]{"{\"a\":{\"b\":{\"c\":1}},\"drop\":true}", "{\"a\":{\"b\":{\"c\":2,\"d\":null}}}"},
+                new String[]{"{\"a/b\":1,\"m~n\":{\"x/y\":2}}", "{\"a/b\":9,\"m~n\":{\"x/y\":8,\"p/q\":0}}"},
+                new String[]{"{\"a\":1}", "[1,2]"},
+                new String[]{"1", "2"},
+                new String[]{"{\"a\":1}", "{\"a\":1}"});
+
+        for (String[] pair : cases) {
+            JsonGeneratePatchResponse generated = jsonService.generatePatch(
+                    new JsonGeneratePatchRequest(pair[0], pair[1]));
+
+            assertThat(generated.operationCount()).isEqualTo(generated.operations().size());
+            for (JsonPatchOperation operation : generated.operations()) {
+                assertThat(operation.op()).isIn("add", "remove", "replace");
+                assertThat(operation.path()).isNotNull();
+                if ("remove".equals(operation.op())) {
+                    assertThat(operation.value()).isNull();
+                } else {
+                    assertThat(operation.value()).isNotNull();
+                }
+            }
+
+            JsonPatchResponse applied = jsonService.patch(
+                    new JsonPatchRequest(pair[0], generated.operations(), null));
+            assertThat(applied.resultJson()).isEqualTo(readTree(pair[1]));
+            assertThat(applied.operationsApplied()).isEqualTo(generated.operationCount());
+            assertThat(applied.operationsRolledBack()).isZero();
+        }
+    }
+
+    @Test
+    @DisplayName("Should describe escaping, root replacement and the empty diff in generated operations")
+    void generatePatchEscapesKeysReplacesRootAndReportsNoOpsWhenIdentical() {
+        JsonGeneratePatchResponse escaped = jsonService.generatePatch(new JsonGeneratePatchRequest(
+                "{\"a/b\":1,\"m~n\":{\"x/y\":2}}", "{\"a/b\":9,\"m~n\":{\"x/y\":8,\"p/q\":0}}"));
+
+        assertThat(escaped.operations()).extracting(JsonPatchOperation::op, JsonPatchOperation::path)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("replace", "/a~1b"),
+                        org.assertj.core.groups.Tuple.tuple("replace", "/m~0n/x~1y"),
+                        org.assertj.core.groups.Tuple.tuple("add", "/m~0n/p~1q"));
+        assertThat(escaped.operationCount()).isEqualTo(3);
+        assertThat(escaped.summary()).isEqualTo("3 operations: 1 add, 0 remove, 2 replace");
+
+        JsonGeneratePatchResponse root = jsonService.generatePatch(new JsonGeneratePatchRequest("1", "2"));
+
+        assertThat(root.operations()).extracting(JsonPatchOperation::op, JsonPatchOperation::path)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("replace", ""));
+        assertThat(root.summary()).isEqualTo("1 operations: 0 add, 0 remove, 1 replace");
+
+        JsonGeneratePatchResponse identical = jsonService.generatePatch(
+                new JsonGeneratePatchRequest("{\"a\":[1,{\"b\":null}]}", "{\"a\":[1,{\"b\":null}]}"));
+
+        assertThat(identical.operations()).isEmpty();
+        assertThat(identical.operationCount()).isZero();
+        assertThat(identical.summary()).isEqualTo("0 operations: identical documents");
+    }
+
+    @Test
+    @DisplayName("Should generate one remove per surplus array index, highest index first")
+    void generatePatchRemovesSurplusArrayIndicesHighestFirstThenAppends() {
+        JsonGeneratePatchResponse response = jsonService.generatePatch(
+                new JsonGeneratePatchRequest("{\"d\":[1,2,3]}", "{\"d\":[9,2]}"));
+
+        assertThat(response.operations()).extracting(JsonPatchOperation::op, JsonPatchOperation::path)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("replace", "/d/0"),
+                        org.assertj.core.groups.Tuple.tuple("remove", "/d/2"));
+        assertThat(response.summary()).isEqualTo("2 operations: 0 add, 1 remove, 1 replace");
+
+        JsonGeneratePatchResponse shrunk = jsonService.generatePatch(
+                new JsonGeneratePatchRequest("{\"d\":[1,2,3,4]}", "{\"d\":[1]}"));
+
+        assertThat(shrunk.operations()).extracting(JsonPatchOperation::op, JsonPatchOperation::path)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("remove", "/d/3"),
+                        org.assertj.core.groups.Tuple.tuple("remove", "/d/2"),
+                        org.assertj.core.groups.Tuple.tuple("remove", "/d/1"));
+        assertThat(shrunk.summary()).isEqualTo("3 operations: 0 add, 3 remove, 0 replace");
+
+        JsonGeneratePatchResponse grown = jsonService.generatePatch(
+                new JsonGeneratePatchRequest("{\"d\":[1]}", "{\"d\":[1,2,3]}"));
+
+        assertThat(grown.operations()).extracting(JsonPatchOperation::op, JsonPatchOperation::path)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("add", "/d/1"),
+                        org.assertj.core.groups.Tuple.tuple("add", "/d/2"));
+        assertThat(grown.summary()).isEqualTo("2 operations: 2 add, 0 remove, 0 replace");
+    }
+
+    @Test
+    @DisplayName("Should reject malformed, too-deep and over-cap generation requests")
+    void generatePatchRejectsInvalidInputAndOverCap() {
+        assertThatThrownBy(() -> jsonService.generatePatch(new JsonGeneratePatchRequest("{", "{}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Invalid JSON content in jsonA: ");
+        assertThatThrownBy(() -> jsonService.generatePatch(new JsonGeneratePatchRequest("{}", "[1,")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Invalid JSON content in jsonB: ");
+
+        String deep = deepDocument(64);
+        String allowed = deepDocument(63);
+        assertThatThrownBy(() -> jsonService.generatePatch(new JsonGeneratePatchRequest(deep, "{\"k\":1}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("jsonA depth must not exceed 64");
+        assertThatThrownBy(() -> jsonService.generatePatch(new JsonGeneratePatchRequest("{\"k\":1}", deep)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("jsonB depth must not exceed 64");
+        assertThat(jsonService.generatePatch(new JsonGeneratePatchRequest(allowed, "{\"k\":1}")).operationCount())
+                .isPositive();
+
+        String overCap = flatDocument(101);
+        assertThatThrownBy(() -> jsonService.generatePatch(new JsonGeneratePatchRequest("{}", overCap)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("patch generation must not contain more than 100 operations");
+        assertThat(jsonService.generatePatch(new JsonGeneratePatchRequest("{}", flatDocument(100))).operationCount())
+                .isEqualTo(100);
+    }
+
+    @Test
+    @DisplayName("Should validate the generation request fields")
+    void shouldValidateJsonGeneratePatchRequest() {
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+            assertThat(validator.validate(new JsonGeneratePatchRequest("", "{}")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("jsonA is required");
+            assertThat(validator.validate(new JsonGeneratePatchRequest("{}", " ")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("jsonB is required");
+            assertThat(validator.validate(new JsonGeneratePatchRequest("{}", "{}"))).isEmpty();
+        }
+    }
+
+    private static String deepDocument(int wrappingLevels) {
+        String nested = "1";
+        for (int i = 0; i < wrappingLevels; i++) {
+            nested = "{\"k\":" + nested + "}";
+        }
+        return nested;
+    }
+
+    private JsonNode readTree(String json) {
+        try {
+            return new ObjectMapper().readTree(json);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(e);
         }
     }
 

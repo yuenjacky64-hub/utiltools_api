@@ -849,6 +849,142 @@ class JsonControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/json/patch/generate - returns the envelope, round-trips through /patch")
+    void generatePatchReturnsEnvelopeAndOperationDocumentsRules() throws Exception {
+        String jsonA = "{\"a/b\":1,\"list\":[1,2,3],\"gone\":true,\"keep\":{\"x\":1}}";
+        String jsonB = "{\"a/b\":9,\"list\":[1],\"keep\":{\"x\":2},\"fresh\":{\"y\":null}}";
+
+        String generated = mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody(jsonA, jsonB)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("JSON patch generated successfully"))
+                .andExpect(jsonPath("$.data.operationCount").value(6))
+                .andExpect(jsonPath("$.data.operations[0].op").value("replace"))
+                .andExpect(jsonPath("$.data.operations[0].path").value("/a~1b"))
+                .andExpect(jsonPath("$.data.operations[1].op").value("remove"))
+                .andExpect(jsonPath("$.data.operations[1].path").value("/list/2"))
+                .andExpect(jsonPath("$.data.operations[1].value").doesNotExist())
+                .andExpect(jsonPath("$.data.operations[2].path").value("/list/1"))
+                .andExpect(jsonPath("$.data.operations[5].op").value("remove"))
+                .andExpect(jsonPath("$.data.operations[5].path").value("/gone"))
+                .andExpect(jsonPath("$.data.summary")
+                        .value("6 operations: 1 add, 3 remove, 2 replace"))
+                .andReturn().getResponse().getContentAsString();
+
+        JsonNode operations = new ObjectMapper().readTree(generated).path("data").path("operations");
+        String patchBody = new ObjectMapper().writeValueAsString(
+                java.util.Map.of("json", jsonA, "operations", operations));
+
+        String patched = mockMvc.perform(post("/api/v1/utils/json/patch")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(patchBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.operationsApplied").value(6))
+                .andExpect(jsonPath("$.data.operationsRolledBack").value(0))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(new ObjectMapper().readTree(patched).path("data").path("resultJson"))
+                .isEqualTo(new ObjectMapper().readTree(jsonB));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/patch/generate - journals JSON_PATCH_GENERATE and replays identically")
+    void generatePatchJournalsAndReplaysIdentically() throws Exception {
+        String body = generateBody("{\"a\":[1,{\"b\":2}]}", "{\"a\":[1,{\"b\":3}],\"c\":null}");
+
+        String first = mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.operation == 'JSON_PATCH_GENERATE')]").exists())
+                .andReturn().getResponse().getContentAsString();
+        String entryId = entryIdOf(entries, "JSON_PATCH_GENERATE");
+        int entryCount = new ObjectMapper().readTree(entries).path("data").size();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", entryId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"));
+
+        JsonNode afterEntries = new ObjectMapper()
+                .readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString())
+                .path("data");
+        assertThat(afterEntries.size()).isEqualTo(entryCount);
+        for (JsonNode entry : afterEntries) {
+            if (entryId.equals(entry.path("id").asText())) {
+                assertThat(entry.path("operation").asText()).isEqualTo("JSON_PATCH_GENERATE");
+                assertThat(entry.path("state").asText()).isEqualTo("SUCCEEDED");
+            }
+        }
+
+        String second = mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(new ObjectMapper().readTree(second).path("data"))
+                .isEqualTo(new ObjectMapper().readTree(first).path("data"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/patch/generate - rejects malformed, too-deep and over-cap input")
+    void generatePatchRejectsInvalidInput() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{", "{}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("jsonA")));
+
+        mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{}", "[1,")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("jsonB")));
+
+        StringBuilder deep = new StringBuilder("1");
+        for (int i = 0; i < 64; i++) {
+            deep.insert(0, "{\"k\":").append('}');
+        }
+        mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody(deep.toString(), "{}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("depth must not exceed 64")));
+
+        StringBuilder overCap = new StringBuilder("{");
+        for (int i = 0; i <= 100; i++) {
+            if (i > 0) {
+                overCap.append(',');
+            }
+            overCap.append("\"k").append(i).append("\":").append(i);
+        }
+        overCap.append('}');
+        mockMvc.perform(post("/api/v1/utils/json/patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{}", overCap.toString())))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("more than 100 operations")));
+    }
+
+    private static String generateBody(String jsonA, String jsonB) throws Exception {
+        java.util.Map<String, String> payload = new java.util.LinkedHashMap<>();
+        payload.put("jsonA", jsonA);
+        payload.put("jsonB", jsonB);
+        return new ObjectMapper().writeValueAsString(payload);
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/json/to-csv - should export an array of flat objects as RFC 4180 CSV")
     void shouldConvertJsonArrayToCsv() throws Exception {
         String payload = "[{\"a\":\"x,y\",\"b\":\"say \\\"hi\\\"\",\"c\":\"l1\\nl2\",\"n\":null}]";

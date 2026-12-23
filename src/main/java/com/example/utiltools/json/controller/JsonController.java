@@ -16,6 +16,8 @@ import com.example.utiltools.json.dto.JsonFromCsvRequest;
 import com.example.utiltools.json.dto.JsonFromCsvResponse;
 import com.example.utiltools.json.dto.JsonFromNdjsonRequest;
 import com.example.utiltools.json.dto.JsonFromNdjsonResponse;
+import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
+import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
 import com.example.utiltools.json.dto.JsonMergePatchRequest;
 import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPatchRequest;
@@ -240,6 +242,27 @@ public class JsonController {
     public ApiResponse<JsonDiffResponse> diff(@Valid @RequestBody JsonDiffRequest request) {
         JsonDiffResponse result = auditedOperations.diff(request);
         return ApiResponse.success(result, "JSON documents diffed successfully");
+    }
+
+    @PostMapping("/patch/generate")
+    @Operation(summary = "Generate an RFC 6902 JSON Patch from two documents",
+            description = "Compares jsonA with jsonB and returns the ordered RFC 6902 operations that transform "
+                    + "jsonA into jsonB, so the result can be applied through POST /api/v1/utils/json/patch. "
+                    + "Objects are compared member by member: a member only in jsonB becomes an add, a member "
+                    + "only in jsonA a remove, and a common member recurses. Arrays are compared by common "
+                    + "index: surplus trailing jsonA elements are removed highest index first, then missing "
+                    + "trailing jsonB elements are appended in ascending index order. Any scalar or type change "
+                    + "at a path becomes a replace there, and a whole-root change replaces the empty pointer "
+                    + "\"\". Object keys are escaped per RFC 6901 (~ becomes ~0, then / becomes ~1). Each "
+                    + "operation carries op (add, remove or replace), an RFC 6901 path and value for add and "
+                    + "replace only; operationCount equals operations.size() and summary reads '<n> operations: "
+                    + "<a> add, <r> remove, <p> replace' or '0 operations: identical documents'. Malformed "
+                    + "jsonA or jsonB, a document nested deeper than 64 levels and documents requiring more "
+                    + "than 100 operations return 400 BAD_REQUEST.")
+    public ApiResponse<JsonGeneratePatchResponse> generatePatch(
+            @Valid @RequestBody JsonGeneratePatchRequest request) {
+        JsonGeneratePatchResponse result = auditedOperations.generatePatch(request);
+        return ApiResponse.success(result, "JSON patch generated successfully");
     }
 
     @PostMapping("/summary")

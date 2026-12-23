@@ -15,6 +15,8 @@ import com.example.utiltools.json.dto.JsonFromCsvRequest;
 import com.example.utiltools.json.dto.JsonFromCsvResponse;
 import com.example.utiltools.json.dto.JsonFromNdjsonRequest;
 import com.example.utiltools.json.dto.JsonFromNdjsonResponse;
+import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
+import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
 import com.example.utiltools.json.dto.JsonMergePatchRequest;
 import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPatchOperation;
@@ -95,6 +97,8 @@ public class JsonService {
     static final int MAX_NDJSON_RECORDS = 10000;
     /** Most nodes one summary traversal may visit before it refuses the document. */
     static final int MAX_SUMMARY_NODES = 100000;
+    /** Most operations one generated patch may carry before generation refuses the pair. */
+    static final int MAX_GENERATE_OPERATIONS = 100;
     /** Path reported by a diff when the two documents differ only in their root kind or value. */
     private static final String ROOT_PATH = "$";
     private static final int CSV_UNQUOTED = 0;
@@ -1059,6 +1063,85 @@ public class JsonService {
     }
 
     /**
+     * Generates the ordered RFC 6902 operations that turn {@code jsonA} into {@code jsonB}.
+     *
+     * <p>Both documents go through the same {@link #parseTree} helper and {@link #MAX_DEPTH} fence
+     * as {@link #diff}. Objects are walked member by member (a B-only member becomes an {@code add},
+     * an A-only member a {@code remove}, a common member recurses), arrays by common index (surplus
+     * trailing A indices are removed highest-first, missing trailing B elements appended ascending),
+     * and any scalar or type change becomes a {@code replace} at its own path (the empty pointer
+     * replaces the whole root). Object keys are escaped as RFC 6901 reference tokens ({@code ~} to
+     * {@code ~0} first, then {@code /} to {@code ~1}) and are never re-parsed, so a key such as
+     * {@code -} stays a member name. The walk only reads both trees, so the same request always
+     * yields byte-identical operations and replay can verify it. More than
+     * {@link #MAX_GENERATE_OPERATIONS} required operations is rejected.</p>
+     */
+    public JsonGeneratePatchResponse generatePatch(JsonGeneratePatchRequest request) {
+        JsonNode a = parseTree(request.jsonA(), "jsonA");
+        JsonNode b = parseTree(request.jsonB(), "jsonB");
+        if (depthOf(a) > MAX_DEPTH) {
+            throw new IllegalArgumentException("jsonA depth must not exceed " + MAX_DEPTH);
+        }
+        if (depthOf(b) > MAX_DEPTH) {
+            throw new IllegalArgumentException("jsonB depth must not exceed " + MAX_DEPTH);
+        }
+        GenerateTally tally = new GenerateTally();
+        walkGenerate(a, b, "", tally);
+        String summary = tally.operations.isEmpty()
+                ? "0 operations: identical documents"
+                : tally.operations.size() + " operations: " + tally.adds + " add, " + tally.removes
+                        + " remove, " + tally.replaces + " replace";
+        return new JsonGeneratePatchResponse(List.copyOf(tally.operations), tally.operations.size(), summary);
+    }
+
+    private void walkGenerate(JsonNode a, JsonNode b, String pointer, GenerateTally tally) {
+        if (a.equals(b)) {
+            return;
+        }
+        if (a.isObject() && b.isObject()) {
+            Iterator<Map.Entry<String, JsonNode>> membersB = b.fields();
+            while (membersB.hasNext()) {
+                Map.Entry<String, JsonNode> member = membersB.next();
+                String childPointer = pointer + "/" + escapeToken(member.getKey());
+                if (!a.has(member.getKey())) {
+                    tally.emit("add", childPointer, member.getValue());
+                } else {
+                    walkGenerate(a.get(member.getKey()), member.getValue(), childPointer, tally);
+                }
+            }
+            Iterator<Map.Entry<String, JsonNode>> membersA = a.fields();
+            while (membersA.hasNext()) {
+                Map.Entry<String, JsonNode> member = membersA.next();
+                if (!b.has(member.getKey())) {
+                    tally.emit("remove", pointer + "/" + escapeToken(member.getKey()), null);
+                }
+            }
+            return;
+        }
+        if (a.isArray() && b.isArray()) {
+            int common = Math.min(a.size(), b.size());
+            for (int i = 0; i < common; i++) {
+                walkGenerate(a.get(i), b.get(i), pointer + "/" + i, tally);
+            }
+            for (int i = a.size() - 1; i >= common; i--) {
+                tally.emit("remove", pointer + "/" + i, null);
+            }
+            for (int i = common; i < b.size(); i++) {
+                tally.emit("add", pointer + "/" + i, b.get(i));
+            }
+            return;
+        }
+        // Scalar values and container/scalar type mismatches replace this node; the empty pointer
+        // addresses the whole root.
+        tally.emit("replace", pointer, b);
+    }
+
+    /** Escapes one object member name as an RFC 6901 reference token. */
+    private static String escapeToken(String token) {
+        return token.replace("~", "~0").replace("/", "~1");
+    }
+
+    /**
      * Renders the path of an object member. A plain name extends a dotted path; any other name is
      * bracketed and quoted so that no two distinct structural paths can render identically.
      */
@@ -1297,6 +1380,29 @@ public class JsonService {
     /** Mutable counter for the merge-patch walk: the service bean itself stays stateless. */
     private static final class MergeTally {
         private int removedKeys;
+    }
+
+    /** Accumulates generated operations in walk order: the service bean itself stays stateless. */
+    private static final class GenerateTally {
+        private final List<JsonPatchOperation> operations = new ArrayList<>();
+        private int adds;
+        private int removes;
+        private int replaces;
+
+        private void emit(String op, String path, JsonNode value) {
+            if (operations.size() + 1 > MAX_GENERATE_OPERATIONS) {
+                throw new IllegalArgumentException(
+                        "patch generation must not contain more than " + MAX_GENERATE_OPERATIONS
+                                + " operations");
+            }
+            JsonNode payload = "remove".equals(op) ? null : value.deepCopy();
+            operations.add(new JsonPatchOperation(null, op, path, null, payload, null, null, null, null));
+            switch (op) {
+                case "add" -> adds++;
+                case "remove" -> removes++;
+                default -> replaces++;
+            }
+        }
     }
 
     /** Accumulates diff details in discovery order: the service bean itself stays stateless. */
