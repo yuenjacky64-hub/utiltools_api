@@ -1208,6 +1208,27 @@ class JsonControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/json/csv-to-json - accepts the \\t escape and rejects multi-character delimiters")
+    void shouldAcceptEscapedTabDelimiterAndRejectMultiCharacterDelimiterOnCsvToJson() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/csv-to-json")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csvContent", "a\tb\r\n1\t2", "delimiter", "\\t")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.headers[0]").value("a"))
+                .andExpect(jsonPath("$.data.headers[1]").value("b"))
+                .andExpect(jsonPath("$.data.resultJson[0].b").value("2"));
+
+        mockMvc.perform(post("/api/v1/utils/json/csv-to-json")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csvContent", "a,b\r\n1,2", "delimiter", ",,")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]").value("delimiter must be a single character"));
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/json/csv-to-json - journalled as JSON_CSV_TO_JSON and replay VERIFIED")
     void shouldJournalCsvToJsonAndReplayVerified() throws Exception {
         mockMvc.perform(post("/api/v1/utils/json/csv-to-json")

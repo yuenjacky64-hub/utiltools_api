@@ -2009,7 +2009,7 @@ columns may end up sharing a key.
 **Errors:** an unterminated quoted field, text after a closing quote, duplicate header names, an unresolvable
 `headerMapping` key or value, a row wider than the header, and more than 10000 rows or columns (or 1000000 cells)
 all return **HTTP 400** `BAD_REQUEST` with the parser message; blank `csvContent` returns **HTTP 400**
-`VALIDATION_ERROR` (`csvContent is required`) and a two-character delimiter returns
+`VALIDATION_ERROR` (`csvContent is required`) and any other multi-character delimiter returns
 `delimiter must be a single character`.
 
 #### H2. CSV / TSV ⇄ JSON (RFC 4180 export and import)

@@ -1553,6 +1553,13 @@ class JsonServiceTest {
             assertThat(validator.validate(new JsonCsvRequest("a,b\n1,2", ",,", null)))
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("delimiter must be a single character");
+            assertThat(validator.validate(new JsonCsvRequest("a,b\n1,2", "xx", null)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("delimiter must be a single character");
+            assertThat(validator.validate(new JsonCsvRequest("a,b\n1,2", "\\t", null))).isEmpty();
+            assertThat(validator.validate(new JsonCsvRequest("a\tb\n1\t2", "\t", null))).isEmpty();
+            assertThat(validator.validate(new JsonCsvRequest("a,b\n1,2", null, null))).isEmpty();
+            assertThat(validator.validate(new JsonCsvRequest("a,b\n1,2", " ", null))).isEmpty();
             assertThat(validator.validate(new JsonCsvRequest("a,b\n1,2", ";", java.util.Map.of("a", "x"))))
                     .isEmpty();
         }
