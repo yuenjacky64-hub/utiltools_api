@@ -158,6 +158,114 @@ class DateTimeControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/datetime/convert - should reject a 257-character input with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitInputLength() throws Exception {
+        String body = """
+                {"input": "%s", "targetTimeZone": "UTC"}
+                """.formatted("x".repeat(257));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/convert")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/convert - should reject a 65-character targetTimeZone with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitTargetTimeZoneLength() throws Exception {
+        String body = """
+                {"input": "1735689600000", "targetTimeZone": "%s"}
+                """.formatted("Z".repeat(65));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/convert")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/convert - should reject a 129-character customPattern with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitCustomPatternLength() throws Exception {
+        String body = """
+                {"input": "1735689600000", "customPattern": "%s"}
+                """.formatted("y".repeat(129));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/convert")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/convert - should reject a 33-character inputFormat with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitInputFormatLength() throws Exception {
+        String body = """
+                {"input": "1735689600000", "inputFormat": "%s"}
+                """.formatted("E".repeat(33));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/convert")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/convert - should accept at-limit 256/64/128/32 character fields")
+    void shouldAcceptBoundaryLengthConvertRequest() throws Exception {
+        String[] bodies = {
+                """
+                {"input": "%s"}
+                """.formatted("2026-01-01T00:00:00Z" + " ".repeat(236)),
+                """
+                {"input": "1735689600000", "targetTimeZone": "%s"}
+                """.formatted("Asia/Tokyo" + " ".repeat(54)),
+                """
+                {"input": "1735689600000", "customPattern": "%s"}
+                """.formatted("'" + "x".repeat(126) + "'"),
+                """
+                {"input": "1735689600000", "inputFormat": "%s"}
+                """.formatted("EPOCH_MILLIS" + " ".repeat(20))
+        };
+
+        int before = auditJournal.size();
+
+        for (int i = 0; i < bodies.length; i++) {
+            mockMvc.perform(post("/api/v1/utils/datetime/convert")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodies[i]))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.error").doesNotExist());
+
+            assertThat(auditJournal.size()).isEqualTo(before + i + 1);
+        }
+    }
+
+    @Test
     @DisplayName("GET /api/v1/utils/datetime/timezones - should list filtered timezones")
     void shouldListFilteredTimeZones() throws Exception {
         mockMvc.perform(get("/api/v1/utils/datetime/timezones")
