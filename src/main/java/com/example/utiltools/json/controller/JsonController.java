@@ -66,14 +66,16 @@ public class JsonController {
     @Operation(summary = "Pretty print or minify JSON", description = "Formats JSON with indentation or minifies it into a compact single-line string. "
             + "sortKeys=true recursively orders object field names in ascending String order for both "
             + "minified and pretty output; array element order and scalar values are preserved. "
-            + "sortKeys is optional and defaults to false.")
+            + "sortKeys is optional and defaults to false. "
+            + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonFormatResponse> format(@Valid @RequestBody JsonFormatRequest request) {
         JsonFormatResponse result = auditedOperations.format(request);
         return ApiResponse.success(result, "JSON formatted successfully");
     }
 
     @PostMapping("/validate")
-    @Operation(summary = "Validate JSON syntax", description = "Checks whether JSON is syntactically valid and returns node type or precise error location")
+    @Operation(summary = "Validate JSON syntax", description = "Checks whether JSON is syntactically valid and returns node type or precise error location. "
+            + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonValidateResponse> validate(@Valid @RequestBody JsonValidateRequest request) {
         JsonValidateResponse result = auditedOperations.validate(request);
         return ApiResponse.success(result, result.valid() ? "JSON is valid" : "JSON syntax is invalid");
@@ -85,7 +87,8 @@ public class JsonController {
                     + "The optional X-Client-Fingerprint header ([A-Za-z0-9_.:-]{1,64}) selects the isolated "
                     + "circuit breaker machine for this caller: an OPEN machine fast-fails only that fingerprint "
                     + "with 503 CIRCUIT_OPEN. An absent, blank or malformed header uses the default machine; "
-                    + "the header is never a 400 and never part of the request body.")
+                    + "the header is never a 400 and never part of the request body. "
+                    + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonQueryResponse> query(@Valid @RequestBody JsonQueryRequest request,
             @RequestHeader(value = Fingerprints.HEADER, required = false) String fingerprintHeader) {
         JsonQueryResponse result = auditedOperations.query(request, Fingerprints.normalize(fingerprintHeader));
@@ -95,7 +98,8 @@ public class JsonController {
     @PostMapping("/flatten")
     @Operation(summary = "Flatten JSON into dot-path keys", description = "Collapses an object tree into separator-joined key/value pairs while preserving insertion order. "
             + "Arrays and empty objects stay untouched leaf values, keyCount counts leaves and maxDepth counts path segments; "
-            + "a key that already contains the separator is rejected so the result can always be unflattened back.")
+            + "a key that already contains the separator is rejected so the result can always be unflattened back. "
+            + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonFlattenResponse> flatten(@Valid @RequestBody JsonFlattenRequest request) {
         JsonFlattenResponse result = auditedOperations.flatten(request);
         return ApiResponse.success(result, "JSON flattened successfully");
@@ -104,7 +108,8 @@ public class JsonController {
     @PostMapping("/unflatten")
     @Operation(summary = "Unflatten dot-path keys into JSON", description = "Rebuilds a nested object from separator-joined keys. "
             + "Blank or overlong separators, empty path segments, non-object roots, conflicting paths such as 'a' together with 'a.b', "
-            + "depth above 64 and more than 10000 keys are rejected with 400 BAD_REQUEST.")
+            + "depth above 64 and more than 10000 keys are rejected with 400 BAD_REQUEST. "
+            + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonUnflattenResponse> unflatten(@Valid @RequestBody JsonUnflattenRequest request) {
         JsonUnflattenResponse result = auditedOperations.unflatten(request);
         return ApiResponse.success(result, "JSON unflattened successfully");
@@ -115,7 +120,8 @@ public class JsonController {
             description = "Applies a declarative merge-patch document to the target JSON: a null member deletes that key "
                     + "(counted in removedKeys), objects merge recursively, and arrays or scalars replace the target value wholesale. "
                     + "A non-object patch such as 7, \"abc\" or [1,2] replaces the whole target. Both documents are parsed but never mutated; "
-                    + "malformed JSON returns 400 BAD_REQUEST and a patch nested beyond 64 object levels is rejected.")
+                    + "malformed JSON returns 400 BAD_REQUEST and a patch nested beyond 64 object levels is rejected. "
+                    + "A json or patch field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonMergePatchResponse> mergePatch(@Valid @RequestBody JsonMergePatchRequest request) {
         JsonMergePatchResponse result = auditedOperations.mergePatch(request);
         return ApiResponse.success(result, "JSON merge patch applied successfully");
@@ -124,7 +130,8 @@ public class JsonController {
     @PostMapping("/patch")
     @Operation(summary = "Apply an atomic JSON Patch", description = "Applies an ordered RFC 6902-style operation list (add, remove, replace, test, move, copy) to a deep copy of the document. "
             + "On the first failure every previously applied operation is rolled back in reverse order and the request fails with 422 PATCH_ROLLBACK carrying the full audit trail. "
-            + "dryRun=true validates the whole operation list and returns resultJson=null.")
+            + "dryRun=true validates the whole operation list and returns resultJson=null. "
+            + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonPatchResponse> patch(@Valid @RequestBody JsonPatchRequest request) {
         JsonPatchResponse result = jsonService.patch(request);
         String message = result.dryRun()
@@ -141,7 +148,8 @@ public class JsonController {
                     + "valueType=null means the member or array index does not exist, while valueType is one of "
                     + "OBJECT, ARRAY, STRING, NUMBER, BOOLEAN or NULL when found is true. A malformed pointer, one "
                     + "longer than 1024 characters, one deeper than 64 segments, or a walk that would step through "
-                    + "a scalar value returns 400 BAD_REQUEST.")
+                    + "a scalar value returns 400 BAD_REQUEST. "
+                    + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonPointerResponse> pointer(@Valid @RequestBody JsonPointerRequest request) {
         JsonPointerResponse result = auditedOperations.pointer(request);
         return ApiResponse.success(result, "JSON pointer resolved successfully");
@@ -238,7 +246,8 @@ public class JsonController {
                     + "carrying compact JSON oldValue/newValue (null on the missing side), and summary reads '<n> "
                     + "added, <n> removed, <n> changed' or 'No differences found'. Malformed jsonA or jsonB returns "
                     + "400 BAD_REQUEST naming that field, and a document nested deeper than 64 levels or producing "
-                    + "more than 10000 changes is rejected.")
+                    + "more than 10000 changes is rejected. "
+                    + "A jsonA or jsonB field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonDiffResponse> diff(@Valid @RequestBody JsonDiffRequest request) {
         JsonDiffResponse result = auditedOperations.diff(request);
         return ApiResponse.success(result, "JSON documents diffed successfully");
@@ -258,7 +267,8 @@ public class JsonController {
                     + "replace only; operationCount equals operations.size() and summary reads '<n> operations: "
                     + "<a> add, <r> remove, <p> replace' or '0 operations: identical documents'. Malformed "
                     + "jsonA or jsonB, a document nested deeper than 64 levels and documents requiring more "
-                    + "than 100 operations return 400 BAD_REQUEST.")
+                    + "than 100 operations return 400 BAD_REQUEST. "
+                    + "A jsonA or jsonB field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonGeneratePatchResponse> generatePatch(
             @Valid @RequestBody JsonGeneratePatchRequest request) {
         JsonGeneratePatchResponse result = auditedOperations.generatePatch(request);
