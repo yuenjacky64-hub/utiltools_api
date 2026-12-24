@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * blank-field message still fires alone.
  */
 @DisplayName("JSON document DTOs - 1,000,000-character document bound")
-class JsonDocumentBoundValidatorTest {
+class JsonDocumentBoundValidationTest {
 
     private static final int CAP = 1_000_000;
     private static final String OVER_MESSAGE_SUFFIX = " must be at most 1000000 characters";
@@ -129,8 +129,8 @@ class JsonDocumentBoundValidatorTest {
     }
 
     @Test
-    @DisplayName("shouldPreserveBlankFieldMessagesAloneOnEveryDocumentField")
-    void shouldKeepExistingBlankFieldMessagesAlone() {
+    @DisplayName("shouldPreserveExistingBlankMessagesOnEveryBoundedField")
+    void shouldPreserveExistingBlankMessagesOnEveryBoundedField() {
         try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
             Validator validator = factory.getValidator();
 
@@ -140,6 +140,37 @@ class JsonDocumentBoundValidatorTest {
                         .as("%s still reports its blank message alone", field.label())
                         .extracting(ConstraintViolation::getMessage)
                         .containsExactly(field.blankMessage());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("shouldAccept999999And1000000CharactersAndReject1000001PerDto")
+    void shouldApplyTheBoundInclusivelyAtExactlyOneMillionCharacters() {
+        String under = document(CAP - 1);
+        String exact = document(CAP);
+        String over = document(CAP + 1);
+
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+
+            // One representative field per DTO: the immediate neighbours pin the off-by-one.
+            java.util.Set<String> seenDtos = new java.util.HashSet<>();
+            for (FieldCase field : CASES) {
+                String dto = field.label().substring(0, field.label().indexOf('.'));
+                if (!seenDtos.add(dto)) {
+                    continue;
+                }
+                assertThat(validator.validate(field.factory().apply(under)))
+                        .as("%s accepts 999999 characters", field.label())
+                        .isEmpty();
+                assertThat(validator.validate(field.factory().apply(exact)))
+                        .as("%s accepts exactly 1000000 characters", field.label())
+                        .isEmpty();
+                assertThat(validator.validate(field.factory().apply(over)))
+                        .as("%s rejects 1000001 characters", field.label())
+                        .extracting(ConstraintViolation::getMessage)
+                        .containsExactly(field.overMessage());
             }
         }
     }

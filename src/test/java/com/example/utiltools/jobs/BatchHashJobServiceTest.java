@@ -2748,6 +2748,9 @@ class BatchHashJobServiceTest {
                 1, 3, 1, 10, 1);
 
         BatchHashJobResponse failed = exhaustedJob("forever");
+        // The FAILED job's client slot is released asynchronously after its terminal monitor
+        // block, so wait for it before the running filler claims the client's only slot.
+        awaitActiveJobs(ClientKeyResolver.UNKNOWN_CLIENT, 0);
         BatchHashJobResponse running =
                 service.submit(new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
         assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
@@ -2763,6 +2766,7 @@ class BatchHashJobServiceTest {
         // No leaked slot: once the filler finishes, this client can submit exactly as before.
         releaseHash.countDown();
         assertThat(awaitStatus(running.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        awaitActiveJobs(ClientKeyResolver.UNKNOWN_CLIENT, 0);
         BatchHashJobResponse accepted =
                 service.submit(new BatchHashRequest("SHA-256", List.of("after"), null, null));
         assertThat(accepted.status()).isEqualTo(JobStatus.QUEUED);

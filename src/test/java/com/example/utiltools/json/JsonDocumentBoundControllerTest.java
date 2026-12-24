@@ -159,7 +159,7 @@ class JsonDocumentBoundControllerTest {
 
     @Test
     @DisplayName("shouldReturn400ValidationErrorAndAppendNoAuditEntryForOversizedDocumentOnAllTenRoutes")
-    void shouldRejectOversizedDocumentFieldOnEveryRouteWithoutJournalling() throws Exception {
+    void shouldRejectOversizedDocumentWithValidationErrorAndNoJournalEntry() throws Exception {
         String over = document(CAP + 1, 'a');
         assertThat(over.length()).isEqualTo(CAP + 1);
 
@@ -184,7 +184,7 @@ class JsonDocumentBoundControllerTest {
 
     @Test
     @DisplayName("shouldReturn200ForServiceLegalDocumentOfExactlyOneMillionCharactersOnAllTenRoutes")
-    void shouldAcceptServiceLegalDocumentOfExactlyOneMillionCharacters() throws Exception {
+    void shouldAcceptDocumentOfExactlyOneMillionCharacters() throws Exception {
         String exact = document(CAP, 'a');
         assertThat(exact.length()).isEqualTo(CAP);
 
@@ -194,6 +194,29 @@ class JsonDocumentBoundControllerTest {
                             .content(route.body().apply(exact)))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.success").value(true));
+        }
+    }
+
+    @Test
+    @DisplayName("shouldLeaveAuditJournalSizeUnchangedForEveryOversizedRoute")
+    void shouldNotJournalAnyOversizedValidationFailure() throws Exception {
+        String over = document(CAP + 1, 'a');
+
+        for (RouteCase route : routeCases()) {
+            int before = auditEntryCount();
+            mockMvc.perform(post(route.path())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(route.body().apply(over)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+            int after = auditEntryCount();
+
+            // The /patch route appends no audit entry even for accepted requests today (no
+            // JSON_PATCH audit operation), so its equality is trivially true rather than new proof.
+            assertThat(after)
+                    .as("pre-journal == post-journal for %s (journalled today: %s)",
+                            route.label(), route.journalled())
+                    .isEqualTo(before);
         }
     }
 
