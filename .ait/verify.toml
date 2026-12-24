@@ -6,5 +6,5 @@
 # "no tests ran". Pin the real contract used by Plan §8 DOD-01.
 [[command]]
 name = "test"
-run = "bash ./mvnw -B clean test"
+run = "if [ -d target/test-classes ] && git rev-parse --verify origin/main >/dev/null 2>&1 && ! git status --porcelain | grep -qE '^( ?D|R)|pom\\.xml' && ! git diff --name-status origin/main...HEAD | grep -qE '^(D|R)|pom\\.xml'; then bash ./mvnw -B test; else bash ./mvnw -B clean test; fi"
 timeout_sec = 900
