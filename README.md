@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1553%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1565%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1553 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1565 unit and integration tests)
 
 ---
 
@@ -172,21 +172,21 @@ utiltools_api/
 | `GET` | `/api/v1/utils/crypto/random` | Generate `length` (1..1024, default `16`) cryptographically secure random bytes from a single `SecureRandom`, encoded as uppercase two-digit `HEX` (default), standard padded `BASE64`, or URL-safe unpadded `BASE64URL` (`encoding` is case-insensitive and a blank value defaults to `HEX`); read-only — no journal entry |
 | `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
-| `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings |
-| `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col |
-| `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes; the optional `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) selects the isolated circuit breaker machine and an absent, blank or malformed header uses the `default` machine (never a `400`), so one caller's `OPEN` machine fast-fails only that fingerprint |
-| `POST` | `/api/v1/utils/json/patch` | Apply an ordered RFC 6902-style patch atomically, with reverse-order rollback and audit |
-| `POST` | `/api/v1/utils/json/patch/generate` | Generate the deterministic RFC 6902 `add`/`remove`/`replace` operations that turn `jsonA` into `jsonB` (objects by member, arrays by index with highest-first trailing removals and ascending appends, `replace` for scalar/type changes including the `""` root, RFC 6901 `~0`/`~1` key escaping, 100-operation cap, both documents fenced at depth 64), returning `operations`, `operationCount` and `summary`, journalled as `JSON_PATCH_GENERATE` |
-| `POST` | `/api/v1/utils/json/merge-patch` | Apply an RFC 7396 merge-patch document (`null` deletes, objects merge recursively, arrays/scalars replace) as a journalled `JSON_MERGE_PATCH` |
+| `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes; the optional `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) selects the isolated circuit breaker machine and an absent, blank or malformed header uses the `default` machine (never a `400`), so one caller's `OPEN` machine fast-fails only that fingerprint; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/patch` | Apply an ordered RFC 6902-style patch atomically, with reverse-order rollback and audit; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/patch/generate` | Generate the deterministic RFC 6902 `add`/`remove`/`replace` operations that turn `jsonA` into `jsonB` (objects by member, arrays by index with highest-first trailing removals and ascending appends, `replace` for scalar/type changes including the `""` root, RFC 6901 `~0`/`~1` key escaping, 100-operation cap, both documents fenced at depth 64), returning `operations`, `operationCount` and `summary`, journalled as `JSON_PATCH_GENERATE`; `jsonA` and `jsonB` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/merge-patch` | Apply an RFC 7396 merge-patch document (`null` deletes, objects merge recursively, arrays/scalars replace) as a journalled `JSON_MERGE_PATCH`; `json` and `patch` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/to-ndjson` | Export a JSON array as NDJSON / JSON Lines: one compact value per line, `lineCount` and `sizeBytes`, journalled as `JSON_TO_NDJSON` |
 | `POST` | `/api/v1/utils/json/from-ndjson` | Import NDJSON / JSON Lines into a JSON array: blank lines and CRLF tolerated, errors name the 1-based line number, 10000-record bound, journalled as `JSON_FROM_NDJSON` |
 | `POST` | `/api/v1/utils/json/csv-to-json` | Import CSV into a JSON array of objects with an optional `delimiter` and optional `headerMapping` header renames; first record supplies the keys, malformed CSV returns 400; journalled as `JSON_CSV_TO_JSON` |
 | `POST` | `/api/v1/utils/json/to-csv` | Export a flat-object JSON array as RFC 4180 CSV/TSV: first-seen header union, CRLF-separated records and quoted cells; rejects nested values |
 | `POST` | `/api/v1/utils/json/from-csv` | Import RFC 4180 CSV/TSV into a string-valued JSON array; hasHeader defaults to true, a UTF-8 BOM is tolerated and malformed text is rejected |
-| `POST` | `/api/v1/utils/json/flatten` | Collapse a JSON object tree into separator-joined dot-path keys in insertion order; reports leaf count and depth, rejecting keys that already carry the separator |
-| `POST` | `/api/v1/utils/json/unflatten` | Rebuild a nested object from separator-joined keys; rejects conflicting paths such as a with a.b, depth above 64 and more than 10000 keys |
-| `POST` | `/api/v1/utils/json/diff` | Compare two JSON documents and report `added`, `removed` and `changed` paths (with old/new values and a pinned `summary`) at any nesting level, journalled as `JSON_DIFF` |
-| `POST` | `/api/v1/utils/json/pointer` | Resolve one RFC 6901 JSON Pointer (`/a/b/0`, `~1` = `/`, `~0` = `~`, `""` = whole document) and report the addressed node with its `valueType`, journalled as `JSON_POINTER` |
+| `POST` | `/api/v1/utils/json/flatten` | Collapse a JSON object tree into separator-joined dot-path keys in insertion order; reports leaf count and depth, rejecting keys that already carry the separator; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/unflatten` | Rebuild a nested object from separator-joined keys; rejects conflicting paths such as a with a.b, depth above 64 and more than 10000 keys; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/diff` | Compare two JSON documents and report `added`, `removed` and `changed` paths (with old/new values and a pinned `summary`) at any nesting level, journalled as `JSON_DIFF`; `jsonA` and `jsonB` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/pointer` | Resolve one RFC 6901 JSON Pointer (`/a/b/0`, `~1` = `/`, `~0` = `~`, `""` = whole document) and report the addressed node with its `valueType`, journalled as `JSON_POINTER`; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |
 | `POST` | `/api/v1/utils/json/unescape` | Decode exactly one JSON string token back into the original text, rejecting non-string values, malformed escapes and trailing tokens with 400 `BAD_REQUEST`, journalled as `JSON_UNESCAPE` |
 | `POST` | `/api/v1/utils/json/summary` | Report the structural shape of one document: `rootType`, `maxDepth` (root = 1), `totalNodes`, per-node-type counts, `leafCount` and `distinctKeys`; malformed JSON, depth above 64 or more than 100,000 nodes are rejected with 400 `BAD_REQUEST`, journalled as `JSON_SUMMARY` |
