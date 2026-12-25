@@ -34,6 +34,8 @@ import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UrlRequest;
 import com.example.utiltools.crypto.dto.UrlResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV3Request;
+import com.example.utiltools.crypto.dto.UuidV3Response;
 import com.example.utiltools.crypto.dto.UuidV5Request;
 import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.service.CryptoService;
@@ -292,6 +294,19 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
     }
 
     /**
+     * Journals a UUIDv3 derivation as {@link OperationType#CRYPTO_UUID_V3} and returns the derived
+     * identifier. The journalled request carries only the caller-supplied namespace and name, so
+     * {@link #replayInvoke(OperationType, Object)} re-derives byte-identical canonical and compact values
+     * instead of trusting the stored response.
+     */
+    public UuidV3Response uuidV3(UuidV3Request request) {
+        Map<String, Object> journalled = new LinkedHashMap<>();
+        journalled.put("namespace", request.namespace());
+        journalled.put("name", request.name());
+        return record(OperationType.CRYPTO_UUID_V3, journalled, () -> cryptoService.generateUuidV3(request));
+    }
+
+    /**
      * Journals a UUIDv5 derivation as {@link OperationType#CRYPTO_UUID_V5} and returns the derived
      * identifier. The journalled request carries only the caller-supplied namespace and name, so
      * {@link #replayInvoke(OperationType, Object)} re-derives byte-identical canonical and compact values
@@ -502,6 +517,10 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             case CRYPTO_IDN -> cryptoService.idn((IdnRequest) request);
             case CRYPTO_UUID -> cryptoService.generateUuids(intOf(request, "count"), booleanOf(request, "compact"),
                     stringOf(request, "version"));
+            // UUIDv3 is a pure function of the journalled namespace and name: replay re-derives both the
+            // canonical and compact forms, so VERIFIED proves the stored pair is reproducible byte-for-byte.
+            case CRYPTO_UUID_V3 -> cryptoService.generateUuidV3(new UuidV3Request(
+                    stringOf(request, "namespace"), stringOf(request, "name")));
             // UUIDv5 is a pure function of the journalled namespace and name: replay re-derives both the
             // canonical and compact forms, so VERIFIED proves the stored pair is reproducible byte-for-byte.
             case CRYPTO_UUID_V5 -> cryptoService.generateUuidV5(new UuidV5Request(

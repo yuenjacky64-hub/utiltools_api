@@ -34,6 +34,8 @@ import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.dto.UuidV5Request;
 import com.example.utiltools.crypto.dto.UuidV5Response;
+import com.example.utiltools.crypto.dto.UuidV3Request;
+import com.example.utiltools.crypto.dto.UuidV3Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -2540,6 +2542,58 @@ class CryptoServiceTest {
         // exactly 8192 characters is inside the bound
         assertThat(cryptoService.generateUuidV5(
                 new UuidV5Request(UUID_V5_NAMESPACE_DNS, "a".repeat(8192))).version()).isEqualTo("V5");
+    }
+
+    private static final String UUID_V3_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+    private static final String UUID_V3_DNS_CANONICAL = "5df41881-3aed-3515-88a7-2f4a814cf09e";
+    private static final String UUID_V3_DNS_COMPACT = "5df418813aed351588a72f4a814cf09e";
+
+    @Test
+    @DisplayName("generateUuidV3 - should match the RFC 9562 v3 DNS-namespace vector")
+    void uuidV3ShouldMatchRfc9562Vector() {
+        UuidV3Response result = cryptoService.generateUuidV3(
+                new UuidV3Request(UUID_V3_NAMESPACE_DNS, "www.example.com"));
+
+        assertThat(result.canonical()).isEqualTo(UUID_V3_DNS_CANONICAL);
+        assertThat(result.compact()).isEqualTo(UUID_V3_DNS_COMPACT);
+        assertThat(result.version()).isEqualTo("V3");
+    }
+
+    @Test
+    @DisplayName("generateUuidV3 - should be deterministic, namespace-form invariant and sensitive to name")
+    void uuidV3ShouldBeDeterministicAndNamespaceFormInvariant() {
+        UuidV3Response canonical = cryptoService.generateUuidV3(
+                new UuidV3Request(UUID_V3_NAMESPACE_DNS, "www.example.com"));
+        UuidV3Response repeat = cryptoService.generateUuidV3(
+                new UuidV3Request(UUID_V3_NAMESPACE_DNS, "www.example.com"));
+
+        // identical inputs always yield the same identifier, with version 3 and RFC 4122 variant bits
+        assertThat(repeat).isEqualTo(canonical);
+        assertThat(canonical.canonical()).hasSize(36);
+        assertThat(canonical.compact()).hasSize(32).isEqualTo(canonical.canonical().replace("-", ""));
+        assertThat(canonical.canonical().charAt(14)).isEqualTo('3');
+        assertThat(canonical.canonical().charAt(19)).isIn('8', '9', 'a', 'b');
+
+        // canonical, compact, upper-case and whitespace-trimmed namespaces all derive the same UUID
+        assertThat(cryptoService.generateUuidV3(
+                new UuidV3Request("6ba7b8109dad11d180b400c04fd430c8", "www.example.com"))).isEqualTo(canonical);
+        assertThat(cryptoService.generateUuidV3(
+                new UuidV3Request("6BA7B810-9DAD-11D1-80B4-00C04FD430C8", "www.example.com"))).isEqualTo(canonical);
+        assertThat(cryptoService.generateUuidV3(
+                new UuidV3Request("  " + UUID_V3_NAMESPACE_DNS + "  ", "www.example.com"))).isEqualTo(canonical);
+
+        // a different name or namespace derives a different UUID
+        assertThat(cryptoService.generateUuidV3(
+                new UuidV3Request(UUID_V3_NAMESPACE_DNS, "www.example.org")).canonical())
+                .isNotEqualTo(canonical.canonical());
+        assertThat(cryptoService.generateUuidV3(
+                new UuidV3Request("6ba7b811-9dad-11d1-80b4-00c04fd430c8", "www.example.com")).canonical())
+                .isNotEqualTo(canonical.canonical());
+
+        // the name is hashed as received: trailing whitespace is significant, never trimmed
+        assertThat(cryptoService.generateUuidV3(
+                new UuidV3Request(UUID_V3_NAMESPACE_DNS, "www.example.com ")).canonical())
+                .isNotEqualTo(canonical.canonical());
     }
 
     // --- pbkdf2 --------------------------------------------------------------------------------

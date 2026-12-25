@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1565%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1570%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1565 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1570 unit and integration tests)
 
 ---
 
@@ -171,6 +171,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `GET` | `/api/v1/utils/crypto/random` | Generate `length` (1..1024, default `16`) cryptographically secure random bytes from a single `SecureRandom`, encoded as uppercase two-digit `HEX` (default), standard padded `BASE64`, or URL-safe unpadded `BASE64URL` (`encoding` is case-insensitive and a blank value defaults to `HEX`); read-only — no journal entry |
 | `POST` | `/api/v1/utils/crypto/uuid/v5` | Derive a deterministic RFC 9562 UUIDv5 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with SHA-1, returning `canonical`, `compact` and `version` (`V5`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
+| `POST` | `/api/v1/utils/crypto/uuid/v3` | Derive a deterministic RFC 9562 UUIDv3 from a `namespace` UUID (canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) and a raw UTF-8 `name` with MD5, returning `canonical`, `compact` and `version` (`V3`); identical inputs always yield the same UUID, and the name is capped at 8192 characters |
 | `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
@@ -992,6 +993,27 @@ curl -X POST "http://localhost:8080/api/v1/utils/crypto/uuid/v5" \
 ```
 
 Returns `canonical` `2ed6657d-e927-568b-95e1-2665a8aea6a2`, `compact` `2ed6657de927568b95e12665a8aea6a2` and `version` `V5`; identical inputs always yield the same UUID, and the request is journalled as `CRYPTO_UUID_V5` for byte-identical replay.
+
+**Deterministic UUIDv3 (RFC 9562 name-based, MD5):**
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/utils/crypto/uuid/v3" \
+  -H "Content-Type: application/json" \
+  -d '{"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"www.example.com"}'
+```
+
+`namespace` and `name` are required and must not be blank: the namespace accepts the canonical `8-4-4-4-12`
+form or the compact 32-hex form, case-insensitively after trimming surrounding whitespace, while `name` is
+capped at 8192 characters and hashed as received (never trimmed, never Unicode-normalised). MD5 is fed with the
+16 big-endian namespace bytes followed by the raw UTF-8 name bytes, then the version nibble is forced to `3` and
+the RFC 4122/9562 `10xx` variant bits are applied — no clock and no randomness, so identical inputs always
+yield the same UUID. The RFC 9562 v3 DNS vector above returns `canonical`
+`5df41881-3aed-3515-88a7-2f4a814cf09e`, `compact` `5df418813aed351588a72f4a814cf09e` and `version` `V3`. A
+malformed namespace returns `400 BAD_REQUEST`, a blank or oversized field returns `400 VALIDATION_ERROR`, and
+no refused call leaves a `SUCCEEDED` journal entry behind. Successful calls are journalled as the deterministic
+`CRYPTO_UUID_V3` operation carrying only `namespace` and `name`; replay re-derives the UUID from that request
+instead of trusting the stored response, so a tampered result is reported `MISMATCH`. UUIDv3 exists for RFC 9562
+interoperability only — MD5 is collision-broken, so prefer the UUIDv5 route wherever collisions matter.
 
 **Response (v4 default, `compact=true`):**
 ```json
@@ -2356,10 +2378,10 @@ curl -X POST http://localhost:8080/api/v1/utils/json/summary \
 
 ## 🧾 Operation Journal & Replay Verification
 
-All fifty-two journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All fifty-three journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
-`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/base85`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v5`, `json/format`,
+`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/base85`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v3`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,

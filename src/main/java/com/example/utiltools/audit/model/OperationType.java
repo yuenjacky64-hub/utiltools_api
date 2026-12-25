@@ -28,6 +28,9 @@ public enum OperationType {
     CRYPTO_IDN(true),
     CRYPTO_JWT_DECODE(true),
     CRYPTO_UUID(false),
+    // UUIDv3 is a pure function of the journalled namespace and name (MD5, no clock, no randomness),
+    // so a stored entry replays byte-identically.
+    CRYPTO_UUID_V3(true),
     CRYPTO_UUID_V5(true),
     // A TOTP step is wall-clock dependent (the default timestamp comes from the service clock), so a
     // journalled entry can never be replayed as if it were the same live evaluation.
