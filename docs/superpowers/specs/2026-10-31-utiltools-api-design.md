@@ -59,6 +59,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/json/unflatten` → `JsonUnflattenResponse`, journal `JSON_UNFLATTEN`.
    - `POST /api/v1/utils/json/merge-patch` → `JsonMergePatchResponse`, journal `JSON_MERGE_PATCH`.
    - `POST /api/v1/utils/json/patch` → `JsonPatchResponse`, no journalled operation.
+   - `POST /api/v1/utils/json/patch/generate` → `JsonGeneratePatchResponse`, journal `JSON_PATCH_GENERATE`.
    - `POST /api/v1/utils/json/pointer` → `JsonPointerResponse`, journal `JSON_POINTER`.
    - `POST /api/v1/utils/json/to-csv` → `JsonToCsvResponse`, journal `JSON_TO_CSV`.
    - `POST /api/v1/utils/json/from-csv` → `JsonFromCsvResponse`, journal `JSON_FROM_CSV`.
@@ -270,6 +271,8 @@ com.example.utiltools/
 │   │   ├── JsonFromCsvResponse.java
 │   │   ├── JsonFromNdjsonRequest.java
 │   │   ├── JsonFromNdjsonResponse.java
+│   │   ├── JsonGeneratePatchRequest.java
+│   │   ├── JsonGeneratePatchResponse.java
 │   │   ├── JsonMergePatchRequest.java
 │   │   ├── JsonMergePatchResponse.java
 │   │   ├── JsonPatchOperation.java
@@ -889,6 +892,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 109 | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` | `AuditController.suspendReplay` | `@PostMapping("/entries/{id}/replay/suspend")` | `AuditReplaySuspendRequest` | `AuditEntry` | `AUDIT_REPLAY_SUSPEND` |
 | 110 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
 | 111 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
+| 112 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -913,6 +917,13 @@ accepts only a `FAILED` job whose `attempt == expectedAttempt` (the generation t
 - Refusal order is `400` → `404` → `409` → `429`; the covering tests are
   `BatchJobControllerTest.shouldRedriveExhaustedJobAndMapEveryRefusal` and
   `BatchJobControllerTest.shouldPersistTheAcceptedRedriveThroughTheRealService`.
+
+The JSON patch generation route above is documented here because its limits and refusal contract are not
+implied by the `@ApiResponses` block alone. `POST /api/v1/utils/json/patch/generate` compares `jsonA` with
+`jsonB` and answers `200` with `operations` (RFC 6902 `add`/`remove`/`replace` entries), `operationCount`
+and `summary`; `jsonA` and `jsonB` are each capped at 1,000,000 characters (`400 VALIDATION_ERROR` past
+that cap). Malformed JSON, a document nested deeper than 64 levels, or more than 100 generated operations
+return 400 BAD_REQUEST.
 
 ### 4.4 Journalled operation catalogue
 Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
@@ -959,6 +970,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `JSON_DIFF` | true | `POST /api/v1/utils/json/diff` |
 | `JSON_POINTER` | true | `POST /api/v1/utils/json/pointer` |
 | `JSON_SUMMARY` | true | `POST /api/v1/utils/json/summary` |
+| `JSON_PATCH_GENERATE` | true | `POST /api/v1/utils/json/patch/generate` |
 | `TEXT_TRANSFORM` | true | `POST /api/v1/utils/text/transform` |
 | `TEXT_STATS` | true | `POST /api/v1/utils/text/stats` |
 | `TEXT_REPLACE` | true | `POST /api/v1/utils/text/replace` |
