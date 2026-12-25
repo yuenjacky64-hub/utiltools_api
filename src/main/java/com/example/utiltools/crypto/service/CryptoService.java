@@ -28,6 +28,8 @@ import com.example.utiltools.crypto.dto.TotpResponse;
 
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV3Request;
+import com.example.utiltools.crypto.dto.UuidV3Response;
 import com.example.utiltools.crypto.dto.UuidV5Request;
 import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.dto.UrlParseRequest;
@@ -183,7 +185,12 @@ public class CryptoService {
     private static final String UUID_VERSION_V6 = "V6";
     private static final String UUID_VERSION_V7 = "V7";
     private static final String UUID_VERSION_V8 = "V8";
+    private static final String UUID_VERSION_V3 = "V3";
     private static final String UUID_VERSION_V5 = "V5";
+
+    // Mirrors @Size(max = 8192) on UuidV3Request.name: both layers count UTF-16 code units, so the bean
+    // path and the direct service path can never disagree about the bound.
+    private static final int UUID_V3_NAME_MAX_LENGTH = 8192;
 
     // Mirrors @Size(max = 8192) on UuidV5Request.name: both layers count UTF-16 code units, so the bean
     // path and the direct service path can never disagree about the bound.
@@ -1566,6 +1573,57 @@ public class CryptoService {
             default -> HexFormat.of().withUpperCase().formatHex(bytes);
         };
         return new RandomResponse(resolvedEncoding, length, value);
+    }
+
+    /**
+     * Derives a deterministic RFC 9562 UUIDv3 from a namespace UUID and a raw UTF-8 name.
+     *
+     * <p>The namespace is parsed in either the canonical {@code 8-4-4-4-12} or the compact 32-hex form,
+     * case-insensitively, after trimming surrounding whitespace. MD5 is fed with the 16 namespace bytes
+     * (big-endian, most-significant half first) followed by the UTF-8 bytes of {@code name} exactly as
+     * received, then the version nibble is forced to {@code 3} and the RFC 4122/9562 variant bits are
+     * applied to the first 16 digest bytes. No clock, no randomness and no locale-dependent formatting is
+     * involved, so the same inputs always produce the same identifier.
+     *
+     * <p>MD5 is collision-broken: this route exists for RFC 9562 interoperability, and UUIDv5 should be
+     * preferred wherever collisions matter.
+     *
+     * <p>A malformed namespace, a blank name or a name longer than 8192 UTF-16 code units is rejected with
+     * an {@link IllegalArgumentException} before any digest is produced.
+     *
+     * @param request the namespace and name to derive the identifier from
+     * @return the lowercase {@code canonical} form, the 32-hex {@code compact} form and {@code "V3"}
+     */
+    public UuidV3Response generateUuidV3(UuidV3Request request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request must not be null");
+        }
+        UUID namespace = parseFlexibleUuid(request.namespace(), "namespace");
+        String name = request.name();
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("name must not be blank");
+        }
+        if (name.length() > UUID_V3_NAME_MAX_LENGTH) {
+            throw new IllegalArgumentException(
+                    "name must be at most " + UUID_V3_NAME_MAX_LENGTH + " characters");
+        }
+        byte[] digest;
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            md.update(ByteBuffer.allocate(16)
+                    .putLong(namespace.getMostSignificantBits())
+                    .putLong(namespace.getLeastSignificantBits())
+                    .array());
+            digest = md.digest(name.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalArgumentException("MD5 is not available", e);
+        }
+        digest[6] = (byte) ((digest[6] & 0x0F) | 0x30);   // version nibble -> 3
+        digest[8] = (byte) ((digest[8] & 0x3F) | 0x80);   // RFC 4122/9562 variant bits -> 10xx
+        ByteBuffer uuidBytes = ByteBuffer.wrap(digest, 0, 16);
+        UUID uuid = new UUID(uuidBytes.getLong(), uuidBytes.getLong());
+        String canonical = uuid.toString().toLowerCase(Locale.ROOT);
+        return new UuidV3Response(canonical, canonical.replace("-", ""), UUID_VERSION_V3);
     }
 
     /**

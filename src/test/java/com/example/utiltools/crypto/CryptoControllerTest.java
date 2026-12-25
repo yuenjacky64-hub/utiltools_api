@@ -19,6 +19,7 @@ import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.UrlParseResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
 import com.example.utiltools.crypto.dto.UuidV5Response;
+import com.example.utiltools.crypto.dto.UuidV3Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -2613,6 +2614,154 @@ class CryptoControllerTest {
         // none of the rejected calls may leave a SUCCEEDED CRYPTO_UUID_V5 entry behind
         int afterSucceeded = (int) journal.list(200, JournalState.SUCCEEDED).stream()
                 .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .count();
+        assertThat(afterSucceeded).isEqualTo(beforeSucceeded);
+    }
+
+    private static final String UUID_V3_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+    private static final String UUID_V3_DNS_CANONICAL = "5df41881-3aed-3515-88a7-2f4a814cf09e";
+    private static final String UUID_V3_DNS_COMPACT = "5df418813aed351588a72f4a814cf09e";
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v3 - should answer 200 with the RFC 9562 v3 vector")
+    void uuidV3ShouldReturnRfc9562Vector() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"www.example.com"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value(UUID_V3_DNS_CANONICAL))
+                .andExpect(jsonPath("$.data.compact").value(UUID_V3_DNS_COMPACT))
+                .andExpect(jsonPath("$.data.version").value("V3"));
+
+        assertThat(OperationType.CRYPTO_UUID_V3.isDeterministic()).isTrue();
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v3 - should journal one entry and replay VERIFIED")
+    void uuidV3ShouldJournalAndReplayVerified() throws Exception {
+        int before = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
+                .count();
+
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"www.example.com"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canonical").value(UUID_V3_DNS_CANONICAL))
+                .andExpect(jsonPath("$.data.compact").value(UUID_V3_DNS_COMPACT))
+                .andExpect(jsonPath("$.data.version").value("V3"));
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
+                .toList();
+        assertThat(entries).hasSize(before + 1);
+
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        // the journalled request carries only the caller-supplied namespace and name
+        Set<String> journalledFields = new java.util.HashSet<>();
+        entry.request().fieldNames().forEachRemaining(journalledFields::add);
+        assertThat(journalledFields).containsExactlyInAnyOrder("namespace", "name");
+        assertThat(entry.request().path("namespace").asText()).isEqualTo(UUID_V3_NAMESPACE_DNS);
+        assertThat(entry.request().path("name").asText()).isEqualTo("www.example.com");
+
+        // direct replay re-derives from the journalled request, so the pair is byte-identical
+        @SuppressWarnings("unchecked")
+        Map<String, Object> storedRequest = objectMapper.convertValue(entry.request(), Map.class);
+        UuidV3Response replayed = (UuidV3Response) auditedOperations.replayInvoke(
+                OperationType.CRYPTO_UUID_V3, storedRequest);
+        assertThat(replayed.canonical()).isEqualTo(UUID_V3_DNS_CANONICAL);
+        assertThat(replayed.compact()).isEqualTo(UUID_V3_DNS_COMPACT);
+        assertThat(replayed.version()).isEqualTo("V3");
+
+        // the audit replay endpoint reports VERIFIED with byte-identical canonical and compact values
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        JsonNode replayedResult = objectMapper.readTree(replayBody).path("data").path("result");
+        assertThat(replayedResult.path("canonical").asText()).isEqualTo(UUID_V3_DNS_CANONICAL);
+        assertThat(replayedResult.path("compact").asText()).isEqualTo(UUID_V3_DNS_COMPACT);
+        assertThat(replayedResult.path("version").asText()).isEqualTo("V3");
+
+        // a tampered stored result does not verify: replay re-derives instead of trusting the journal
+        String tamperedId = journal.begin(OperationType.CRYPTO_UUID_V3,
+                Map.of("namespace", UUID_V3_NAMESPACE_DNS, "name", "www.example.com"),
+                "req-uuidv3-tampered").id();
+        journal.succeed(tamperedId, Map.of("canonical", "5df41881-3aed-3515-88a7-2f4a814cf000",
+                "compact", "5df418813aed351588a72f4a814cf000", "version", "V3"));
+        mockMvc.perform(post("/api/v1/utils/audit/entries/" + tamperedId + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.MISMATCH.name()));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v3 - should answer 400 like v5 and journal nothing")
+    void uuidV3ShouldRejectInvalidInputWith400AndNoSucceededEntry() throws Exception {
+        int beforeSucceeded = (int) journal.list(200, JournalState.SUCCEEDED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
+                .count();
+
+        // malformed namespace -> service guard, BAD_REQUEST
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"not-a-uuid","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString(
+                        "namespace must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form")));
+
+        // the same namespace rejection as the shipped v5 route
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"not-a-uuid","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString(
+                        "namespace must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form")));
+
+        // blank namespace and blank name -> Bean Validation, VALIDATION_ERROR
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"   ","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","name":"  "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // name over the 8192-character bound -> VALIDATION_ERROR
+        String oversized = "{\"namespace\":\"" + UUID_V3_NAMESPACE_DNS + "\",\"name\":\""
+                + "a".repeat(8193) + "\"}";
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversized))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        // none of the rejected calls may leave a SUCCEEDED CRYPTO_UUID_V3 entry behind
+        int afterSucceeded = (int) journal.list(200, JournalState.SUCCEEDED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
                 .count();
         assertThat(afterSucceeded).isEqualTo(beforeSucceeded);
     }

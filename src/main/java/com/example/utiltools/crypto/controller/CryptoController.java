@@ -33,6 +33,8 @@ import com.example.utiltools.crypto.dto.UrlRequest;
 import com.example.utiltools.crypto.dto.UrlResponse;
 import com.example.utiltools.crypto.dto.UuidInspectResponse;
 import com.example.utiltools.crypto.dto.UuidResponse;
+import com.example.utiltools.crypto.dto.UuidV3Request;
+import com.example.utiltools.crypto.dto.UuidV3Response;
 import com.example.utiltools.crypto.dto.UuidV5Request;
 import com.example.utiltools.crypto.dto.UuidV5Response;
 import com.example.utiltools.crypto.service.CryptoService;
@@ -49,7 +51,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/utils/crypto")
-@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, UUID generation and UUIDv5 name-based derivation, and PBKDF2 password-based key derivation")
+@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, UUID generation and UUIDv3/UUIDv5 name-based derivation, and PBKDF2 password-based key derivation")
 public class CryptoController {
 
     private final AuditedOperations auditedOperations;
@@ -215,6 +217,21 @@ public class CryptoController {
             @RequestParam(value = "value", required = false) String value) {
         UuidInspectResponse result = cryptoService.inspectUuid(value);
         return ApiResponse.success(result, "UUID inspected successfully");
+    }
+
+    @PostMapping("/uuid/v3")
+    @Operation(summary = "Derive a deterministic UUIDv3 from a namespace and name",
+            description = "RFC 9562 UUIDv3: MD5 over the 16 namespace bytes followed by the raw UTF-8 name "
+                    + "bytes, with the version nibble set to 3 and the RFC 4122/9562 variant bits applied. "
+                    + "namespace accepts canonical 8-4-4-4-12 or compact 32-hex form, case-insensitively, "
+                    + "trimmed; name is hashed as received (no trimming, no normalisation) and is capped at "
+                    + "8192 characters. Deterministic: identical inputs always yield the same uuid. MD5 is "
+                    + "collision-broken, so this route exists for RFC 9562 interoperability only — prefer "
+                    + "UUIDv5 wherever collisions matter. Returns canonical (lowercase 8-4-4-4-12), compact "
+                    + "(32 hex) and version \"V3\".")
+    public ApiResponse<UuidV3Response> uuidV3(@Valid @RequestBody UuidV3Request request) {
+        UuidV3Response result = auditedOperations.uuidV3(request);
+        return ApiResponse.success(result, "UUIDv3 derived successfully");
     }
 
     @PostMapping("/uuid/v5")

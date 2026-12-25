@@ -219,6 +219,8 @@ com.example.utiltools/
 │   │   ├── UrlResponse.java
 │   │   ├── UuidInspectResponse.java
 │   │   ├── UuidResponse.java
+│   │   ├── UuidV3Request.java
+│   │   ├── UuidV3Response.java
 │   │   ├── UuidV5Request.java
 │   │   └── UuidV5Response.java
 │   └── service/CryptoService.java
@@ -886,6 +888,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 108 | `POST /api/v1/utils/crypto/base85` | `CryptoController.base85` | `@PostMapping("/base85")` | `Base85Request` | `Base85Response` | `CRYPTO_BASE85` |
 | 109 | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` | `AuditController.suspendReplay` | `@PostMapping("/entries/{id}/replay/suspend")` | `AuditReplaySuspendRequest` | `AuditEntry` | `AUDIT_REPLAY_SUSPEND` |
 | 110 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
+| 111 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -980,6 +983,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_HMAC_VERIFY` | true | `POST /api/v1/utils/crypto/hmac/verify` |
 | `CRYPTO_IDN` | true | `POST /api/v1/utils/crypto/idn` |
 | `CRYPTO_UUID_V5` | true | `POST /api/v1/utils/crypto/uuid/v5` |
+| `CRYPTO_UUID_V3` | true | `POST /api/v1/utils/crypto/uuid/v3` |
 | `JSON_ESCAPE` | true | `POST /api/v1/utils/json/escape` |
 | `JSON_UNESCAPE` | true | `POST /api/v1/utils/json/unescape` |
 | `MAINTENANCE_SCHEDULER_REJECT` | false | defined, not routed — emitted by `MaintenanceSchedulerRejectHandler.rejectedExecution` on the submitting thread when the shared `MaintenanceTaskScheduler` pool refuses a task; no controller route submits to that pool today, and the caller still sees the refusal as `429 RESOURCE_EXHAUSTED` with the same `requestId` as the journal entry |
