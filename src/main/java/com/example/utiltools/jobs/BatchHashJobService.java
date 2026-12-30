@@ -46,6 +46,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * The single owner of all mutable job state.
@@ -153,6 +154,12 @@ public class BatchHashJobService {
      */
     static final int DEFAULT_MAX_REDRIVES = 3;
     /**
+     * Per-client ceiling on counted {@code RUNNING} attempts when the property is not configured
+     * (REQ-01): {@code 0} disables the cap, so the dispatcher keeps filling every free worker
+     * regardless of which client owns each lane entry (INV-EXF-4).
+     */
+    static final int DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT = 0;
+    /**
      * Correlation id installed on the redriven attempt's admission: a fixed constant, so no caller
      * text reaches the journal descriptor of an attempt nobody submitted.
      */
@@ -217,6 +224,12 @@ public class BatchHashJobService {
     private final int maxAutoFailovers;
     /** Operator redrive budget per job; {@code 0} disables the redrive route (REQ-01). */
     private final int maxRedrives;
+    /**
+     * Per-client ceiling on counted {@code RUNNING} attempts (REQ-01); {@code 0} disables the cap. The
+     * bound changes <em>when</em> a queued attempt is handed off to a worker, never the per-client
+     * quota, the global capacity reservation or the retained-row count (INV-EXF-3).
+     */
+    private final int maxRunningJobsPerClient;
     private final long executionLeaseSeconds;
     private final long executionReaperIntervalMs;
     private final long shutdownGraceSeconds;
@@ -310,6 +323,35 @@ public class BatchHashJobService {
     private final Object dispatchLock = new Object();
 
     /**
+     * Execution-fairness accounting (REQ-02, REQ-03): counted {@code RUNNING} slots per normalized
+     * client key plus their total, both guarded by {@link #dispatchLock} alone.
+     *
+     * <p><b>INV-EXF-1:</b> both are mutated only under {@code dispatchLock}, never while a job monitor
+     * is held, so the lock order {@code registryLock -> job monitor -> dispatchLock} still holds.
+     * <b>INV-EXF-2:</b> {@code runningJobsTotal <= dispatchedInFlight <= worker-count} and, while the
+     * cap is positive, every entry is at most {@code maxRunningJobsPerClient}; a
+     * {@code dispatchLock.notifyAll()} follows every decrement so a parked dispatcher is woken.
+     * <b>INV-EXF-3:</b> a client's running count never exceeds its {@code activeJobsForClient} count -
+     * the cap changes when a reserved attempt is handed off, never the quota or capacity accounting.
+     * <b>INV-EXF-4:</b> with the cap at {@code 0} the eligibility test short-circuits to "not capped",
+     * so selection is byte-identical to the uncapped dispatcher while the counters still run. Entries
+     * are removed at zero, so the map is bounded by concurrently running clients, not by history
+     * (Plan §5).</p>
+     */
+    private final Map<String, Integer> runningJobsByClient = new HashMap<>();
+
+    /** Counted {@code RUNNING} slots across every client; guarded by {@link #dispatchLock} (INV-EXF-2). */
+    private int runningJobsTotal;
+
+    /**
+     * Test seam (DOD-09): while set, the next {@link #handOff} throws {@link
+     * RejectedExecutionException} from inside the real {@code executor.execute(...)} try block, so the
+     * rejected-hand-off rollback is exercised through its production catch. Guarded by
+     * {@link #dispatchLock}; cleared as soon as it is read. No production caller ever sets it.
+     */
+    private boolean rejectNextHandOff;
+
+    /**
      * Accepted (queued or running) attempts currently holding a global capacity unit. Guarded by
      * {@link #registryLock} and released exactly once with the per-client claim it was taken with, so
      * the global bound survives fair admission unchanged (REQ-02).
@@ -371,6 +413,7 @@ public class BatchHashJobService {
             @Value("${utiltools.jobs.max-retained-jobs:1000}") int maxRetainedJobs,
             @Value("${utiltools.jobs.max-auto-failovers:0}") int maxAutoFailovers,
             @Value("${utiltools.jobs.max-redrives:3}") int maxRedrives,
+            @Value("${utiltools.jobs.max-running-jobs-per-client:0}") int maxRunningJobsPerClient,
             Clock clock) {
         this.cryptoService = cryptoService;
         this.workerCount = workerCount;
@@ -398,6 +441,14 @@ public class BatchHashJobService {
         if (maxActiveJobsPerClient <= 0) {
             throw new IllegalArgumentException(
                     "utiltools.jobs.max-active-jobs-per-client must be positive, was " + maxActiveJobsPerClient);
+        }
+        // 0 is legal and disables the per-client execution cap. A negative value would invert the
+        // bound and a cap above the per-client active-job quota could never be reached, so both are
+        // rejected loudly at startup, in the same style as the quota validation above.
+        if (maxRunningJobsPerClient < 0 || maxRunningJobsPerClient > maxActiveJobsPerClient) {
+            throw new IllegalArgumentException(
+                    "utiltools.jobs.max-running-jobs-per-client must be between 0 and "
+                            + maxActiveJobsPerClient + ", was " + maxRunningJobsPerClient);
         }
         // 0 is legal and means "no server default"; anything outside 0..3600 would let a
         // configuration value admit a deadline the request validator rejects, so it fails loudly.
@@ -429,6 +480,7 @@ public class BatchHashJobService {
         this.maxRetainedJobs = maxRetainedJobs;
         this.maxAutoFailovers = maxAutoFailovers;
         this.maxRedrives = maxRedrives;
+        this.maxRunningJobsPerClient = maxRunningJobsPerClient;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity), new ThreadPoolExecutor.AbortPolicy());
@@ -452,7 +504,7 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                DEFAULT_MAX_REDRIVES, clock);
+                DEFAULT_MAX_REDRIVES, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT, clock);
     }
 
     /**
@@ -582,6 +634,23 @@ public class BatchHashJobService {
     }
 
     /**
+     * Compatibility overload for callers (and tests) that predate the execution-fairness cap: the
+     * parameter list is unchanged and the per-client RUNNING ceiling keeps its default
+     * ({@link #DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT}, disabled). Unannotated on purpose — Spring must
+     * keep selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            Clock clock) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT, clock);
+    }
+
+    /**
      * Test convenience: an explicit operator redrive budget and journal, so a test can spend or
      * disable the budget without a Spring context. Unannotated on purpose - Spring must keep
      * selecting the {@code @Autowired} constructor above.
@@ -594,7 +663,24 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, clock);
+                maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT, clock);
+        this.journal = journal;
+    }
+
+    /**
+     * Test convenience: an explicit per-client RUNNING ceiling and journal, so a test can exercise the
+     * execution-fairness cap without a Spring context. Unannotated on purpose - Spring must keep
+     * selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            int maxRunningJobsPerClient, Clock clock, AuditJournalService journal) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, maxRunningJobsPerClient, clock);
         this.journal = journal;
     }
 
@@ -922,6 +1008,10 @@ public class BatchHashJobService {
             laneOrder.clear();
             servedThisRound.clear();
             dispatchedInFlight = 0;
+            // The fairness counters are deliberately NOT cleared here: the drain sweep settles every
+            // non-terminal row itself and each of those terminal writes claims its own running slot
+            // (REQ-04), so the counts drain to zero through the same claim-once path as any other
+            // terminal transition instead of being zeroed behind the writers' backs.
             dispatchLock.notifyAll();
         }
     }
@@ -959,6 +1049,9 @@ public class BatchHashJobService {
                         break;
                     }
                     dispatchedInFlight++;
+                    // REQ-02: the client's running slot is taken here, at the moment the attempt is
+                    // actually handed to a worker - never at enqueue, retry, redrive or failover.
+                    acquireRunningSlotLocked(entry);
                     handOff.add(entry);
                 }
                 if (handOff.isEmpty()) {
@@ -996,7 +1089,17 @@ public class BatchHashJobService {
      * while that attempt is still dispatchable, see {@link #reEnqueue}.
      */
     private void handOff(LaneEntry entry) {
+        boolean rejectForTest;
+        synchronized (dispatchLock) {
+            rejectForTest = rejectNextHandOff;
+            rejectNextHandOff = false;
+        }
         try {
+            if (rejectForTest) {
+                // Test seam only (DOD-09): the throw lands in the production catch below, so the
+                // rollback is the real one.
+                throw new RejectedExecutionException("rejected hand-off (test seam)");
+            }
             executor.execute(() -> {
                 try {
                     executeAttempt(entry.job().jobId, entry.generation());
@@ -1005,6 +1108,13 @@ public class BatchHashJobService {
                 }
             });
         } catch (RejectedExecutionException e) {
+            // REQ-04/REQ-05: the attempt never reached a worker, so the running slot the dispatcher
+            // acquired at selection is claimed and released here, before the entry goes back into its
+            // lane - a refusal therefore leaks neither an execution slot nor a lane entry.
+            MutableJob job = entry.job();
+            if (job.runningSlotAttempt.compareAndSet(entry.generation(), 0)) {
+                releaseRunningSlot(job.clientKey);
+            }
             // Unreachable by the capacity invariant; yield before retrying rather than spin, so a
             // broken invariant degrades to a slow drain instead of a hot loop or a lost job.
             attemptFinished();
@@ -1114,7 +1224,11 @@ public class BatchHashJobService {
             }
             chosen = selectEligibleLocked();
             if (chosen == null) {
-                return null; // unreachable: a fresh round makes every pending client eligible
+                // REQ-03: every pending client is already at its per-client running ceiling, so a
+                // fresh round makes nobody eligible either. The lane entries stay exactly where they
+                // are (nothing dropped, reordered or marked served) and the caller parks in the lock
+                // wait until a release notification, instead of spinning on the same capped lanes.
+                return null;
             }
         }
         Deque<LaneEntry> lane = lanes.get(chosen);
@@ -1162,11 +1276,115 @@ public class BatchHashJobService {
             if (lane == null || lane.isEmpty()) {
                 continue; // defensive: a drained lane is pruned by the writers that drain it
             }
-            if (!servedThisRound.contains(client)) {
+            if (!servedThisRound.contains(client) && !isRunningCappedLocked(client)) {
                 return client;
             }
         }
         return null;
+    }
+
+    /**
+     * True while {@code client} already occupies its whole per-client {@code RUNNING} ceiling
+     * (REQ-03). With the cap disabled ({@code 0}) it short-circuits to {@code false}, so the
+     * eligibility test is byte-identical to the uncapped dispatcher (INV-EXF-4). Caller must hold
+     * {@link #dispatchLock}.
+     */
+    private boolean isRunningCappedLocked(String client) {
+        return maxRunningJobsPerClient > 0
+                && runningJobsByClient.getOrDefault(client, 0) >= maxRunningJobsPerClient;
+    }
+
+    /**
+     * Acquires one counted {@code RUNNING} slot for the handed-off attempt (REQ-02, REQ-03). Called
+     * only from the dispatcher, under {@link #dispatchLock}, right after the entry was polled and
+     * {@code dispatchedInFlight} incremented, so a slot is taken exactly when an attempt is actually
+     * handed to a worker. The token written into the job is the attempt's generation, which makes the
+     * later release claim-once (REQ-04). Caller must hold {@code dispatchLock}.
+     */
+    private void acquireRunningSlotLocked(LaneEntry entry) {
+        MutableJob job = entry.job();
+        if (!job.runningSlotAttempt.compareAndSet(0, entry.generation())) {
+            // Defensive: an entry only reaches a lane on enqueue/requeue, neither of which acquires a
+            // slot, and the previous generation's slot is released before any requeue, so this cannot
+            // fire. The count is still incremented to stay symmetric with the release.
+            log.debug("batch-hash dispatch: attempt {} of job {} already held a running slot",
+                    entry.generation(), job.jobId);
+        }
+        runningJobsByClient.merge(job.clientKey, 1, Integer::sum);
+        runningJobsTotal++;
+    }
+
+    /**
+     * Claims the counted {@code RUNNING} slot of {@code generation} exactly once, mirroring the
+     * claim-once {@code quotaReserved} CAS: only the writer that owns the slot of that generation gets
+     * {@code true}, so a second terminal writer, a stale generation or a superseded worker's late exit
+     * can neither release a newer attempt's slot nor decrement the count twice (REQ-04). A
+     * {@code QUEUED} attempt that was never admitted holds no slot, so the claim is a harmless no-op
+     * there. Caller must hold the job monitor; the matching {@link #releaseRunningSlot} must run
+     * <em>outside</em> it (INV-EXF-1).
+     */
+    private static boolean claimRunningSlotLocked(MutableJob job, int generation) {
+        return job.runningSlotAttempt.compareAndSet(generation, 0);
+    }
+
+    /**
+     * Releases one counted {@code RUNNING} slot for {@code clientKey} (REQ-04). The caller has already
+     * claimed the slot with {@link #claimRunningSlotLocked}, so this runs exactly once per handed-off
+     * attempt; the defensive {@code > 0} guard makes a negative count impossible, and an entry is
+     * removed at zero so the map stays bounded by concurrently running clients (INV-EXF-2). Always
+     * called after the job monitor is released (INV-EXF-1), and it notifies the parked dispatcher,
+     * which may be waiting for exactly this client's ceiling to drop (REQ-03).
+     */
+    private void releaseRunningSlot(String clientKey) {
+        String quotaKey = normalizeClientKey(clientKey);
+        synchronized (dispatchLock) {
+            Integer current = runningJobsByClient.get(quotaKey);
+            if (current == null || current <= 0) {
+                return; // never underflow: a slot given back twice is a no-op, not a negative ceiling
+            }
+            if (current == 1) {
+                runningJobsByClient.remove(quotaKey); // zero entries are never retained (Plan §5)
+            } else {
+                runningJobsByClient.put(quotaKey, current - 1);
+            }
+            if (runningJobsTotal > 0) {
+                runningJobsTotal--;
+            }
+            dispatchLock.notifyAll();
+        }
+    }
+
+    /**
+     * The client's current counted {@code RUNNING} attempts (REQ-02). Package-private test/ops
+     * observability only, mirroring {@link #queuedJobsForClient}: it is not exposed by any controller
+     * and has no production caller, so {@code BatchHashJobResponse} keeps every one of its fields.
+     */
+    int runningJobsForClient(String clientKey) {
+        String quotaKey = normalizeClientKey(clientKey);
+        synchronized (dispatchLock) {
+            return runningJobsByClient.getOrDefault(quotaKey, 0);
+        }
+    }
+
+    /**
+     * Counted {@code RUNNING} attempts across every client - the observability behind "total RUNNING
+     * never exceeds {@code worker-count}" (INV-EXF-2). Package-private test observability only.
+     */
+    int runningJobsTotalForTests() {
+        synchronized (dispatchLock) {
+            return runningJobsTotal;
+        }
+    }
+
+    /**
+     * Test seam (DOD-09): makes the next {@link #handOff} throw {@link RejectedExecutionException}
+     * from inside its real {@code executor.execute(...)} try block, so the rejected-hand-off rollback
+     * is exercised through the production catch instead of a reflection hack. No production caller.
+     */
+    void rejectNextHandOffForTest() {
+        synchronized (dispatchLock) {
+            rejectNextHandOff = true;
+        }
     }
 
     /** One queued attempt: the job reference plus the generation that fences a superseded attempt. */
@@ -1702,6 +1920,7 @@ public class BatchHashJobService {
     public BatchHashJobResponse cancel(String jobId) {
         MutableJob job = requireJob(jobId);
         boolean released = false;
+        boolean runningReleased = false;
         BatchHashJobResponse cancelled;
         synchronized (job) {
             if (job.status == JobStatus.CANCELLING || job.status == JobStatus.CANCELLED) {
@@ -1737,6 +1956,10 @@ public class BatchHashJobService {
             // Same monitor section as the terminal write: exactly one caller can claim the
             // reservation, so a repeated cancel (or a later eviction) cannot release it again.
             released = job.quotaReserved.compareAndSet(true, false);
+            // REQ-04: a QUEUED job whose attempt was already handed to a worker still owns its
+            // client's running slot, so the same claim-once CAS takes it here; a job that is still
+            // sitting in its lane holds no slot and the claim is a no-op.
+            runningReleased = claimRunningSlotLocked(job, job.attempt);
             cancelled = snapshot(job);
         }
         if (released) {
@@ -1744,6 +1967,9 @@ public class BatchHashJobService {
             // Bounded retention on the terminal write itself: a fast submit/complete churn would
             // otherwise let terminal rows pile up between two scheduled cleanup passes.
             enforceRetainedJobCap();
+        }
+        if (runningReleased) {
+            releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
         }
         return cancelled;
     }
@@ -1789,15 +2015,22 @@ public class BatchHashJobService {
      */
     private boolean finalizeCancelled(MutableJob job, int generation) {
         boolean released;
+        boolean runningReleased;
         synchronized (job) {
             if (job.status != JobStatus.CANCELLING) {
                 return false; // a concurrent reaper or drain already settled this attempt
             }
             released = finalizeCancelledLocked(job, generation);
+            // REQ-02/REQ-04: CANCELLING kept its counted RUNNING slot, so the terminal write's own
+            // claim-once CAS is what releases it - once, by the single writer that got here.
+            runningReleased = claimRunningSlotLocked(job, generation);
         }
         if (released) {
             releaseQuota(job.clientKey); // after the monitor block (REQ-08)
             enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor, never reverse
+        }
+        if (runningReleased) {
+            releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
         }
         return true;
     }
@@ -1864,14 +2097,20 @@ public class BatchHashJobService {
      */
     private boolean finalizeDeadline(MutableJob job, int generation) {
         boolean released;
+        boolean runningReleased;
         synchronized (job) {
             if (job.attempt != generation || job.status != JobStatus.RUNNING) {
                 return false; // cancelled, retried or reaped while the item was being hashed
             }
             released = failDeadlineLocked(job, generation, Instant.now(clock));
+            // REQ-04: the deadline write ends the attempt, so its running slot goes back exactly once.
+            runningReleased = claimRunningSlotLocked(job, generation);
         }
         if (released) {
             releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+        }
+        if (runningReleased) {
+            releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
         }
         return true;
     }
@@ -2081,6 +2320,7 @@ public class BatchHashJobService {
         int reaped = 0;
         for (MutableJob job : jobs.values()) {
             boolean released = false;
+            boolean runningReleased = false;
             // REQ-04: a successful auto-failover leaves a non-terminal row behind, so the retained-row
             // cap pass below is skipped for that iteration only.
             boolean terminalRowPublished = true;
@@ -2092,12 +2332,17 @@ public class BatchHashJobService {
                     // A pending cancellation whose worker stalled (or whose bound passed): honour the
                     // request rather than overwriting it with FAILED, so the outcome stays CANCELLED.
                     released = finalizeCancelledLocked(job, job.attempt);
+                    // REQ-04: CANCELLING kept its running slot; the terminal write releases it once.
+                    runningReleased = claimRunningSlotLocked(job, job.attempt);
                     reaped++;
                 } else if (job.status == JobStatus.RUNNING) {
                     if (deadlinePassed(job, now)) {
                         // Total-execution bound reached: this wins over a still-live lease, because a
                         // worker that renews forever would otherwise hash the batch indefinitely.
                         released = failDeadlineLocked(job, job.attempt, now);
+                        // REQ-04/REQ-06: the attempt is over, so its client's running slot goes back
+                        // here and the next client becomes dispatchable on the same release wake-up.
+                        runningReleased = claimRunningSlotLocked(job, job.attempt);
                         reaped++;
                     } else if (leaseLapsed(job, now)) {
                         // REQ-02: the predicate is evaluated before a single field is written, so it
@@ -2120,6 +2365,10 @@ public class BatchHashJobService {
                         // from writing its own (late) outcome, so this is the only terminal write for
                         // the attempt (REQ-06).
                         failQuietly(job, lapsedAttempt, EXECUTION_LEASE_EXPIRED);
+                        // REQ-04/REQ-05: the lapsed attempt's running slot is released once, by the
+                        // writer that terminalizes it; a requeued failover attempt holds no slot until
+                        // the dispatcher admits it, and a refused failover still keeps this release.
+                        runningReleased = claimRunningSlotLocked(job, lapsedAttempt);
                         // Snapshot of the template FAILED row (REQ-04): a refused lane hand-off restores
                         // exactly this, so the rollback keeps the error and the attempt number the
                         // non-failover path would have published.
@@ -2166,6 +2415,9 @@ public class BatchHashJobService {
                     // entry (failQuietly is then a no-op), yet the attempt row is recorded so a retry
                     // is attempt 2 resuming from index 0.
                     released = failDeadlineLocked(job, job.attempt, now);
+                    // REQ-04: an attempt that was handed off but never started still owns a running
+                    // slot; one that was purely queued holds none, so the claim is a no-op there.
+                    runningReleased = claimRunningSlotLocked(job, job.attempt);
                     reaped++;
                 } else {
                     continue; // terminal jobs are already settled
@@ -2173,6 +2425,9 @@ public class BatchHashJobService {
             }
             if (released) {
                 releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+            }
+            if (runningReleased) {
+                releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
             }
             // REQ-02, enforcement site #4 (Plan §4.3): this pass just published a terminal row (reaped
             // FAILED, or a finalised CANCELLED) — the two `continue` branches above and an admitted
@@ -2294,11 +2549,14 @@ public class BatchHashJobService {
         int failed = 0;
         for (MutableJob job : jobs.values()) {
             boolean released = false;
+            boolean runningReleased = false;
             synchronized (job) {
                 if (job.status == JobStatus.CANCELLING) {
                     // The caller already asked for CANCELLED: a drain settles the request instead of
                     // turning it into a JOB_SHUTDOWN failure the caller never asked for.
                     released = finalizeCancelledLocked(job, job.attempt);
+                    // REQ-04: the drain's terminal writes are the last owner of the running slot.
+                    runningReleased = claimRunningSlotLocked(job, job.attempt);
                     failed++;
                 } else if (job.status == JobStatus.QUEUED || job.status == JobStatus.RUNNING) {
                     Instant now = Instant.now(clock);
@@ -2320,6 +2578,9 @@ public class BatchHashJobService {
                     failQuietly(job, job.attempt, error);
                     // Claimed in the same section as the terminal write: the slot is released exactly once.
                     released = job.quotaReserved.compareAndSet(true, false);
+                    // REQ-04/REQ-08: forced shutdown releases the client's running slot exactly once
+                    // too, so the ceiling is back at zero when the service is torn down.
+                    runningReleased = claimRunningSlotLocked(job, job.attempt);
                     failed++;
                 } else {
                     continue; // terminal jobs (including one that completed inside the grace) untouched
@@ -2327,6 +2588,9 @@ public class BatchHashJobService {
             }
             if (released) {
                 releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+            }
+            if (runningReleased) {
+                releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
             }
             // REQ-02, enforcement site #6 (Plan §4.3): the drain sweep publishes FAILED (JOB_SHUTDOWN)
             // rows in bulk, and the `continue` above is the only path that settles no row. Enforced
@@ -2387,12 +2651,19 @@ public class BatchHashJobService {
     }
 
     private void executeJob(MutableJob job, int generation) {
+        boolean fencedSlotRelease = false;
         try {
             boolean deadlineExpired = false;
             boolean admissionReleased = false;
+            boolean runningReleased = false;
             synchronized (job) {
                 if (job.status != JobStatus.QUEUED || job.attempt != generation) {
-                    return; // fenced: a superseded generation (or a cancelled/retried job) writes nothing
+                    // Fenced: a superseded generation (or a job cancelled/retried while its entry was
+                    // already handed off) writes nothing, but it can still own the running slot the
+                    // dispatcher acquired at hand-off, so that slot is claimed here and given back
+                    // once in the finally below (REQ-04); without it the client's ceiling would leak.
+                    fencedSlotRelease = claimRunningSlotLocked(job, generation);
+                    return;
                 }
                 Instant now = Instant.now(clock);
                 if (deadlinePassed(job, now)) {
@@ -2401,6 +2672,9 @@ public class BatchHashJobService {
                     // is hashed, so completedItems stays 0 - and the quota is released below.
                     deadlineExpired = true;
                     admissionReleased = failDeadlineLocked(job, generation, now);
+                    // REQ-04: an attempt that was handed off but never admitted still owns a running
+                    // slot, and this writer is the one that ends it.
+                    runningReleased = claimRunningSlotLocked(job, generation);
                 } else {
                     job.status = JobStatus.RUNNING;
                     job.startedAt = now;
@@ -2425,6 +2699,9 @@ public class BatchHashJobService {
             if (deadlineExpired) {
                 if (admissionReleased) {
                     releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+                }
+                if (runningReleased) {
+                    releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
                 }
                 return;
             }
@@ -2463,6 +2740,8 @@ public class BatchHashJobService {
                         // The caller cancelled while the last item was hashing: its CANCELLED wins over
                         // this COMPLETED, so the results just computed are discarded with the prefix.
                         released = finalizeCancelledLocked(job, generation);
+                        // REQ-04: CANCELLING kept its running slot; the CANCELLED write releases it.
+                        runningReleased = claimRunningSlotLocked(job, generation);
                     } else {
                         if (job.status != JobStatus.RUNNING) {
                             // Load-bearing: a reaped attempt keeps its attempt number but is FAILED, so
@@ -2475,6 +2754,8 @@ public class BatchHashJobService {
                             // the retry resume point and results stay null, so no partial digest is
                             // published for a job that ran out of time.
                             released = failDeadlineLocked(job, generation, now);
+                            // REQ-04/REQ-06: deadline expiry returns the client's running count to zero.
+                            runningReleased = claimRunningSlotLocked(job, generation);
                         } else {
                             if (isFullyHashed(job)) {
                                 job.results = List.copyOf(job.checkpoint.values()); // ascending = input order
@@ -2492,6 +2773,7 @@ public class BatchHashJobService {
                                 // Claimed in the same section as the terminal write: the slot covering this
                                 // attempt is released exactly once, by the writer that terminated it.
                                 released = job.quotaReserved.compareAndSet(true, false);
+                                runningReleased = claimRunningSlotLocked(job, generation);
                             } else {
                                 // INV-PI-6: at least one item failed. results stay null (a partial list is
                                 // never published) and both per-item sets are retained, so the batch is
@@ -2509,6 +2791,7 @@ public class BatchHashJobService {
                                 failQuietly(job, generation, job.error,
                                         itemOutcomePayload(job, generation, "FAILED"));
                                 released = job.quotaReserved.compareAndSet(true, false);
+                                runningReleased = claimRunningSlotLocked(job, generation);
                             }
                         }
                     }
@@ -2516,6 +2799,9 @@ public class BatchHashJobService {
                 if (released) {
                     releaseQuota(job.clientKey); // after the monitor block (REQ-08)
                     enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor
+                }
+                if (runningReleased) {
+                    releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
                 }
             } catch (Throwable t) {
                 // Intentional: an Error must not wedge the pool, later jobs still run.
@@ -2529,6 +2815,8 @@ public class BatchHashJobService {
                         // Cancellation beats a concurrent fault: the caller asked to stop, so the job
                         // ends CANCELLED with no error rather than FAILED.
                         released = finalizeCancelledLocked(job, generation);
+                        // REQ-04: the CANCELLED write releases the running slot CANCELLING kept.
+                        runningReleased = claimRunningSlotLocked(job, generation);
                     } else if (job.status == JobStatus.RUNNING) {
                         job.error = describe(t);
                         job.status = JobStatus.FAILED;
@@ -2539,6 +2827,7 @@ public class BatchHashJobService {
                                 job.error);
                         failQuietly(job, generation, job.error);
                         released = job.quotaReserved.compareAndSet(true, false);
+                        runningReleased = claimRunningSlotLocked(job, generation);
                     } else {
                         // Load-bearing, same reasoning as the COMPLETED fence above: a stale failure
                         // must not overwrite a reaped attempt.
@@ -2549,8 +2838,17 @@ public class BatchHashJobService {
                     releaseQuota(job.clientKey); // after the monitor block (REQ-08)
                     enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor
                 }
+                if (runningReleased) {
+                    releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
+                }
             }
         } finally {
+            if (fencedSlotRelease) {
+                // REQ-04: a fenced worker returns the slot it may still own exactly once, after the
+                // monitor has been released (INV-EXF-1), so a superseded exit can never decrement a
+                // newer attempt's slot or push the count below zero.
+                releaseRunningSlot(job.clientKey);
+            }
             // Runs on the pool thread: the next job admitted on it must never inherit this id.
             RequestContext.clear();
         }
@@ -3119,6 +3417,16 @@ public class BatchHashJobService {
          * section that writes the terminal status, so a slot is released exactly once.
          */
         private final AtomicBoolean quotaReserved = new AtomicBoolean(false);
+        /**
+         * Generation that currently owns this job's one counted {@code RUNNING} slot (REQ-02),
+         * {@code 0} when it holds none. Written by the dispatcher at hand-off
+         * ({@code compareAndSet(0, generation)}) and claimed once by the terminal writer
+         * ({@code compareAndSet(generation, 0)}), mirroring {@code quotaReserved}; the token is the
+         * generation, so a superseded worker cannot release a newer attempt's slot (REQ-04).
+         * Deliberately not part of {@code FailedState}: a requeue neither acquires nor releases a
+         * slot (REQ-05).
+         */
+        private final AtomicInteger runningSlotAttempt = new AtomicInteger(0);
         private final List<JobAttempt> attemptHistory = new ArrayList<>();
         /**
          * Per-attempt correlation id captured on the submit/retry caller thread. Kept per attempt
