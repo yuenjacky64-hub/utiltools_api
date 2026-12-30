@@ -210,10 +210,88 @@ class CryptoServiceTest {
     void rejectUnsupportedAlgorithm() {
         assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA-512X", "abc", null)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Unsupported hash algorithm: SHA-512X. Supported: SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1.");
-        assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA3-256", "abc", null)))
+                .hasMessage("Unsupported hash algorithm: SHA-512X. Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1.");
+        assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA3-224", "abc", null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unsupported hash algorithm");
+    }
+
+    @Test
+    @DisplayName("Should generate the FIPS 202 SHA-3 vectors for 'abc'")
+    void hashSha3KnownVectors() {
+        HashResponse sha3_256 = cryptoService.hash(new HashRequest("SHA3-256", "abc", null));
+        assertThat(sha3_256.algorithm()).isEqualTo("SHA3-256");
+        assertThat(sha3_256.isHmac()).isFalse();
+        assertThat(sha3_256.digest())
+                .isEqualTo("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+        assertThat(sha3_256.digest()).hasSize(64);
+
+        HashResponse sha3_384 = cryptoService.hash(new HashRequest("SHA3-384", "abc", null));
+        assertThat(sha3_384.algorithm()).isEqualTo("SHA3-384");
+        assertThat(sha3_384.isHmac()).isFalse();
+        assertThat(sha3_384.digest())
+                .isEqualTo("ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b2"
+                        + "98d88cea927ac7f539f1edf228376d25");
+        assertThat(sha3_384.digest()).hasSize(96);
+
+        HashResponse sha3_512 = cryptoService.hash(new HashRequest("SHA3-512", "abc", null));
+        assertThat(sha3_512.algorithm()).isEqualTo("SHA3-512");
+        assertThat(sha3_512.isHmac()).isFalse();
+        assertThat(sha3_512.digest())
+                .isEqualTo("b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e"
+                        + "10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0");
+        assertThat(sha3_512.digest()).hasSize(128);
+
+        // Case-insensitive spellings canonicalise to the same digest and algorithm name.
+        assertThat(cryptoService.hash(new HashRequest("sha3-256", "abc", null)))
+                .isEqualTo(sha3_256);
+        assertThat(cryptoService.hash(new HashRequest("Sha3-384", "abc", null)))
+                .isEqualTo(sha3_384);
+        assertThat(cryptoService.hash(new HashRequest("Sha3-512", "abc", null)))
+                .isEqualTo(sha3_512);
+    }
+
+    @Test
+    @DisplayName("Should use HmacSHA3-256/384/512 as the JCE name for SHA-3 HMAC generation")
+    void sha3HmacUsesHmacSha3Names() throws Exception {
+        for (String standard : new String[] {"SHA3-256", "SHA3-384", "SHA3-512"}) {
+            String jceName = "Hmac" + standard;
+            HashResponse hmac = cryptoService.hash(new HashRequest(standard, "abc", "secret-key"));
+
+            assertThat(hmac.algorithm()).isEqualTo(jceName);
+            assertThat(hmac.isHmac()).isTrue();
+
+            Mac reference = Mac.getInstance(jceName);
+            reference.init(new SecretKeySpec("secret-key".getBytes(StandardCharsets.UTF_8), jceName));
+            String expected = java.util.HexFormat.of()
+                    .formatHex(reference.doFinal("abc".getBytes(StandardCharsets.UTF_8)));
+            assertThat(hmac.digest()).isEqualTo(expected);
+        }
+
+        // Lower-case and mixed-case SHA-3 spellings canonicalise identically for HMAC too.
+        assertThat(cryptoService.hash(new HashRequest("sha3-256", "abc", "secret-key")).digest())
+                .isEqualTo(cryptoService.hash(new HashRequest("SHA3-256", "abc", "secret-key")).digest());
+        assertThat(cryptoService.hash(new HashRequest("Sha3-512", "abc", "secret-key")).digest())
+                .isEqualTo(cryptoService.hash(new HashRequest("SHA3-512", "abc", "secret-key")).digest());
+    }
+
+    @Test
+    @DisplayName("Should answer valid=false for a well-formed but wrong SHA-3 HMAC signature")
+    void hmacVerifySha3WrongSignatureIsFalse() {
+        String correctSignature = "2a9900dc9f1cba750b986ec942278bc478c0642afc686546c0ffccb96ed2f5fa"
+                + "a6bf2ade8f668055dbc041ad243284882d4163d417e7e591f635e6e776b4938d";
+        String wrongSignature = "3a9900dc9f1cba750b986ec942278bc478c0642afc686546c0ffccb96ed2f5fa"
+                + "a6bf2ade8f668055dbc041ad243284882d4163d417e7e591f635e6e776b4938d";
+
+        HmacVerifyResponse matching = cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA3-512", "abc", "secret-key", correctSignature));
+        assertThat(matching.algorithm()).isEqualTo("HmacSHA3-512");
+        assertThat(matching.valid()).isTrue();
+
+        HmacVerifyResponse mismatching = cryptoService.hmacVerify(
+                new HmacVerifyRequest("SHA3-512", "abc", "secret-key", wrongSignature));
+        assertThat(mismatching.algorithm()).isEqualTo("HmacSHA3-512");
+        assertThat(mismatching.valid()).isFalse();
     }
 
     @Test

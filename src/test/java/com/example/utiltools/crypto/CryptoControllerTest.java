@@ -601,14 +601,16 @@ class CryptoControllerTest {
                 .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.message").value("Validation failed"))
                 .andExpect(jsonPath("$.details[0]")
-                        .value("Unsupported hash algorithm. Supported: SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1"));
+                        .value("Unsupported hash algorithm. Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1"));
     }
 
     @Test
     @DisplayName("POST /api/v1/utils/crypto/hash - should accept all supported algorithms case-insensitively")
     void shouldAcceptAllSupportedAlgorithmsCaseInsensitively() throws Exception {
         for (String algorithm : List.of("SHA-224", "SHA-256", "SHA-384", "SHA-512", "SHA-1", "MD5",
-                "sha-224", "sha-256", "sha-384", "Sha-512", "md5", "sha-1")) {
+                "SHA3-256", "SHA3-384", "SHA3-512",
+                "sha-224", "sha-256", "sha-384", "Sha-512", "md5", "sha-1",
+                "sha3-256", "sha3-384", "Sha3-512")) {
             mockMvc.perform(post("/api/v1/utils/crypto/hash")
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
@@ -654,6 +656,41 @@ class CryptoControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/crypto/hash - should return the 64-hex SHA3-256 digest for abc")
+    void shouldHashSha3Digests() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"algorithm": "SHA3-256", "content": "abc"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Hash generated successfully"))
+                .andExpect(jsonPath("$.data.algorithm").value("SHA3-256"))
+                .andExpect(jsonPath("$.data.isHmac").value(false))
+                .andExpect(jsonPath("$.data.digest").value(
+                        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"))
+                .andExpect(jsonPath("$.data.digest").value(org.hamcrest.Matchers.hasLength(64)))
+                .andExpect(jsonPath("$.timestamp").exists());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hash - should accept SHA-3 algorithms case-insensitively")
+    void shouldAcceptSha3CaseInsensitively() throws Exception {
+        for (String algorithm : List.of("sha3-256", "Sha3-384", "SHA3-512")) {
+            mockMvc.perform(post("/api/v1/utils/crypto/hash")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"algorithm": "%s", "content": "abc"}
+                                    """.formatted(algorithm)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.data.algorithm").value(algorithm.toUpperCase()))
+                    .andExpect(jsonPath("$.data.isHmac").value(false));
+        }
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/crypto/hash - should reject algorithm with surrounding whitespace or trailing characters")
     void shouldRejectAlgorithmWithSurroundingWhitespace() throws Exception {
         for (String algorithm : List.of(" SHA-256 ", " SHA-224 ", "SHA-224X")) {
@@ -666,7 +703,7 @@ class CryptoControllerTest {
                     .andExpect(jsonPath("$.success").value(false))
                     .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                     .andExpect(jsonPath("$.details[0]")
-                            .value("Unsupported hash algorithm. Supported: SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1"));
+                            .value("Unsupported hash algorithm. Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1"));
         }
     }
 
@@ -2557,6 +2594,31 @@ class CryptoControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(hmacVerifyBody("SHA-256", HMAC_CONTENT, "not-the-key", HMAC_SHA256_SIGNATURE)))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/hmac/verify - should verify a SHA3-512 HMAC and report HmacSHA3-512")
+    void shouldVerifyHmacSha3ThroughController() throws Exception {
+        String sha3Signature = "2a9900dc9f1cba750b986ec942278bc478c0642afc686546c0ffccb96ed2f5fa"
+                + "a6bf2ade8f668055dbc041ad243284882d4163d417e7e591f635e6e776b4938d";
+
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("SHA3-512", "abc", "secret-key", sha3Signature)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("HmacSHA3-512"))
+                .andExpect(jsonPath("$.data.valid").value(true));
+
+        // One-character-changed, still well-formed hex: valid=false inside a 200, never an error.
+        mockMvc.perform(post("/api/v1/utils/crypto/hmac/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hmacVerifyBody("sha3-512", "abc", "secret-key",
+                                "3" + sha3Signature.substring(1))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("HmacSHA3-512"))
                 .andExpect(jsonPath("$.data.valid").value(false));
     }
 

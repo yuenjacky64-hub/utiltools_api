@@ -587,6 +587,26 @@ class BatchHashJobServiceTest {
     }
 
     @Test
+    @DisplayName("submit - SHA3-256 job completes with digests in input order")
+    void batchHashSha3AlgorithmCompletes() {
+        service = new BatchHashJobService(new CryptoService(), 2, 10, 300, 3);
+
+        List<String> items = List.of("abc", "alpha", "beta");
+        BatchHashJobResponse submitted = service.submit(new BatchHashRequest("SHA3-256", items, null, null));
+        BatchHashJobResponse completed = awaitStatus(submitted.jobId(), JobStatus.COMPLETED);
+
+        assertThat(completed.results()).hasSize(items.size());
+        CryptoService reference = new CryptoService();
+        for (int i = 0; i < items.size(); i++) {
+            HashResponse expected = reference.hash(new HashRequest("SHA3-256", items.get(i), null));
+            assertThat(completed.results().get(i).digest()).isEqualTo(expected.digest());
+            assertThat(completed.results().get(i).algorithm()).isEqualTo("SHA3-256");
+        }
+        assertThat(completed.results().get(0).digest())
+                .isEqualTo("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+    }
+
+    @Test
     @DisplayName("submit - reordered or boundary-shifted items conflict under the same key")
     void shouldRejectConflictWhenItemsAreReordered() {
         service = new BatchHashJobService(new CryptoService(), 2, 10, 300, 3);
