@@ -121,6 +121,11 @@ public class ContactSubmissionService {
      */
     public static final String AUTO_RETRY_REQUEST_ID = "contact-auto-retry";
 
+    /** REQ-01 (this task): longest operator suspend reason, mirrored by the request record. */
+    public static final int MAX_DISPATCH_SUSPENSION_REASON_LENGTH = 200;
+    /** REQ-01 (this task): longest suspend/resume token, mirrored by the request record. */
+    public static final int MAX_DISPATCH_SUSPENSION_ID_LENGTH = 64;
+
     static final int MAX_ERROR_TEXT = 200;
     public static final int DEFAULT_LIST_LIMIT = 20;
     public static final int MAX_LIST_LIMIT = 100;
@@ -165,6 +170,17 @@ public class ContactSubmissionService {
     private volatile AuditJournalService journal;
     /** Flipped by {@link #shutdown()}: after it the retry scanner admits nothing more (REQ-05). */
     private volatile boolean shutdownRefused;
+
+    /**
+     * REQ-01 / REQ-04 (this task): the process-wide admission suspension gate; {@code null} means
+     * the gate is released. Read and written only under {@link #registryLock}, so a gate check and
+     * the admission reservation it guards are one and the same atomic step.
+     */
+    private DispatchSuspension dispatchSuspension;
+
+    /** The active gate state (REQ-01): one release token, one instant, one bounded reason. */
+    private record DispatchSuspension(String suspensionId, Instant suspendedAt, String reason) {
+    }
 
     /** Per-pass quarantine; a real guard with the documented defaults outside Spring (REQ-03). */
     private MaintenancePassGuard guard = MaintenancePassGuard.defaults();
@@ -429,6 +445,104 @@ public class ContactSubmissionService {
     }
 
     /**
+     * REQ-01: the live snapshot of the process-wide dispatch suspension gate. Read under
+     * {@link #registryLock} so it can never observe a half-applied suspend or resume; the read
+     * mutates nothing and opens and closes no journal entry (INV-G2).
+     *
+     * @return {@code suspended = false} with all detail components {@code null} while released, or
+     *         the active {@code suspensionId}, {@code suspendedAt} and reason while closed
+     */
+    public ContactDispatchGateResponse dispatchGate() {
+        synchronized (registryLock) {
+            return gateSnapshotLocked();
+        }
+    }
+
+    /**
+     * REQ-01 / REQ-04: closes the process-wide admission gate under {@link #registryLock}. Every
+     * admission that takes the same lock afterwards — a submit, a retry, a redrive and a due
+     * automatic retry — is refused with {@code 409 CONTACT_DISPATCH_SUSPENDED} before it reserves
+     * capacity, so once this returns no submission can enter {@code DISPATCHING}. Already-admitted
+     * {@code QUEUED} / {@code DISPATCHING} attempts keep dispatching, heartbeat, cancel and be
+     * reaped, and no submission row field is rewritten here.
+     *
+     * @param reason the operator's bounded reason (already validated as 1..200 printable chars)
+     * @return the newly closed gate snapshot, including the release token
+     * @throws ContactDispatchGateConflictException when the gate is already closed; the active
+     *         suspension is left untouched
+     */
+    public ContactDispatchGateResponse suspendDispatch(String reason) {
+        synchronized (registryLock) {
+            // REQ-01: the controller's bean validation already answered 400 for a malformed reason;
+            // the service re-checks the bound so a direct caller cannot publish an unbounded reason.
+            if (reason == null || reason.isBlank()
+                    || reason.length() > MAX_DISPATCH_SUSPENSION_REASON_LENGTH) {
+                throw new IllegalArgumentException("reason must be 1..200 printable characters");
+            }
+            if (dispatchSuspension != null) {
+                throw ContactDispatchGateConflictException
+                        .alreadySuspended(dispatchSuspension.suspendedAt());
+            }
+            dispatchSuspension = new DispatchSuspension(UUID.randomUUID().toString(),
+                    clock.instant(), reason);
+            return gateSnapshotLocked();
+        }
+    }
+
+    /**
+     * REQ-01 / REQ-04: reopens the gate only for the exact active {@code suspensionId}. A stale or
+     * unknown token and a resume with no gate active are both a
+     * {@link ContactDispatchGateConflictException} that changes nothing — the release token is
+     * dropped on the successful resume, so it can never be replayed. No submission row is
+     * rewritten and no journal entry is opened or closed (INV-G2).
+     *
+     * @param suspensionId the release token handed out by {@link #suspendDispatch(String)}
+     * @return the released gate snapshot ({@code suspended = false}, no token retained)
+     */
+    public ContactDispatchGateResponse resumeDispatch(String suspensionId) {
+        synchronized (registryLock) {
+            if (dispatchSuspension == null) {
+                throw ContactDispatchGateConflictException.notSuspended();
+            }
+            if (!dispatchSuspension.suspensionId().equals(suspensionId)) {
+                throw ContactDispatchGateConflictException
+                        .tokenMismatch(dispatchSuspension.suspendedAt());
+            }
+            // REQ-01: the released interval is echoed once, then dropped, so the token can never be
+            // replayed and the next GET reports suspended=false with no components.
+            DispatchSuspension released = dispatchSuspension;
+            dispatchSuspension = null;
+            return new ContactDispatchGateResponse(false, released.suspensionId(),
+                    released.suspendedAt(), released.reason());
+        }
+    }
+
+    /** REQ-01: the gate snapshot projection, always read under {@link #registryLock}. */
+    private ContactDispatchGateResponse gateSnapshotLocked() {
+        DispatchSuspension gate = dispatchSuspension;
+        return gate == null
+                ? new ContactDispatchGateResponse(false, null, null, null)
+                : new ContactDispatchGateResponse(true, gate.suspensionId(), gate.suspendedAt(),
+                        gate.reason());
+    }
+
+    /**
+     * REQ-02 / REQ-03 / REQ-04: the admission fence. Called at the top of every admission
+     * critical section — submit, retry, redrive and the automatic-retry admission — before any
+     * capacity is reserved, so a refusal mutates nothing at all: no attempt, no {@code DISPATCHING}
+     * status, no execution lease, no journal entry, no {@code maxAttempts} extension, no redrive
+     * spent, no idempotency mapping and no quota charge (INV-CQ1). Because the check and the
+     * reservation share {@link #registryLock}, a suspend that has returned can never be overtaken
+     * by an admission.
+     */
+    private void requireDispatchGateOpenLocked() {
+        DispatchSuspension gate = dispatchSuspension;
+        if (gate != null) {
+            throw ContactDispatchSuspendedException.suspended(gate.suspendedAt());
+        }
+    }
+
+    /**
      * Registers a submission and queues its first attempt (REQ-01 / REQ-02 / REQ-04 / REQ-05).
      *
      * <p>Same key + same normalized payload returns the existing snapshot without a second
@@ -495,6 +609,10 @@ public class ContactSubmissionService {
                     }
                 }
             }
+            // REQ-02 (this task): a new submission is refused while the operator gate is closed,
+            // before any capacity, row, index entry, charge or journal entry exists. An idempotent
+            // replay of an existing row already returned above and is therefore still served.
+            requireDispatchGateOpenLocked();
             reserveAdmissionLocked(resolvedClient);
             MutableSubmission submission = new MutableSubmission(UUID.randomUUID().toString(), name,
                     email, message, key, fingerprint, admittedAt,
@@ -739,6 +857,10 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has passed its total-life deadline");
             }
+            // REQ-02 (this task): a manual retry is refused while the operator gate is closed.
+            // The check runs before the row is snapshotted or any counter is touched, and it sits
+            // outside the try below so the refusal is never journaled (INV-G2).
+            requireDispatchGateOpenLocked();
             int nextAttempt = submission.attempt + 1;
             // REQ-01 (this task): the retrying caller's request id is captured here, under the
             // lock, before the attempt is handed to the executor.
@@ -841,6 +963,10 @@ public class ContactSubmissionService {
                         submission.attempt, submission.maxAttempts,
                         "has passed its total-life deadline");
             }
+            // REQ-02 (this task): a redrive is refused while the operator gate is closed, before
+            // the attempt budget could be extended or the redrive counter spent. Outside the try
+            // below, so the refusal opens and closes no journal entry (INV-G2).
+            requireDispatchGateOpenLocked();
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
             String previousError = submission.error;
@@ -1282,6 +1408,19 @@ public class ContactSubmissionService {
                                 submission.error);
                     }
                 }
+            } catch (ContactDispatchSuspendedException e) {
+                // REQ-03 (this task): the operator gate is closed, so the due automatic retry is
+                // deferred instead of burning attempt+1: the row stays FAILED with its attempt and
+                // maxAttempts unchanged, opens and closes no CONTACT_SUBMIT entry, and only its
+                // schedule moves to the next backoff slot so the scanner does not spin. Once the
+                // gate is resumed the row is admitted at that slot.
+                synchronized (registryLock) {
+                    if (submission.status == ContactStatus.FAILED
+                            && submission.nextRetryAt != null) {
+                        submission.nextRetryAt = computeNextRetryAt(submission, now,
+                                submission.error);
+                    }
+                }
             }
         }
         return admitted;
@@ -1313,6 +1452,11 @@ public class ContactSubmissionService {
                 submission.nextRetryAt = null;
                 return false;
             }
+            // REQ-03 (this task): a closed operator gate defers this automatic retry before the
+            // attempt is admitted or any counter is touched. It sits outside the try below so the
+            // deferral writes no journal entry (INV-G2); the scanner's per-row catch pushes the
+            // row's nextRetryAt to the next backoff slot.
+            requireDispatchGateOpenLocked();
             nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;

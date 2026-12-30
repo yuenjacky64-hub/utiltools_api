@@ -160,6 +160,9 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/contact/submissions/{id}/heartbeat` → `ContactSubmissionResponse`, journal `CONTACT_HEARTBEAT`.
    - `DELETE /api/v1/utils/contact/submissions/{id}` → `ContactSubmissionResponse`, no journalled operation.
    - `GET /api/v1/utils/contact/submissions/quarantine-status` → `ContactQuarantineStatusResponse`, no journalled operation.
+   - `GET /api/v1/utils/contact/dispatch` → `ContactDispatchGateResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/dispatch/suspend` → `ContactDispatchGateResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/dispatch/resume` → `ContactDispatchGateResponse`, no journalled operation.
 
 ---
 
@@ -437,6 +440,12 @@ com.example.utiltools/
 │   ├── ContactAttempt.java
 │   ├── ContactAuditDescriptor.java
 │   ├── ContactController.java
+│   ├── ContactDispatchGateConflictException.java
+│   ├── ContactDispatchGateController.java
+│   ├── ContactDispatchGateResponse.java
+│   ├── ContactDispatchResumeRequest.java
+│   ├── ContactDispatchSuspendRequest.java
+│   ├── ContactDispatchSuspendedException.java
 │   ├── ContactDispatcher.java
 │   ├── ContactHeartbeatRequest.java
 │   ├── ContactIdempotencyConflictException.java
@@ -919,6 +928,9 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 112 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
 | 113 | `POST /api/v1/utils/crypto/base45` | `CryptoController.base45` | `@PostMapping("/base45")` | `Base45Request` | `Base45Response` | `CRYPTO_BASE45` |
 | 114 | `POST /api/v1/utils/crypto/jwt/verify` | `CryptoController.jwtVerify` | `@PostMapping("/jwt/verify")` | `JwtVerifyRequest` | `JwtVerifyResponse` | `CRYPTO_JWT_VERIFY` |
+| 115 | `GET /api/v1/utils/contact/dispatch` | `ContactDispatchGateController.gate` | `@GetMapping` | `—` | `ContactDispatchGateResponse` | `—` |
+| 116 | `POST /api/v1/utils/contact/dispatch/suspend` | `ContactDispatchGateController.suspend` | `@PostMapping("/suspend")` | `ContactDispatchSuspendRequest` | `ContactDispatchGateResponse` | `—` |
+| 117 | `POST /api/v1/utils/contact/dispatch/resume` | `ContactDispatchGateController.resume` | `@PostMapping("/resume")` | `ContactDispatchResumeRequest` | `ContactDispatchGateResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1038,7 +1050,9 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 - Business exception handling for invalid timezones (`ZoneRulesException`), unsupported algorithms (`NoSuchAlgorithmException`), corrupted Base64/PEM input (`IllegalArgumentException`), and JSON syntax errors (`JsonProcessingException`).
 - Journal and job/contact conflicts surface as `409` (`ReapConflictException`, `ReplayConflictException`,
   `PassResetConflictException`, `IdempotencyConflictException`, `JobRetryConflictException`,
-  `ContactTransitionConflictException`); `404` for `AuditEntryNotFoundException`, `JobNotFoundException`,
+  `ContactTransitionConflictException`, `ContactDispatchSuspendedException` (`409
+  CONTACT_DISPATCH_SUSPENDED`) and `ContactDispatchGateConflictException` (`409
+  CONTACT_DISPATCH_GATE_CONFLICT`)); `404` for `AuditEntryNotFoundException`, `JobNotFoundException`,
   `ContactSubmissionNotFoundException`.
 - `429` carries the rate-limit envelope (`RateLimitHeaders`, `ContactQuotaExceededException`,
   `JobQuotaExceededException`); `503` is returned by an open circuit (`CircuitBreakerOpenException`) and by a full

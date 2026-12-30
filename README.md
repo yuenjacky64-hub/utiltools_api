@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1623%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1632%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1623 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1632 unit and integration tests)
 
 ---
 
@@ -240,6 +240,9 @@ utiltools_api/
 
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
+| `GET` | `/api/v1/utils/contact/dispatch` | Read-only snapshot of the process-wide admission suspension gate: `suspended`, plus `suspensionId`, `suspendedAt` and `reason` while it is active (`suspended=false` and the gate fields omitted after a resume); never suspends, resumes, retries or mutates a submission row and writes no journal entry |
+| `POST` | `/api/v1/utils/contact/dispatch/suspend` | Fence the gate with a caller-supplied `reason` of `1..200` printable characters: `200` with the active gate snapshot and a fresh `suspensionId`; `400` `VALIDATION_ERROR` for a missing, blank, oversize or control-character reason; `409` `CONTACT_DISPATCH_GATE_CONFLICT` (`details.kind` `ALREADY_SUSPENDED`) while a gate is already active, leaving the gate snapshot unchanged. Already-admitted `QUEUED`/`DISPATCHING` attempts keep dispatching, heartbeating, cancelling and being reaped; only new admissions are refused, and no row is rewritten |
+| `POST` | `/api/v1/utils/contact/dispatch/resume` | Release the gate with the exact active `suspensionId`: `200` with `suspended=false` and the gate fields omitted; `400` `VALIDATION_ERROR` for a missing or blank token; `409` `CONTACT_DISPATCH_GATE_CONFLICT` with `details.kind` `TOKEN_MISMATCH` (a stale token) or `NOT_SUSPENDED` (no gate active), leaving the gate snapshot unchanged; after resume a due retry resumes at its `nextRetryAt` slot and no submission row is rewritten |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
 | `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, the per-pass gate view `passSuspended`, `passSuspensionId`, `passSuspendedAt`, `passSuspensionReason`, `passSuspendedTicks`, `lastPassSuspendedAt` (the pass's *own* gate, independent of the process-wide one), plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
@@ -4182,6 +4185,18 @@ dead-lettered row is *permanently* failed: `retry()` and `DELETE` are both `409`
 `CONTACT_TRANSITION_CONFLICT`, and only an explicit operator action leaves the state - either a
 redrive (retry) or a purge (removal).
 
+The process-wide **dispatch gate** (`GET` / `POST /api/v1/utils/contact/dispatch/suspend` /
+`POST /api/v1/utils/contact/dispatch/resume`) is token-fenced in-memory state that
+`ContactSubmissionService` owns under its `registryLock`: an operator suspends with a `1..200`
+character printable `reason` and releases only with the exact active `suspensionId`, and while the
+gate is active every new admission — submit, retry, redrive and the automatic retry scan — is refused
+`409` `CONTACT_DISPATCH_SUSPENDED` before any capacity is reserved, leaving `pendingAttempts`, the
+quota charge, the redrive budget, the idempotency index and the journal untouched (a due automatic
+retry only defers itself to the next backoff slot). The gate **drains, it never drops**:
+already-admitted `QUEUED` / `DISPATCHING` attempts keep dispatching, heartbeating, cancelling and
+being reaped, deadline expiry and lease reaping continue, and neither suspend nor resume rewrites a
+submission row. It is process-wide in-memory state, so a process restart releases the gate.
+
 Lease expiry reclaims the **worker**, not just the registry row. `ContactDispatcher.dispatch` is
 allowed to block, and the attempt's execution lease (`utiltools.contact.execution-lease-seconds`)
 keeps running while it does. When the reaper terminalizes a `DISPATCHING` attempt as `FAILED`
@@ -4965,6 +4980,8 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `404 NOT_FOUND` | `NOT_FOUND` | Unknown audit journal entry id |
 | `404 NOT_FOUND` | `BULKHEAD_QUARANTINE_NOT_FOUND` | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` names a `quarantineId` the registry does not know (a malformed, unknown or already-reset id); `details.quarantineId` echoes the id the caller supplied and nothing about the caller is exposed |
 | `409 CONFLICT` | `PASS_SUSPENSION_CONFLICT` | Duplicate suspend while a gate is active, resume with a stale token, or resume with no gate active; `details.kind` is `ALREADY_SUSPENDED` / `TOKEN_MISMATCH` / `NOT_SUSPENDED`, and the gate plus every pass row stay byte-identical |
+| `409 CONFLICT` | `CONTACT_DISPATCH_SUSPENDED` | A new non-idempotent contact admission (submit, retry, redrive or due automatic retry) while the dispatch gate is active: no attempt, journal entry, execution lease, quota charge, redrive budget or idempotency change; `details` carries `suspendedAt` only — no `suspensionId` and no `reason`. A same-key same-payload submit still answers its existing snapshot |
+| `409 CONFLICT` | `CONTACT_DISPATCH_GATE_CONFLICT` | Duplicate suspend while the gate is active, resume with a stale token, or resume with no gate active: `details.kind` is `ALREADY_SUSPENDED` / `TOKEN_MISMATCH` / `NOT_SUSPENDED` plus `details.suspendedAt`, and the gate snapshot stays unchanged |
 | `409 CONFLICT` | `REPLAY_CONFLICT` | Replay of a FAILED, non-deterministic, oversized, or still-PENDING entry, or a replay of an entry whose claim is already `IN_PROGRESS` (live lease) or was lost to a lease takeover |
 | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Retry of a `QUEUED`/`RUNNING`/`CANCELLING`/`COMPLETED`/`CANCELLED` batch job, or of a `FAILED` job whose `attempt` already equals `maxAttempts` |
 | `409 CONFLICT` | `IDEMPOTENCY_CONFLICT` | Batch job idempotency key reused with a different request payload |
