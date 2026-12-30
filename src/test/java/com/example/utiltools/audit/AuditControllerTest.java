@@ -1210,6 +1210,108 @@ class AuditControllerTest {
         }
     }
 
+    @Test
+    @DisplayName("POST entries/{id}/replay/abort - a SUSPENDED claim aborts and repeats idempotently")
+    void shouldAbortSuspendedClaimAndRepeatIdempotently() throws Exception {
+        AuditEntry succeeded = liveClaimedSucceeded("audit-abort010");
+        journal.claimReplay(succeeded.id());
+        AuditEntry suspended = journal.suspendReplay(succeeded.id(), "maintenance window");
+        String claimId = suspended.replay().claimId();
+        assertThat(suspended.replay().state()).isEqualTo(ReplayState.SUSPENDED);
+
+        // SUSPENDED -> ABORTED: suspension and lease fields are gone, the entry is untouched.
+        MvcResult result = mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/abort",
+                        succeeded.id())
+                        .header("X-Request-Id", "audit-abort010")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(abortBody(claimId, "cancel the pause")))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Request-Id", "audit-abort010"))
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Replay claim aborted"))
+                .andExpect(jsonPath("$.data.id").value(succeeded.id()))
+                .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                .andExpect(jsonPath("$.data.replay.state").value("ABORTED"))
+                .andExpect(jsonPath("$.data.replay.claimId").value(claimId))
+                .andExpect(jsonPath("$.data.replay.suspensionId").doesNotExist())
+                .andExpect(jsonPath("$.data.replay.suspendedAt").doesNotExist())
+                .andExpect(jsonPath("$.data.replay.reason").doesNotExist())
+                .andExpect(jsonPath("$.data.replay.leaseExpiresAt").doesNotExist())
+                .andExpect(jsonPath("$.data.replay.nextRetryAt").doesNotExist())
+                .andReturn();
+        String body = result.getResponse().getContentAsString();
+        assertThat(body).doesNotContain("suspensionId").doesNotContain("suspendedAt")
+                .doesNotContain("leaseExpiresAt").doesNotContain("nextRetryAt")
+                .doesNotContain("ownerToken");
+        assertThat(abortRowsFor(succeeded.id())).hasSize(1);
+
+        // A repeat with the current claimId is a 200 that appends no second row.
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/abort", succeeded.id())
+                        .header("X-Request-Id", "audit-abort010")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(abortBody(claimId, "again")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("ABORTED"))
+                .andExpect(jsonPath("$.data.replay.claimId").value(claimId));
+        assertThat(abortRowsFor(succeeded.id())).hasSize(1);
+
+        // A stale claimId and a terminal replay are 409 REPLAY_CONFLICT with byte-identical
+        // entry JSON and an unchanged abort-log list.
+        String entryBefore = entryJson(succeeded.id());
+        String logBefore = abortLogDataJson();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/abort", succeeded.id())
+                        .header("X-Request-Id", "audit-abort011")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(abortBody("stale-claim-id", "nope")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+
+        assertThat(entryJson(succeeded.id())).isEqualTo(entryBefore);
+        assertThat(abortLogDataJson()).isEqualTo(logBefore);
+        assertThat(abortRowsFor(succeeded.id())).hasSize(1);
+
+        AuditEntry terminal = liveClaimedSucceeded("audit-abort012");
+        ReplayClaim terminalClaim = journal.claimReplay(terminal.id());
+        assertThat(journal.completeReplay(terminal.id(), terminalClaim.ownerToken(),
+                ReplayState.VERIFIED, "results match")).isTrue();
+        String terminalBefore = entryJson(terminal.id());
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/abort", terminal.id())
+                        .header("X-Request-Id", "audit-abort012")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(abortBody(terminalClaim.claimId(), "terminal")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+
+        assertThat(entryJson(terminal.id())).isEqualTo(terminalBefore);
+        assertThat(abortRowsFor(terminal.id())).isEmpty();
+    }
+
+    private List<com.example.utiltools.audit.model.ReplayAbortRecord> abortRowsFor(String entryId) {
+        return journal.abortLog(1000).stream()
+                .filter(row -> entryId.equals(row.entryId()))
+                .toList();
+    }
+
+    /**
+     * The entry's {@code data} payload only: the response envelope carries a per-request
+     * {@code timestamp} and {@code requestId}, so byte-identical refusals are asserted on the entry.
+     */
+    private String abortLogDataJson() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/utils/audit/replay-aborts").param("limit", "100"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return new ObjectMapper().readTree(body).get("data").toString();
+    }
+
+    private String entryJson(String id) throws Exception {
+        String body = mockMvc.perform(get("/api/v1/utils/audit/entries/{id}", id))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return new ObjectMapper().readTree(body).get("data").toString();
+    }
+
     // ---- UTILTOOLS-155: GET /api/v1/utils/audit/replay-aborts ----
 
     @Test

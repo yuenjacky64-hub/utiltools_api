@@ -614,6 +614,28 @@ class AuditJournalServiceTest {
         assertThat(after.replay().claimId()).isEqualTo(claim.claimId());
         assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
         assertThat(leased.abortLog(10)).isEmpty();
+
+        // The widened SUSPENDED source keeps the same fence: a blank or stale claimId on a
+        // suspended claim is a 409 that leaves the suspension and the abort log byte-identical.
+        AuditEntry suspendedEntry = liveClaimedEntry(leased, "req-abort0011");
+        ReplayClaim suspendedClaim = leased.claimReplay(suspendedEntry.id());
+        AuditEntry suspended = leased.suspendReplay(suspendedEntry.id(), "operator pause");
+        assertThat(suspended.replay().state()).isEqualTo(ReplayState.SUSPENDED);
+
+        assertThatThrownBy(() -> leased.abortReplay(suspendedEntry.id(), "stale-claim-id", "nope"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("claimId");
+        assertThatThrownBy(() -> leased.abortReplay(suspendedEntry.id(), "  ", "nope"))
+                .isInstanceOf(ReplayConflictException.class);
+        assertThatThrownBy(() -> leased.abortReplay(suspendedEntry.id(), null, "nope"))
+                .isInstanceOf(ReplayConflictException.class);
+
+        AuditEntry stillSuspended = leased.find(suspendedEntry.id()).orElseThrow();
+        assertThat(stillSuspended.replay().state()).isEqualTo(ReplayState.SUSPENDED);
+        assertThat(stillSuspended.replay().claimId()).isEqualTo(suspendedClaim.claimId());
+        assertThat(stillSuspended.replay().suspensionId()).isEqualTo(suspended.replay().suspensionId());
+        assertThat(stillSuspended.replay().reason()).isEqualTo("operator pause");
+        assertThat(leased.abortLog(10)).isEmpty();
     }
 
     @Test
@@ -816,6 +838,201 @@ class AuditJournalServiceTest {
         }
 
         assertThat(completions + aborts).isEqualTo(rounds);
+        assertThat(leased.abortLog(rounds * 4)).hasSize(aborts);
+    }
+
+    // ---- UTILTOOLS-222: abort of ownerless claims (SUSPENDED and lease-less IN_PROGRESS) ----
+
+    @Test
+    @DisplayName("abort of a SUSPENDED claim writes ABORTED, clears the suspension and appends one abort row")
+    void abortOfSuspendedClaimClearsSuspensionAndAppendsOneRow() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-owner0121");
+        leased.claimReplay(succeeded.id());
+        AuditEntry suspended = leased.suspendReplay(succeeded.id(), "maintenance window");
+        assertThat(suspended.replay().state()).isEqualTo(ReplayState.SUSPENDED);
+        String suspendedClaimId = suspended.replay().claimId();
+        assertThat(suspendedClaimId).isNotBlank();
+
+        clock.advanceSeconds(5);
+        AuditEntry aborted = leased.abortReplay(succeeded.id(), suspendedClaimId, "cancel the pause");
+
+        // SUSPENDED -> ABORTED: suspension fields, lease and retry deadline are cleared.
+        assertThat(aborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(aborted.replay().claimId()).isEqualTo(suspendedClaimId);
+        assertThat(aborted.replay().suspensionId()).isNull();
+        assertThat(aborted.replay().suspendedAt()).isNull();
+        assertThat(aborted.replay().reason()).isNull();
+        assertThat(aborted.replay().leaseExpiresAt()).isNull();
+        assertThat(aborted.replay().nextRetryAt()).isNull();
+        assertThat(aborted.replay().detail()).isEqualTo("replay aborted: cancel the pause");
+
+        // the entry keeps its own facts and the counters never move
+        assertThat(aborted.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(aborted.result()).isEqualTo(succeeded.result());
+        assertThat(aborted.completedAt()).isEqualTo(succeeded.completedAt());
+        assertThat(leased.quarantineStatus().totalExpirationCount()).isZero();
+        assertThat(leased.quarantineStatus().quarantinedCount()).isZero();
+
+        // exactly one payload-free abort row
+        List<ReplayAbortRecord> rows = leased.abortLog(10);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).entryId()).isEqualTo(succeeded.id());
+        assertThat(rows.get(0).claimId()).isEqualTo(suspendedClaimId);
+        assertThat(rows.get(0).reason()).isEqualTo("cancel the pause");
+        assertThat(rows.get(0).abortedAt()).isEqualTo(ABORT_START.plusSeconds(5));
+        assertThat(rows.get(0).toString()).doesNotContain("abc123").doesNotContain("Hello World");
+        assertThat(leased.find(succeeded.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.ABORTED);
+    }
+
+    @Test
+    @DisplayName("abort of a resumed IN_PROGRESS claim whose lease is null succeeds; a live leased claim still aborts")
+    void abortOfResumedLeaselessClaimSucceeds() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+        AuditEntry succeeded = liveClaimedEntry(leased, "req-owner0122");
+        leased.claimReplay(succeeded.id());
+        leased.suspendReplay(succeeded.id(), "pause");
+        AuditEntry resumed = leased.resumeReplay(succeeded.id(), "back online");
+        assertThat(resumed.replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(resumed.replay().leaseExpiresAt()).isNull();
+        String resumedClaimId = resumed.replay().claimId();
+
+        clock.advanceSeconds(120);
+        AuditEntry aborted = leased.abortReplay(succeeded.id(), resumedClaimId, "ownerless claim");
+
+        assertThat(aborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(aborted.replay().claimId()).isEqualTo(resumedClaimId);
+        assertThat(aborted.replay().leaseExpiresAt()).isNull();
+        assertThat(aborted.replay().nextRetryAt()).isNull();
+        assertThat(aborted.replay().suspensionId()).isNull();
+        assertThat(aborted.replay().suspendedAt()).isNull();
+        assertThat(aborted.replay().reason()).isNull();
+        assertThat(aborted.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(aborted.result()).isEqualTo(succeeded.result());
+        assertThat(aborted.completedAt()).isEqualTo(succeeded.completedAt());
+        assertThat(leased.quarantineStatus().totalExpirationCount()).isZero();
+        assertThat(leased.quarantineStatus().quarantinedCount()).isZero();
+        List<ReplayAbortRecord> rows = leased.abortLog(10);
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).claimId()).isEqualTo(resumedClaimId);
+        assertThat(rows.get(0).reason()).isEqualTo("ownerless claim");
+
+        // unchanged: a leased IN_PROGRESS claim with an unexpired lease still aborts as before
+        AuditEntry live = liveClaimedEntry(leased, "req-owner0123");
+        ReplayClaim liveClaim = leased.claimReplay(live.id());
+        clock.advanceSeconds(5);
+        AuditEntry liveAborted = leased.abortReplay(live.id(), liveClaim.claimId(), "wedged worker");
+        assertThat(liveAborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(liveAborted.replay().claimId()).isEqualTo(liveClaim.claimId());
+        assertThat(leased.abortLog(10)).hasSize(2);
+    }
+
+    @Test
+    @DisplayName("a repeat abort of an ownerless claim is idempotent: 200 and no second abort row")
+    void repeatAbortOfOwnerlessClaimIsIdempotent() {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        AuditJournalService leased = leasedJournal(clock, 50);
+
+        // from SUSPENDED
+        AuditEntry suspendedEntry = liveClaimedEntry(leased, "req-owner0124");
+        leased.claimReplay(suspendedEntry.id());
+        AuditEntry suspended = leased.suspendReplay(suspendedEntry.id(), "pause");
+        String suspendedClaimId = suspended.replay().claimId();
+
+        AuditEntry first = leased.abortReplay(suspendedEntry.id(), suspendedClaimId, "first");
+        AuditEntry repeat = leased.abortReplay(suspendedEntry.id(), suspendedClaimId, "second");
+        assertThat(repeat).isEqualTo(first);
+        assertThat(repeat.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(repeat.replay().detail()).isEqualTo("replay aborted: first");
+        assertThat(repeat.replay().claimId()).isEqualTo(suspendedClaimId);
+        assertThat(leased.abortLog(10)).hasSize(1);
+
+        // from a lease-less IN_PROGRESS claim
+        AuditEntry resumedEntry = liveClaimedEntry(leased, "req-owner0125");
+        leased.claimReplay(resumedEntry.id());
+        leased.suspendReplay(resumedEntry.id(), "pause");
+        AuditEntry resumed = leased.resumeReplay(resumedEntry.id(), "back online");
+        String resumedClaimId = resumed.replay().claimId();
+
+        AuditEntry resumedAbort = leased.abortReplay(resumedEntry.id(), resumedClaimId, "cancel");
+        AuditEntry resumedRepeat = leased.abortReplay(resumedEntry.id(), resumedClaimId, "again");
+        assertThat(resumedRepeat).isEqualTo(resumedAbort);
+        assertThat(resumedRepeat.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(resumedRepeat.replay().claimId()).isEqualTo(resumedClaimId);
+        assertThat(leased.abortLog(10)).hasSize(2);
+        assertThat(leased.abortLog(10).get(0).entryId()).isEqualTo(resumedEntry.id());
+        assertThat(leased.abortLog(10).get(1).entryId()).isEqualTo(suspendedEntry.id());
+    }
+
+    @Test
+    @DisplayName("abort versus resume on a SUSPENDED claim: 50 races, exactly one winner each")
+    void concurrentAbortVersusResumeOnSuspendedClaimHasExactlyOneWinner() throws Exception {
+        MutableAuditClock clock = new MutableAuditClock(ABORT_START);
+        int rounds = 50;
+        AuditJournalService leased = leasedJournal(clock, rounds * 4);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        int aborts = 0;
+        int resumes = 0;
+        try {
+            for (int round = 0; round < rounds; round++) {
+                AuditEntry succeeded = liveClaimedEntry(leased, String.format("req-srace%04d", round));
+                leased.claimReplay(succeeded.id());
+                AuditEntry suspended = leased.suspendReplay(succeeded.id(), "pause");
+                String suspendedClaimId = suspended.replay().claimId();
+                CountDownLatch start = new CountDownLatch(1);
+                Future<Boolean> abort = pool.submit(() -> {
+                    start.await();
+                    try {
+                        leased.abortReplay(succeeded.id(), suspendedClaimId, "race abort");
+                        return true;
+                    } catch (ReplayConflictException expected) {
+                        return false;
+                    }
+                });
+                Future<Boolean> resume = pool.submit(() -> {
+                    start.await();
+                    try {
+                        leased.resumeReplay(succeeded.id(), "race resume");
+                        return true;
+                    } catch (ReplayConflictException expected) {
+                        return false;
+                    }
+                });
+                start.countDown();
+                boolean aborted = abort.get(10, TimeUnit.SECONDS);
+                boolean resumed = resume.get(10, TimeUnit.SECONDS);
+
+                assertThat(aborted ^ resumed)
+                        .as("round %s must have exactly one winner", round).isTrue();
+                AuditEntry after = leased.find(succeeded.id()).orElseThrow();
+                assertThat(after.state()).isEqualTo(JournalState.SUCCEEDED);
+                assertThat(after.result()).isEqualTo(succeeded.result());
+                assertThat(after.completedAt()).isEqualTo(succeeded.completedAt());
+                boolean abortRowExists = leased.abortLog(rounds * 4).stream()
+                        .anyMatch(row -> row.entryId().equals(succeeded.id()));
+                if (aborted) {
+                    aborts++;
+                    assertThat(after.replay().state()).isEqualTo(ReplayState.ABORTED);
+                    assertThat(after.replay().claimId()).isEqualTo(suspendedClaimId);
+                    assertThat(after.replay().suspensionId()).isNull();
+                    assertThat(abortRowExists).as("aborted round %s has an abort row", round).isTrue();
+                } else {
+                    resumes++;
+                    assertThat(after.replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+                    assertThat(after.replay().leaseExpiresAt()).isNull();
+                    assertThat(after.replay().claimId()).isNotEqualTo(suspendedClaimId);
+                    assertThat(after.replay().suspensionId()).isNull();
+                    assertThat(abortRowExists).as("resumed round %s has no abort row", round).isFalse();
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(aborts + resumes).isEqualTo(rounds);
         assertThat(leased.abortLog(rounds * 4)).hasSize(aborts);
     }
 }

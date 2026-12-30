@@ -144,6 +144,54 @@ class AuditJournalReaperTest {
         assertThat(journal.reapLog(10)).isEmpty();
     }
 
+    @Test
+    @DisplayName("UTILTOOLS-222: an aborted ownerless claim is invisible to the reaper: no tombstone, no counter movement")
+    void reaperIgnoresAbortedOwnerlessClaimWithoutTombstone() throws Exception {
+        // (a) aborted from SUSPENDED
+        AuditEntry suspendedEntry = succeeded("req-owner0221");
+        journal.claimReplay(suspendedEntry.id());
+        AuditEntry suspended = journal.suspendReplay(suspendedEntry.id(), "operator pause");
+        String suspendedClaimId = suspended.replay().claimId();
+        journal.abortReplay(suspendedEntry.id(), suspendedClaimId, "cancel the pause");
+
+        // (b) aborted from a resumed lease-less IN_PROGRESS claim
+        AuditEntry resumedEntry = succeeded("req-owner0222");
+        journal.claimReplay(resumedEntry.id());
+        journal.suspendReplay(resumedEntry.id(), "operator pause");
+        AuditEntry resumed = journal.resumeReplay(resumedEntry.id(), "back online");
+        journal.abortReplay(resumedEntry.id(), resumed.replay().claimId(), "cancel the replay");
+
+        int expirationBefore = journal.quarantineStatus().totalExpirationCount();
+        int quarantinedBefore = journal.quarantineStatus().quarantinedCount();
+        int exhaustionBefore = replayLeaseExhaustionCount(suspendedEntry.id())
+                + replayLeaseExhaustionCount(resumedEntry.id());
+
+        clock.advanceSeconds(LEASE_SECONDS * 10);
+        assertThat(journal.reap()).isZero();
+        journal.reapJournal();
+        assertThat(journal.reapLog(10)).isEmpty();
+
+        AuditEntry suspendedAfter = journal.find(suspendedEntry.id()).orElseThrow();
+        assertThat(suspendedAfter.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(suspendedAfter.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(suspendedAfter.replay().claimId()).isEqualTo(suspendedClaimId);
+        AuditEntry resumedAfter = journal.find(resumedEntry.id()).orElseThrow();
+        assertThat(resumedAfter.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(resumedAfter.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(resumedAfter.replay().claimId()).isEqualTo(resumed.replay().claimId());
+
+        assertThat(journal.quarantineStatus().totalExpirationCount()).isEqualTo(expirationBefore);
+        assertThat(journal.quarantineStatus().quarantinedCount()).isEqualTo(quarantinedBefore);
+        assertThat(replayLeaseExhaustionCount(suspendedEntry.id())
+                + replayLeaseExhaustionCount(resumedEntry.id())).isEqualTo(exhaustionBefore);
+
+        // a later claim still mints a fresh claimId
+        ReplayClaim freshSuspended = journal.claimReplay(suspendedEntry.id());
+        assertThat(freshSuspended.claimId()).isNotEqualTo(suspendedClaimId);
+        ReplayClaim freshResumed = journal.claimReplay(resumedEntry.id());
+        assertThat(freshResumed.claimId()).isNotEqualTo(resumed.replay().claimId());
+    }
+
     private int replayLeaseExhaustionCount(String id) throws Exception {
         java.lang.reflect.Field entriesField = AuditJournalService.class.getDeclaredField("entries");
         entriesField.setAccessible(true);

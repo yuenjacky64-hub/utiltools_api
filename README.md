@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1585%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1604%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1585 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1604 unit and integration tests)
 
 ---
 
@@ -218,7 +218,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/audit/entries` | List journal entries (newest first) with optional `limit`, `state` & `operation` filters |
 | `GET` | `/api/v1/utils/audit/entries/{id}` | Fetch a single journal entry (redacted request/result) |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay` | Replay a deterministic SUCCEEDED entry and verify the outcome |
-| `POST` | `/api/v1/utils/audit/entries/{id}/replay/abort` | Operator abort of a live `IN_PROGRESS` replay claim: `200` with the untouched entry and `replay.state` `ABORTED`; `400` `VALIDATION_ERROR` for a blank/oversized `claimId` or an oversized `reason`, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live claim, a stale `claimId`, an expired lease or a terminal replay; idempotent for the current `claimId` |
+| `POST` | `/api/v1/utils/audit/entries/{id}/replay/abort` | Operator abort of a live or ownerless replay claim - a leased `IN_PROGRESS` claim, a resumed lease-less `IN_PROGRESS` claim (`leaseExpiresAt` null) or a `SUSPENDED` claim (`SUSPENDED -> ABORTED` clears the suspension fields, the lease and `nextRetryAt` while preserving `claimId`): `200` with the untouched entry and `replay.state` `ABORTED`; `400` `VALIDATION_ERROR` for a blank/oversized `claimId` or an oversized `reason`, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live or ownerless claim, a stale `claimId`, an expired leased claim or a terminal replay; idempotent for the current `claimId` |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/suspend` | Operator suspend of a live `IN_PROGRESS` replay claim: the body is optional, but a present body requires a non-blank `reason` of at most 200 characters; `200` with the entry and `replay.state` `SUSPENDED` (entry stays `SUCCEEDED`, `suspensionId`/`suspendedAt`/`reason` set, lease cleared); `400` `VALIDATION_ERROR` for a blank or oversized `reason`, `400` `BAD_REQUEST` for an unreadable body, `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` for no live claim, an already-suspended claim or an expired lease, and nothing is mutated on refusal |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/resume` | Operator resume of a `SUSPENDED` replay claim: accepts an optional `reason` of at most 200 characters; `200` with the entry and `replay.state` `IN_PROGRESS` (suspension fields cleared and a fresh `claimId` re-admitted, no lease); `400` `VALIDATION_ERROR` for an oversized `reason`, `400` `BAD_REQUEST` for an absent or unreadable body (the body itself is required), `404` `NOT_FOUND` for an unknown entry, `409` `REPLAY_CONFLICT` when there is no active suspension to resume, and nothing is mutated on refusal |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/reset` | Operator-fenced exit from replay-lease quarantine: `200` with the entry restored to `SUCCEEDED` (pre-quarantine `completedAt`, `result` and `replayable`, `errorCode` cleared) and `replay.state` left `FAILED` so a fresh claim is admitted; `400` `VALIDATION_ERROR` for a missing, non-positive or oversized `expectedExhaustionCount` or an oversized `reason`; `404` `NOT_FOUND` for an unknown or evicted entry; `409` `REPLAY_CONFLICT` for an entry that is not quarantined, is not `FAILED` with `REPLAY_LEASE_QUARANTINED`, carries a stale `expectedExhaustionCount` or holds a live claim; every refusal leaves the journal byte-identical |
@@ -2549,14 +2549,19 @@ under the same lock that owns every journal transition, so only one replay per e
 claim:  (no replay | expired IN_PROGRESS) -> IN_PROGRESS   (writes replay.state, replayedAt, leaseExpiresAt, claimId)
 result: IN_PROGRESS -> VERIFIED | MISMATCH | FAILED         (by the owning claim only)
         IN_PROGRESS -> FAILED                               (by the lease reaper: REPLAY_LEASE_EXPIRED / REPLAY_LEASE_QUARANTINED)
-        IN_PROGRESS -> ABORTED                              (by the operator abort, fenced by claimId)
+        IN_PROGRESS -> ABORTED                              (by the operator abort, fenced by claimId, for a leased claim
+                                                             or a resumed lease-less claim whose leaseExpiresAt is null)
         IN_PROGRESS -> SUSPENDED                             (by the operator suspend, needs a live unexpired claim)
         SUSPENDED -> IN_PROGRESS                             (by the operator resume, re-admits a fresh claimId, no lease)
+        SUSPENDED -> ABORTED                                 (by the operator abort, fenced by claimId, no lease check)
 ```
 
-Those are the **only five exits** from `IN_PROGRESS`. While a record is `SUSPENDED` the journal entry stays `SUCCEEDED`, the lease is cleared, and a fresh `POST /api/v1/utils/audit/entries/{id}/replay` is refused with `409` `REPLAY_CONFLICT`. A live claim ends by its owning replay
+Those are the **only five exits** from `IN_PROGRESS`, and `SUSPENDED` has exactly two: resume
+(`SUSPENDED -> IN_PROGRESS`, fresh `claimId`, no lease) and abort (`SUSPENDED -> ABORTED`, no lease
+check, suspension fields cleared, `claimId` preserved). While a record is `SUSPENDED` the journal entry stays `SUCCEEDED`, the lease is cleared, and a fresh `POST /api/v1/utils/audit/entries/{id}/replay` is refused with `409` `REPLAY_CONFLICT`. A live claim ends by its owning replay
 (`VERIFIED` / `MISMATCH` / `FAILED`), by the lease reaper rolling back an expired claim (`FAILED`),
-by an operator abort (`ABORTED`), or by an operator suspend (`SUSPENDED`, which clears the lease and
+by an operator abort (`ABORTED`, from a leased `IN_PROGRESS` claim, a resumed lease-less `IN_PROGRESS`
+claim, or a `SUSPENDED` claim), or by an operator suspend (`SUSPENDED`, which clears the lease and
 is continued under a fresh `claimId` by the operator resume); heartbeat renewal is not an exit, it
 only extends the lease.
 A replay record is never rewritten by anyone except the winner of the lock, and `ABORTED` is
@@ -2664,8 +2669,13 @@ claim.
 
 #### Operator abort: `POST /api/v1/utils/audit/entries/{id}/replay/abort`
 
-A live claim can also be ended **deliberately**, so a wedged replay no longer has to be waited out
-until its lease lapses. Abort is an operator control, not an authentication boundary: the body
+A live **or ownerless** claim can also be ended **deliberately**, so a wedged replay no longer has
+to be waited out until its lease lapses and a `SUSPENDED` claim no longer has to be resumed and
+re-claimed merely to be cancelled. Abort accepts three sources, all fenced on the same `claimId`:
+a leased `IN_PROGRESS` claim with an unexpired lease, a resumed `IN_PROGRESS` claim whose
+`leaseExpiresAt` is `null` (re-admitted by resume with no owner token), and a `SUSPENDED` claim —
+which holds no lease at all, so no lease check applies to it. Abort is an operator control, not an
+authentication boundary: the body
 carries the claim's non-secret `claimId` — a **generation token**, not a secret and not proof of
 identity — plus an optional `reason`:
 
@@ -2685,17 +2695,22 @@ eviction, so **exactly one transition wins**:
 
 * **success** — `200` with the entry, whose `replay.state` is now `ABORTED`. The entry's own
   `state`, `result` and `completedAt` are untouched (it stays `SUCCEEDED`), the replay-lease
-  exhaustion/quarantine counters do not move, and the aborted entry remains replayable under a
-  fresh `claimId`;
+  exhaustion/quarantine counters do not move, the `claimId` is preserved, the suspension fields
+  (`suspensionId`, `suspendedAt`, `reason`), the lease (`leaseExpiresAt`) and `nextRetryAt` are
+  cleared, and the aborted entry remains replayable under a fresh `claimId`;
 * **the owning replay loses the race** — after an abort its `completeReplay` returns `false`, so a
   late `VERIFIED`/`MISMATCH`/`FAILED` is discarded and can never overwrite `ABORTED`; its heartbeat
   renewal returns empty, and a late replay attempt surfaces as `CLAIM_LOST` / `409
   REPLAY_CONFLICT`;
 * **refusals mutate nothing** — `404 NOT_FOUND` for an unknown entry, `409 REPLAY_CONFLICT` when the
-  entry has no replay, no live `IN_PROGRESS` claim, an expired lease or an already-terminal replay,
-  and `409 REPLAY_CONFLICT` for a blank or stale `claimId`;
+  entry has no replay, no live or ownerless claim, an expired lease on a leased `IN_PROGRESS` claim
+  (the reaper owns that lapse) or an already-terminal replay, and `409 REPLAY_CONFLICT` for a blank
+  or stale `claimId`;
 * **idempotent repeat** — aborting again with the claim's current `claimId` answers `200` and writes
-  no second abort row.
+  no second abort row, including a repeat of an abort that started from `SUSPENDED` or from a
+  lease-less `IN_PROGRESS` claim (abort preserves `claimId`, so the fence still matches). After an
+  abort the resume route answers `409 REPLAY_CONFLICT` ("entry has no active suspension to resume")
+  and a later `POST …/replay` mints a fresh `claimId`.
 
 **Every successful abort leaves exactly one payload-free row** in a separate in-memory abort log
 that sits beside the entry journal and the reap tombstones:
@@ -2811,9 +2826,13 @@ reclaim anything, and the log is in-process, so it is empty again after a restar
 
 ### E. Abort a wedged live claim & inspect the abort log
 
-`POST /api/v1/utils/audit/entries/{id}/replay/abort` is the operator exit from `IN_PROGRESS`: it
-takes the claim's non-secret `claimId` (a generation token, not an authentication secret) and an
-optional bounded `reason`, and the entry comes back untouched apart from `replay.state = ABORTED`.
+`POST /api/v1/utils/audit/entries/{id}/replay/abort` is the operator exit from `IN_PROGRESS` **and**
+from `SUSPENDED`: it takes the claim's non-secret `claimId` (a generation token, not an
+authentication secret) and an optional bounded `reason`, and the entry comes back untouched apart
+from `replay.state = ABORTED` (a `SUSPENDED` claim also loses `suspensionId`, `suspendedAt` and
+`reason`, and a resumed lease-less `IN_PROGRESS` claim is accepted on the same terms as a leased
+one). Resume does not apply to an aborted claim — `POST …/replay/resume` answers `409
+REPLAY_CONFLICT` — so a cancelled claim is re-claimed with `POST …/replay` under a fresh `claimId`.
 
 ```bash
 curl -X POST "http://localhost:8080/api/v1/utils/audit/entries/3b7d9f2a1c5e4a60/replay/abort" \
@@ -5035,7 +5054,7 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 - **`CircuitBreakerTest`**: CLOSED→OPEN thresholds, forced `probe()` semantics, and the `HALF_OPEN` probe lease — a concurrent caller inside the lease gets `CIRCUIT_OPEN` "probe already in flight" with no audit row, a clock advance past the lease admits a new probe with exactly one `PROBE_LEASE_EXPIRED` row, late success and late failure from the superseded generation change no counter/state and append no row, and `reapExpiredProbe()` is idempotent.
 - **`ResilienceControllerTest`**: MockMvc coverage of `GET /api/v1/utils/resilience` (`probeInFlight` / `probeLeaseExpiresAt` in the payload) and of `POST /api/v1/utils/resilience/probe` with the unified envelope.
 - **`AuditTrailTest`**: Bounded audit ring buffer ordering and capacity-eviction behaviour.
-- **`AuditJournalServiceTest` / `AuditReplayServiceTest` / `AuditJournalReaperTest` / `AuditControllerTest` (operator abort)**: Claim-generation fencing and the `ABORTED` exit, all on a `MutableAuditClock` with latch-blocked replays and no sleeps. `AuditJournalServiceTest` proves the journal contract: abort requires the current non-secret `claimId` and `ABORTED` is terminal (`abortRequiresCurrentClaimIdAndIsTerminal`), a repeat abort with the current `claimId` is idempotent and leaves exactly one row (`repeatAbortIsIdempotent`), a stale claim id, an expired lease and a terminal replay answer `409` with zero mutation (`abortRejectsStaleClaimIdExpiredLeaseAndTerminalReplayWithoutMutation`, `abortRejectsTerminalReplayWithoutMutation`), an unknown or evicted entry is `404` (`abortUnknownIdReturns404`), the abort log is bounded newest-first and payload-free (`abortLogIsBoundedNewestFirstAndPayloadFree`), a maximal operator reason is clamped without stranding a surrogate (`abortClampsReasonWithoutSplittingSurrogatePairs`), the entry keeps its `state`/`result`/`completedAt` plus a fresh-`claimId` replay (`abortedEntryIsReplayableUnderAFreshClaim`), the winner's late completion is fenced (`abortEndsLiveClaimAndFencesLateCompletion`), and 50 abort-versus-complete races each yield exactly one winner with an abort-log size equal to the successful aborts (`abortVersusCompleteRacesHaveExactlyOneWinner`). `AuditReplayServiceTest` blocks a replay inside `AuditedOperations.replayInvoke`, aborts it while blocked, releases it to a `409 REPLAY_CONFLICT` that cannot overwrite `ABORTED`, and re-claims the entry under a new `claimId` (`abortFencesTheBlockedReplayAndTheEntryStaysReplayable`), plus the `404` surface (`abortOfUnknownEntryIsNotFound`). `AuditJournalReaperTest` shows the reaper ignoring an `ABORTED` claim whose old lease already lapsed: no `REPLAY_LEASE_EXPIRED` tombstone, no exhaustion-counter movement, and a later claim minting a new `claimId` (`reaperIgnoresAbortedClaimAndLaterClaimGetsNewClaimId`). MockMvc coverage in `AuditControllerTest`: the `200` envelope with `data.replay.state` `ABORTED` (`shouldAbortLiveClaim`), `400 VALIDATION_ERROR` for a blank `claimId` (`shouldRejectBlankClaimId`) and an oversized `reason` (`shouldRejectOversizedReason`), `404` (`shouldReturn404ForUnknownAbortTarget`), `409 REPLAY_CONFLICT` for a stale claim id, a terminal replay and an expired lease (`shouldConflictOnStaleAbortClaimId`, `shouldConflictOnTerminalAbort`, `shouldConflictOnExpiredAbortLease`), and `GET /api/v1/utils/audit/replay-aborts` (`shouldReturnEmptyAbortLog`, `shouldListReplayAbortsNewestFirstClamped`).
+- **`AuditJournalServiceTest` / `AuditReplayServiceTest` / `AuditJournalReaperTest` / `AuditControllerTest` (operator abort)**: Claim-generation fencing and the `ABORTED` exit, all on a `MutableAuditClock` with latch-blocked replays and no sleeps. `AuditJournalServiceTest` proves the journal contract: abort requires the current non-secret `claimId` and `ABORTED` is terminal (`abortRequiresCurrentClaimIdAndIsTerminal`), a repeat abort with the current `claimId` is idempotent and leaves exactly one row (`repeatAbortIsIdempotent`), a stale claim id, an expired lease and a terminal replay answer `409` with zero mutation (`abortRejectsStaleClaimIdExpiredLeaseAndTerminalReplayWithoutMutation`, `abortRejectsTerminalReplayWithoutMutation`), an unknown or evicted entry is `404` (`abortUnknownIdReturns404`), the abort log is bounded newest-first and payload-free (`abortLogIsBoundedNewestFirstAndPayloadFree`), a maximal operator reason is clamped without stranding a surrogate (`abortClampsReasonWithoutSplittingSurrogatePairs`), the entry keeps its `state`/`result`/`completedAt` plus a fresh-`claimId` replay (`abortedEntryIsReplayableUnderAFreshClaim`), the winner's late completion is fenced (`abortEndsLiveClaimAndFencesLateCompletion`), and 50 abort-versus-complete races each yield exactly one winner with an abort-log size equal to the successful aborts (`abortVersusCompleteRacesHaveExactlyOneWinner`). `AuditReplayServiceTest` blocks a replay inside `AuditedOperations.replayInvoke`, aborts it while blocked, releases it to a `409 REPLAY_CONFLICT` that cannot overwrite `ABORTED`, and re-claims the entry under a new `claimId` (`abortFencesTheBlockedReplayAndTheEntryStaysReplayable`), plus the `404` surface (`abortOfUnknownEntryIsNotFound`). `AuditJournalReaperTest` shows the reaper ignoring an `ABORTED` claim whose old lease already lapsed: no `REPLAY_LEASE_EXPIRED` tombstone, no exhaustion-counter movement, and a later claim minting a new `claimId` (`reaperIgnoresAbortedClaimAndLaterClaimGetsNewClaimId`). MockMvc coverage in `AuditControllerTest`: the `200` envelope with `data.replay.state` `ABORTED` (`shouldAbortLiveClaim`), `400 VALIDATION_ERROR` for a blank `claimId` (`shouldRejectBlankClaimId`) and an oversized `reason` (`shouldRejectOversizedReason`), `404` (`shouldReturn404ForUnknownAbortTarget`), `409 REPLAY_CONFLICT` for a stale claim id, a terminal replay and an expired lease (`shouldConflictOnStaleAbortClaimId`, `shouldConflictOnTerminalAbort`, `shouldConflictOnExpiredAbortLease`), and `GET /api/v1/utils/audit/replay-aborts` (`shouldReturnEmptyAbortLog`, `shouldListReplayAbortsNewestFirstClamped`). The ownerless sources are pinned by `abortOfSuspendedClaimClearsSuspensionAndAppendsOneRow` and `abortOfResumedLeaselessClaimSucceeds` (`AuditJournalServiceTest`), the idempotent repeat of both by `repeatAbortOfOwnerlessClaimIsIdempotent`, the suspended-then-stale refusal by the extended `abortRejectsStaleClaimIdExpiredLeaseAndTerminalReplayWithoutMutation`, 50 abort-versus-resume races on a `SUSPENDED` claim by `concurrentAbortVersusResumeOnSuspendedClaimHasExactlyOneWinner`, resume-after-abort plus fresh reclaim by `resumeRefusesAbortedClaimAndFreshClaimMintsNewClaimId` (`AuditReplaySuspendTest`), reaper non-interference for both aborted ownerless shapes by `reaperIgnoresAbortedOwnerlessClaimWithoutTombstone` (`AuditJournalReaperTest`), and the MockMvc suspended abort, repeat and byte-identical refusals by `shouldAbortSuspendedClaimAndRepeatIdempotently` (`AuditControllerTest`).
 - **`JsonQueryCircuitOpenTest`**: End-to-end proof that an `OPEN` breaker maps to a `503` `CIRCUIT_OPEN` envelope on `/api/v1/utils/json/query`.
 - **`JsonQueryFallbackCacheTest`**: Clock-driven unit coverage of the last-known-good cache — key normalization and SHA-256 collision-free separation of `json`/`jsonPath` pairs, `remember`/`serve` round-trip, TTL expiry on a mutable `Clock`, oldest-first eviction under `max-entries`, the scheduled sweep, and the bounded hit/miss/expired/eviction counters.
 - **`JsonQueryStaleFallbackTest`**: Service-level fallback proof — a warmed cache plus an `OPEN` breaker returns the cached result with `staleFallback=true`, the original `cachedAt` and a correct `cacheAgeMillis` while breaker state, counters and `resetAt` stay byte-identical; a miss, an expired TTL entry, a different `jsonPath` and `allowStaleFallback=false` all still raise the original `CIRCUIT_OPEN`; a live failure keeps the previous cached value; a fallback is never re-inserted; and an opt-in call appends a non-deterministic `JSON_QUERY_FALLBACK` entry that is rejected for replay with `NON_DETERMINISTIC`.

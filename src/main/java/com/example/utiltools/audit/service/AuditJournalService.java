@@ -921,33 +921,46 @@ public class AuditJournalService {
     }
 
     /**
-     * Operator abort of a live replay claim (REQ-03): the only way a wedged {@code IN_PROGRESS}
-     * claim ends without waiting for its lease to lapse.
+     * Operator abort of a replay claim (REQ-03): the only way a wedged {@code IN_PROGRESS} claim
+     * ends without waiting for its lease to lapse, and the only exit from {@code SUSPENDED}.
      *
-     * <p>One {@code synchronized (lock)} block makes abort, completion, renewal, reaping and
-     * eviction serialize, so exactly one transition wins. The guard order is fixed:</p>
+     * <p>The transition is <strong>{@code SUSPENDED -> ABORTED}</strong> (a suspended claim holds
+     * no lease by construction, so no lease check applies) and <strong>{@code IN_PROGRESS ->
+     * ABORTED}</strong> for both a live leased claim and an <em>ownerless</em> resumed claim whose
+     * {@code leaseExpiresAt} is {@code null}. A leased claim with an expired lease stays owned by
+     * the reaper and is refused.</p>
+     *
+     * <p>One {@code synchronized (lock)} block makes abort, completion, renewal, suspend, resume,
+     * reaping and eviction serialize, so exactly one transition wins. The guard order is fixed:</p>
      *
      * <ol>
      *   <li>unknown (or evicted) entry -&gt; {@link AuditEntryNotFoundException} (404);</li>
      *   <li>repeat abort carrying the current {@code claimId} -&gt; 200 with the entry unchanged
-     *       and no new abort row (idempotent);</li>
+     *       and no new abort row (idempotent), including a repeat of an abort that started from
+     *       {@code SUSPENDED} or from a lease-less {@code IN_PROGRESS} claim;</li>
      *   <li>blank or stale {@code claimId} -&gt; {@link ReplayConflictException} (409), no
      *       mutation;</li>
-     *   <li>no replay, no live {@code IN_PROGRESS} claim, terminal replay -&gt; {@link
-     *       ReplayConflictException}, no mutation;</li>
-     *   <li>expired lease -&gt; {@link ReplayConflictException} (the reaper owns that claim);</li>
+     *   <li>no replay, or a terminal {@code VERIFIED}/{@code MISMATCH}/{@code FAILED} replay
+     *       -&gt; {@link ReplayConflictException}, no mutation;</li>
+     *   <li>{@code SUSPENDED} -&gt; accepted with no lease check; {@code IN_PROGRESS} with a
+     *       non-null expired lease -&gt; {@link ReplayConflictException} (the reaper owns that
+     *       claim); {@code IN_PROGRESS} with a null lease -&gt; accepted (ownerless resumed
+     *       claim);</li>
      *   <li>otherwise write {@code ABORTED}.</li>
      * </ol>
      *
      * <p>The success path never touches the entry's {@code state}, {@code result} or {@code
      * completedAt} — {@code withReplay} carries them through — never moves the replay-lease
-     * exhaustion/quarantine counters, preserves {@code claimId} (a later claim mints a fresh one)
-     * and clears the owner token, so the original owner's {@code completeReplay} returns {@code
-     * false} and its {@code renewReplayLease} returns empty.</p>
+     * exhaustion/quarantine counters, preserves {@code claimId} (a later claim mints a fresh one),
+     * clears the suspension fields ({@code suspensionId}, {@code suspendedAt}, {@code reason}),
+     * the lease ({@code leaseExpiresAt}) and {@code nextRetryAt}, and clears the owner token, so
+     * the original owner's {@code completeReplay} returns {@code false} and its {@code
+     * renewReplayLease} returns empty.</p>
      *
      * @return the post-abort entry, with replay {@code ABORTED}
      * @throws AuditEntryNotFoundException when no such entry exists
-     * @throws ReplayConflictException when the claim is stale, not live or already expired
+     * @throws ReplayConflictException when the claimId is stale, the replay is terminal or the
+     *         leased claim has already expired
      */
     public AuditEntry abortReplay(String id, String claimId, String reason) {
         synchronized (lock) {
@@ -967,11 +980,17 @@ public class AuditJournalService {
                 throw new ReplayConflictException(id,
                         "replay abort requires the current replay claimId");
             }
-            if (current.state() != ReplayState.IN_PROGRESS) {
+            ReplayState state = current.state();
+            // A SUSPENDED claim is ownerless (no lease, invisible to the reaper): it is aborted
+            // without any lease check. Terminal VERIFIED/MISMATCH/FAILED replays are refused.
+            if (state != ReplayState.IN_PROGRESS && state != ReplayState.SUSPENDED) {
                 throw new ReplayConflictException(id, "entry has no live replay claim to abort");
             }
             Instant now = Instant.now(clock);
-            if (current.leaseExpiresAt() == null || !current.leaseExpiresAt().isAfter(now)) {
+            // Only a leased IN_PROGRESS claim is fenced by its lease: an expired lease stays owned
+            // by the reaper, while a null lease marks an ownerless claim re-admitted by resume.
+            if (state == ReplayState.IN_PROGRESS && current.leaseExpiresAt() != null
+                    && !current.leaseExpiresAt().isAfter(now)) {
                 throw new ReplayConflictException(id, "replay claim lease expired at "
                         + current.leaseExpiresAt() + "; the reaper owns it");
             }
