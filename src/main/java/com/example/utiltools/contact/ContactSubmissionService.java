@@ -145,6 +145,9 @@ public class ContactSubmissionService {
     static final int MAX_DEADLINE_SECONDS = 3600;
     /** REQ-02 default per-client cap on non-terminal ({@code QUEUED}/{@code DISPATCHING}) rows. */
     public static final int DEFAULT_MAX_ACTIVE_SUBMISSIONS_PER_CLIENT = 20;
+    /** REQ-01 default per-client cap on in-flight {@code DISPATCHING} attempts; {@code 0} disables
+     *  the cap entirely and reproduces the unlimited execution share. */
+    public static final int DEFAULT_MAX_DISPATCHING_PER_CLIENT = 0;
     /** REQ-04 default capacity of the in-process purge tombstone log (newest first). */
     public static final int DEFAULT_PURGE_TOMBSTONE_CAPACITY = 100;
     private static final long DRAIN_AWAIT_SECONDS = 30;
@@ -164,6 +167,9 @@ public class ContactSubmissionService {
     /** Bounded operator redrive budget per submission; {@code 0} disables redrive. */
     private final int maxRedrives;
     private final int maxActiveSubmissionsPerClient;
+    /** REQ-01 per-client cap on attempts handed to a worker and not yet returned; {@code 0}
+     *  disables the cap. */
+    private final int maxDispatchingPerClient;
     /** REQ-04 bounded capacity of the payload-free purge tombstone log. */
     private final int purgeTombstoneCapacity;
     /** Server-side total-life bound applied when a request omits {@code deadlineSeconds};
@@ -239,6 +245,18 @@ public class ContactSubmissionService {
     private final Set<String> servedThisRound = new HashSet<>();
     /** Attempts handed to a worker that have not returned yet; capped at {@code workerCount}. */
     private int dispatchedInFlight;
+    /**
+     * REQ-02 (this task): normalized client key -> attempts handed to a worker and not yet
+     * returned. Read and written only under {@link #registryLock}, written only on a hand-off
+     * reservation, and its zero entries are removed on release, so it stays bounded by the
+     * clients with a live worker and never holds a waiting lane entry (INV-CQ6).
+     */
+    private final Map<String, Integer> dispatchingByClient = new HashMap<>();
+    /**
+     * Test seam (DOD-03): how many round-robin sweeps {@link #pollNextLocked()} has run, so a
+     * parked dispatcher can be proven idle instead of busy-spinning.
+     */
+    private final AtomicLong pollSweeps = new AtomicLong();
     /** Set by {@link #shutdown()}: the daemon dispatcher hands off what it holds, then exits. */
     private boolean shutdownRequested;
     /** The single daemon dispatcher that serves the lanes round-robin (REQ-03). */
@@ -274,7 +292,9 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.default-deadline-seconds:0}") int defaultDeadlineSeconds,
             @Value("${utiltools.contact.max-client-dispatch-gates:100}")
             int maxClientDispatchGates,
-            Clock clock) {
+            Clock clock,
+            @Value("${utiltools.contact.max-dispatching-per-client:0}")
+            int maxDispatchingPerClient) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
                 Math.max(1, workerCount),
@@ -292,7 +312,8 @@ public class ContactSubmissionService {
                 maxActiveSubmissionsPerClient,
                 purgeTombstoneCapacity,
                 defaultDeadlineSeconds,
-                maxClientDispatchGates);
+                maxClientDispatchGates,
+                maxDispatchingPerClient);
     }
 
     /**
@@ -398,7 +419,9 @@ public class ContactSubmissionService {
     /**
      * Test-visible constructor with the per-client dispatch gate capacity explicit (REQ-05):
      * {@code maxClientDispatchGates} bounds how many per-client gates may be live at once; a
-     * non-positive value fails construction, exactly like the startup property validation.
+     * non-positive value fails construction, exactly like the startup property validation. The
+     * per-client dispatch concurrency cap is left at its disabled default
+     * ({@link #DEFAULT_MAX_DISPATCHING_PER_CLIENT}).
      */
     public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
             long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
@@ -406,6 +429,27 @@ public class ContactSubmissionService {
             int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
             int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
             int defaultDeadlineSeconds, int maxClientDispatchGates) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity, defaultDeadlineSeconds,
+                maxClientDispatchGates, DEFAULT_MAX_DISPATCHING_PER_CLIENT);
+    }
+
+    /**
+     * Test-visible constructor with the per-client dispatch concurrency cap explicit (REQ-01):
+     * {@code maxDispatchingPerClient} is the per-client ceiling on attempts handed to a worker and
+     * not yet returned; {@code 0} disables the cap and any value outside
+     * {@code 0..maxActiveSubmissionsPerClient} fails construction, exactly like the startup
+     * property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds, int maxClientDispatchGates,
+            int maxDispatchingPerClient) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -418,6 +462,7 @@ public class ContactSubmissionService {
         this.retryScanIntervalMs = retryScanIntervalMs;
         this.maxRedrives = maxRedrives;
         this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
+        this.maxDispatchingPerClient = maxDispatchingPerClient;
         this.purgeTombstoneCapacity = purgeTombstoneCapacity;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
         this.maxClientDispatchGates = maxClientDispatchGates;
@@ -427,6 +472,16 @@ public class ContactSubmissionService {
                     "invalid contact admission configuration: utiltools.contact."
                             + "max-active-submissions-per-client=" + maxActiveSubmissionsPerClient
                             + " must be positive");
+        }
+        // REQ-01: the execution-share cap is either disabled (0) or a positive ceiling inside the
+        // per-client admission quota; an out-of-range value fails startup instead of silently
+        // disabling or over-committing the bound.
+        if (maxDispatchingPerClient < 0 || maxDispatchingPerClient > maxActiveSubmissionsPerClient) {
+            throw new IllegalStateException(
+                    "invalid contact dispatch concurrency configuration: utiltools.contact."
+                            + "max-dispatching-per-client=" + maxDispatchingPerClient
+                            + " must be 0 (no per-client dispatch cap) or between 1 and "
+                            + maxActiveSubmissionsPerClient);
         }
         if (retryBackoffBaseMs <= 0 || retryBackoffMaxMs < retryBackoffBaseMs
                 || retryScanIntervalMs <= 0) {
@@ -910,7 +965,7 @@ public class ContactSubmissionService {
             }
             return new ContactQuarantineStatusResponse(maxRedrives, deadLettered, redriveExhausted,
                     pending, workerCount + queueCapacity, submissions.size(),
-                    maxActiveSubmissionsPerClient, purgeLog.size());
+                    maxActiveSubmissionsPerClient, maxDispatchingPerClient, purgeLog.size());
         }
     }
 
@@ -2007,7 +2062,7 @@ public class ContactSubmissionService {
      * worker is busy and the pool queue can no longer become the backlog one client occupies.
      */
     private void dispatchLoop() {
-        List<LaneEntry> handOffs = new ArrayList<>();
+        List<DispatchSlot> handOffs = new ArrayList<>();
         while (true) {
             handOffs.clear();
             synchronized (registryLock) {
@@ -2016,18 +2071,20 @@ public class ContactSubmissionService {
                         return;
                     }
                     while (dispatchedInFlight < workerCount) {
-                        LaneEntry entry = pollNextLocked();
-                        if (entry == null) {
-                            if (servedThisRound.isEmpty()) {
-                                break;
-                            }
+                        Poll poll = pollNextLocked();
+                        if (poll.entry() != null) {
+                            // REQ-02: the slot and the client's dispatching count are reserved in
+                            // the same lock section as the worker slot (INV-CQ5).
+                            handOffs.add(reserveSlotLocked(poll.entry(), poll.clientKey()));
+                            continue;
+                        }
+                        if (poll.roundComplete()) {
                             // Every non-empty lane was already served: open the next round
                             // instead of parking work behind the barrier (INV-CQ3).
                             servedThisRound.clear();
                             continue;
                         }
-                        dispatchedInFlight++;
-                        handOffs.add(entry);
+                        break; // nothing eligible (all lanes capped, or round just cleared): park
                     }
                     if (!handOffs.isEmpty()) {
                         break;
@@ -2044,18 +2101,25 @@ public class ContactSubmissionService {
                     }
                 }
             }
-            for (LaneEntry entry : handOffs) {
-                handOff(entry);
+            for (DispatchSlot slot : handOffs) {
+                handOff(slot);
             }
         }
     }
 
     /**
-     * One round-robin step: the least recently served lane with an entry wins, its ring slot moves
-     * to the tail, and its key is marked for the current round. {@code null} means no client is
-     * eligible in this round.
+     * REQ-03 / REQ-04: one round-robin step: the least recently served lane with an entry wins,
+     * its ring slot moves to the tail, and its key is marked for the current round. A lane whose
+     * client is already at the dispatching cap is rotated to the tail with its entries, its lane
+     * and its ring slot intact and is never marked served, so the skipped lane consumes no turn
+     * and an uncapped client later in the ring is served in the same sweep. A {@code null} entry
+     * means no client is eligible in this sweep: {@code roundComplete} is true whenever the round
+     * mark is non-empty, so the dispatcher opens the next round instead of parking behind a capped
+     * lane (REQ-03), and only an empty round mark — no lane eligible at all, because every
+     * non-empty lane is capped or no lane exists — parks the dispatcher.
      */
-    private LaneEntry pollNextLocked() {
+    private Poll pollNextLocked() {
+        pollSweeps.incrementAndGet();
         if (servedThisRound.size() >= workerCount + queueCapacity) {
             // INV-CQ4: the round mark is bounded by the dispatch gate, so an unbounded client
             // population can never pin unbounded per-client state.
@@ -2065,11 +2129,16 @@ public class ContactSubmissionService {
         for (int i = 0; i < sweep; i++) {
             String key = laneOrder.pollFirst();
             if (key == null) {
-                return null;
+                break;
             }
             Deque<LaneEntry> lane = lanes.get(key);
             if (lane == null) {
                 continue; // defensive: a lane and its ring slot are dropped together
+            }
+            if (atDispatchCapLocked(key)) {
+                // REQ-03: keep the entries, the lane and the turn; REQ-04: never mark it served.
+                laneOrder.addLast(key);
+                continue;
             }
             if (servedThisRound.contains(key)) {
                 laneOrder.addLast(key);
@@ -2084,25 +2153,82 @@ public class ContactSubmissionService {
                 laneOrder.addLast(key);
             }
             servedThisRound.add(key);
-            return entry;
+            return new Poll(entry, key, false);
         }
-        return null;
+        // REQ-03 / REQ-04: a capped lane never enters the round mark, so reporting the round
+        // complete hands the already-served clients no second turn inside this round - the round
+        // is cleared and restarted - while an uncapped client with more queued entries keeps
+        // dispatching on the free workers instead of being throttled to one attempt per capped
+        // lane release. Only an empty round mark parks the dispatcher.
+        return new Poll(null, null, !servedThisRound.isEmpty());
     }
 
-    /** Hands one attempt to the pool; the worker's return frees its in-flight slot. */
-    private void handOff(LaneEntry entry) {
+    /**
+     * REQ-01: whether one client already holds as many worker hand-offs as the cap allows.
+     * {@code 0} disables the cap entirely and reproduces the unlimited execution share.
+     */
+    private boolean atDispatchCapLocked(String clientKey) {
+        return maxDispatchingPerClient > 0
+                && dispatchingByClient.getOrDefault(clientKey, 0) >= maxDispatchingPerClient;
+    }
+
+    /**
+     * REQ-02: reserves one worker slot for one hand-off and charges it to the entry's client, in
+     * the same {@link #registryLock} section that reserves the worker slot, so a batch of
+     * hand-offs can never over-commit one client's share. Only a hand-off writes this map, so a
+     * waiting lane entry never counts toward the cap (INV-CQ6).
+     */
+    private DispatchSlot reserveSlotLocked(LaneEntry entry, String clientKey) {
+        String key = clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
+        dispatchingByClient.merge(key, 1, Integer::sum);
+        dispatchedInFlight++;
+        return new DispatchSlot(entry, key);
+    }
+
+    /**
+     * REQ-02 / REQ-05: returns this hand-off's worker slot and its client's dispatching slot
+     * exactly once (INV-CQ5). The ticket's one-shot flag makes a duplicate or stale completion a
+     * no-op, so it can never decrement another generation's or another client's count, and a
+     * zero-count entry is removed, keeping the map bounded by clients with a live worker
+     * (INV-CQ6).
+     */
+    private void releaseSlotLocked(DispatchSlot slot) {
+        if (slot.released()) {
+            return;
+        }
+        slot.markReleased();
+        if (dispatchedInFlight > 0) {
+            dispatchedInFlight--;
+        }
+        Integer live = dispatchingByClient.get(slot.clientKey());
+        if (live != null) {
+            int remaining = live - 1;
+            if (remaining <= 0) {
+                dispatchingByClient.remove(slot.clientKey());
+            } else {
+                dispatchingByClient.put(slot.clientKey(), remaining);
+            }
+        }
+        registryLock.notifyAll();
+    }
+
+    /** Hands one reserved attempt to the pool; the worker's return releases its ticket. */
+    private void handOff(DispatchSlot slot) {
+        LaneEntry entry = slot.entry();
         try {
             executor.execute(() -> {
                 try {
                     runAttempt(entry.submissionId(), entry.generation());
                 } finally {
-                    attemptFinished();
+                    attemptFinished(slot);
                 }
             });
         } catch (RejectedExecutionException e) {
             // Backstop only: the dispatcher holds at most workerCount tasks, so a rejection means
-            // the pool was shut down beneath it. Give the worker slot back and re-queue.
-            attemptFinished();
+            // the pool was shut down beneath it. Give the worker slot and the client's dispatching
+            // slot back, then re-queue: the fresh lane entry has to win a new reservation, so a
+            // rejected hand-off holds no residual slot (INV-CQ7).
+            attemptFinished(slot);
             LockSupport.parkNanos(1_000_000L); // 1 ms yield instead of spinning the dispatcher
             reEnqueue(entry);
         }
@@ -2120,14 +2246,41 @@ public class ContactSubmissionService {
         }
     }
 
-    /** One worker returned: frees an in-flight slot and wakes the dispatcher. */
-    private void attemptFinished() {
+    /** One worker returned: returns its ticket's slots and wakes the dispatcher. */
+    private void attemptFinished(DispatchSlot slot) {
         synchronized (registryLock) {
-            if (dispatchedInFlight > 0) {
-                dispatchedInFlight--;
-            }
-            registryLock.notifyAll();
+            releaseSlotLocked(slot);
         }
+    }
+
+    /**
+     * In-flight attempts for one client key; test seam for slot accounting
+     * (REQ-02 / REQ-05). Normalizes {@code null} to the unknown-client key exactly like
+     * {@link #enqueueLocked}.
+     */
+    int dispatchingInFlightForClient(String clientKey) {
+        synchronized (registryLock) {
+            return dispatchingByClient.getOrDefault(
+                    clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey, 0);
+        }
+    }
+
+    /**
+     * Number of client keys with a live in-flight attempt; test seam for the bounded-state
+     * invariant INV-CQ6 (the map holds only clients with a live worker).
+     */
+    int dispatchingClientCount() {
+        synchronized (registryLock) {
+            return dispatchingByClient.size();
+        }
+    }
+
+    /**
+     * Number of {@link #pollNextLocked()} sweeps the dispatcher has run; test seam for the
+     * no-busy-spin assertion (DOD-03), since a parked dispatcher sweeps no further.
+     */
+    long pollSweepCount() {
+        return pollSweeps.get();
     }
 
     /**
@@ -2431,6 +2584,46 @@ public class ContactSubmissionService {
      * bookkeeping (INV-C2).
      */
     /** One queued attempt on a client lane: the row id plus the attempt generation it belongs to. */
+    /**
+     * REQ-03 / REQ-04: one poll outcome — {@code entry != null} hands that entry off with its
+     * client key, {@code roundComplete} opens the next round, and neither means no lane is
+     * eligible at all — every non-empty lane is at the dispatching cap, or none exist (park,
+     * never spin).
+     */
+    private record Poll(LaneEntry entry, String clientKey, boolean roundComplete) {
+    }
+
+    /**
+     * REQ-02 / REQ-05: one hand-off — the entry, its normalized client key and the one-shot
+     * release flag that makes the slot accounting idempotent (INV-CQ5).
+     */
+    private static final class DispatchSlot {
+        private final LaneEntry entry;
+        private final String clientKey;
+        private boolean released;
+
+        private DispatchSlot(LaneEntry entry, String clientKey) {
+            this.entry = entry;
+            this.clientKey = clientKey;
+        }
+
+        private LaneEntry entry() {
+            return entry;
+        }
+
+        private String clientKey() {
+            return clientKey;
+        }
+
+        private boolean released() {
+            return released;
+        }
+
+        private void markReleased() {
+            this.released = true;
+        }
+    }
+
     private record LaneEntry(String submissionId, int generation) {
     }
 

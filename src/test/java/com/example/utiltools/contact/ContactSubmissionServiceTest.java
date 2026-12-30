@@ -101,6 +101,53 @@ class ContactSubmissionServiceTest {
         return service;
     }
 
+    /** startService for quota plus an explicit per-client dispatching cap (REQ-01). */
+    private ContactSubmissionService startServiceForDispatchCap(int workerCount, int queueCapacity,
+            int maxActive, int maxDispatchingPerClient) {
+        dispatcher = new ControllableDispatcher();
+        service = new ContactSubmissionService(dispatcher, workerCount, queueCapacity, 0L, 3,
+                LEASE_SECONDS, 1000, 0, clock, 1000, 60_000, 1000, 3, maxActive,
+                ContactSubmissionService.DEFAULT_PURGE_TOMBSTONE_CAPACITY, 0,
+                ContactSubmissionService.DEFAULT_MAX_CLIENT_DISPATCH_GATES,
+                maxDispatchingPerClient);
+        return service;
+    }
+
+    /**
+     * DOD-04 / REQ-01: a negative cap and a cap above maxActiveSubmissionsPerClient both fail
+     * startup with an error naming max-dispatching-per-client, the quota itself is the inclusive
+     * upper bound, and the default cap of 0 reproduces the existing unlimited execution share.
+     */
+    @Test
+    @DisplayName("DOD-04: the dispatching cap fails startup out of range and a cap of 0 stays unlimited")
+    void maxDispatchingPerClientValidationAndZeroCap() {
+        assertThatThrownBy(() -> startServiceForDispatchCap(2, 2, 20, -1))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("max-dispatching-per-client");
+        assertThatThrownBy(() -> startServiceForDispatchCap(2, 2, 20, 21))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("max-dispatching-per-client");
+        // The admission quota itself is the inclusive upper bound for the cap.
+        assertThat(startServiceForDispatchCap(2, 2, 20, 20)).isNotNull();
+        service.shutdown();
+
+        // Cap 0: one client still occupies every worker slot, exactly as before the cap existed.
+        startServiceForDispatchCap(2, 8, 20, 0);
+        dispatcher.holdAll = true;
+        String a1 = service.submit(request("k-cap-a1", "a1"), "client-a").id();
+        String a2 = service.submit(request("k-cap-a2", "a2"), "client-a").id();
+        awaitCondition(() -> dispatcher.dispatchOrder().contains(a1 + "@1")
+                && dispatcher.dispatchOrder().contains(a2 + "@1"));
+        assertThat(service.dispatchingInFlightForClient("client-a")).isEqualTo(2);
+        assertThat(service.dispatchingClientCount()).isEqualTo(1);
+
+        dispatcher.release().countDown();
+        pollUntil(a1, ContactStatus.DELIVERED);
+        pollUntil(a2, ContactStatus.DELIVERED);
+        awaitCondition(() -> service.dispatchingClientCount() == 0);
+        assertThat(service.dispatchingInFlightForClient("client-a")).isZero();
+    }
+
     private static ContactSubmissionRequest request(String key, String message) {
         return new ContactSubmissionRequest("Ada", "ada@example.com", message, key);
     }

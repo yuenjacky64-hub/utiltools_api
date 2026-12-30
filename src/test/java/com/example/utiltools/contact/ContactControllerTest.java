@@ -2,6 +2,8 @@ package com.example.utiltools.contact;
 
 import com.example.utiltools.common.GlobalExceptionHandler;
 import com.example.utiltools.ratelimit.RateLimitProperties;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,7 +15,10 @@ import org.springframework.context.annotation.Import;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -258,7 +263,7 @@ class ContactControllerTest {
     @DisplayName("GET " + BASE + "/quarantine-status projects the redrive budget and mutates nothing")
     void quarantineStatusReportsAggregateWithoutMutatingCalls() throws Exception {
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 7));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 7));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -270,6 +275,7 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.data.pendingDispatchGate").value(2))
                 .andExpect(jsonPath("$.data.retainedSubmissionCount").value(5))
                 .andExpect(jsonPath("$.data.maxActiveSubmissionsPerClient").value(20))
+                .andExpect(jsonPath("$.data.maxDispatchingPerClient").value(2))
                 .andExpect(jsonPath("$.data.purgedCount").value(7))
                 .andExpect(jsonPath("$.data.id").doesNotExist())
                 .andExpect(jsonPath("$.data.status").doesNotExist())
@@ -296,7 +302,7 @@ class ContactControllerTest {
         when(service.get("quarantine-status"))
                 .thenThrow(new ContactSubmissionNotFoundException("quarantine-status"));
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 7));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 7));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -306,6 +312,37 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.data.deadLetteredCount").value(2));
 
         verify(service, never()).get(anyString());
+    }
+
+    /**
+     * DOD-06 / REQ-01: the projection carries the effective
+     * {@code utiltools.contact.max-dispatching-per-client} cap as {@code maxDispatchingPerClient}
+     * - {@code 0}, the disabled default, as well as a configured value - and widens no other
+     * surface: the {@code data} object is exactly the nine aggregate components, every value is an
+     * integer count, and no client key, submission id or payload field reaches the JSON body.
+     */
+    @Test
+    @DisplayName("GET " + BASE + "/quarantine-status carries maxDispatchingPerClient and no client key")
+    void quarantineStatusCarriesMaxDispatchingPerClientWithoutClientKeys() throws Exception {
+        for (int cap : new int[] {0, 2}) {
+            when(service.quarantineStatus()).thenReturn(
+                    new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, cap, 7));
+
+            String body = mockMvc.perform(get(BASE + "/quarantine-status"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.maxDispatchingPerClient").value(cap))
+                    .andExpect(jsonPath("$.data.maxActiveSubmissionsPerClient").value(20))
+                    .andReturn().getResponse().getContentAsString();
+
+            JsonNode data = new ObjectMapper().readTree(body).get("data");
+            List<String> names = new ArrayList<>();
+            data.fieldNames().forEachRemaining(names::add);
+            assertThat(names).containsExactlyInAnyOrder(
+                    "maxRedrives", "deadLetteredCount", "redriveExhaustedCount", "pendingCount",
+                    "pendingDispatchGate", "retainedSubmissionCount", "maxActiveSubmissionsPerClient",
+                    "maxDispatchingPerClient", "purgedCount");
+            data.forEach(value -> assertThat(value.isInt()).isTrue());
+        }
     }
 
     @Test
