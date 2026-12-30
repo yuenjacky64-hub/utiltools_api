@@ -14,6 +14,7 @@ public record JsonQueryRequest(
         @Size(max = 1000000, message = "json content must be at most 1000000 characters")
         String json,
         @NotBlank(message = "jsonPath expression is required (e.g. $.store.books[*].title)")
+        @Size(max = 4096, message = "jsonPath must be at most 4096 characters")
         String jsonPath,
         Boolean allowStaleFallback
 ) {

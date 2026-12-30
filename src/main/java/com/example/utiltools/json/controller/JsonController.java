@@ -88,7 +88,8 @@ public class JsonController {
                     + "circuit breaker machine for this caller: an OPEN machine fast-fails only that fingerprint "
                     + "with 503 CIRCUIT_OPEN. An absent, blank or malformed header uses the default machine; "
                     + "the header is never a 400 and never part of the request body. "
-                    + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
+                    + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR. "
+                    + "A jsonPath longer than 4096 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonQueryResponse> query(@Valid @RequestBody JsonQueryRequest request,
             @RequestHeader(value = Fingerprints.HEADER, required = false) String fingerprintHeader) {
         JsonQueryResponse result = auditedOperations.query(request, Fingerprints.normalize(fingerprintHeader));
