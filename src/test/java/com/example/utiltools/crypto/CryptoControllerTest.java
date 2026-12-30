@@ -37,6 +37,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -2005,6 +2006,235 @@ class CryptoControllerTest {
         assertThat(listing).contains("\"token\":\"***\"");
         assertThat(listing).doesNotContain(JWT_KNOWN_TOKEN);
         assertThat(listing).doesNotContain(JWT_KNOWN_SIGNATURE);
+    }
+
+    // --- POST /api/v1/utils/crypto/jwt/verify (UTILTOOLS-224) ---------------------------------
+
+    private static final String JWT_VERIFY_SECRET = "your-256-bit-secret";
+    private static final String JWT_VERIFY_ALT_SECRET = "verify-secret-key";
+    private static final String JWT_VERIFY_HS384_TOKEN =
+            "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInNjb3BlIjoidmVyaWZ5In0"
+                    + ".BkttpyeQp_r1rTK7JnhIV4ngMrLzQXQjAzlefTR226MC1Kwi3NLlKzv9n_8b243t";
+    private static final String JWT_VERIFY_HS512_TOKEN =
+            "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInNjb3BlIjoidmVyaWZ5In0"
+                    + ".yrd-UFExtP2eJ9KTMv7cd5xd7Uozvs7hUh_KoYTexNY9TLt2Wt5o86nFSUn32X-pEeDVsOMEv-dJvJ1cH-OdQA";
+
+    private static String jwtVerifyBody(String token, String secretKey) {
+        return "{\"token\":\"" + token + "\",\"secretKey\":\"" + secretKey + "\"}";
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/verify - should verify HS256, HS384 and HS512 tokens")
+    void shouldVerifyHs256Hs384Hs512Tokens() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(JWT_KNOWN_TOKEN, JWT_VERIFY_SECRET)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("HS256"))
+                .andExpect(jsonPath("$.data.type").value("JWT"))
+                .andExpect(jsonPath("$.data.header.alg").value("HS256"))
+                .andExpect(jsonPath("$.data.payload.sub").value("1234567890"))
+                .andExpect(jsonPath("$.data.payload.name").value("John Doe"))
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.signatureBytes").value(32));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(JWT_VERIFY_HS384_TOKEN, JWT_VERIFY_ALT_SECRET)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("HS384"))
+                .andExpect(jsonPath("$.data.type").value("JWT"))
+                .andExpect(jsonPath("$.data.payload.scope").value("verify"))
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.signatureBytes").value(48));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(JWT_VERIFY_HS512_TOKEN, JWT_VERIFY_ALT_SECRET)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("HS512"))
+                .andExpect(jsonPath("$.data.payload.sub").value("42"))
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.signatureBytes").value(64));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/verify - should answer 200 valid=false for a wrong or empty signature")
+    void shouldAnswer200ValidFalseForTamperedOrWrongSignature() throws Exception {
+        String tamperedSignature = JWT_KNOWN_TOKEN.substring(0, JWT_KNOWN_TOKEN.length() - 2)
+                + (JWT_KNOWN_SIGNATURE.charAt(JWT_KNOWN_SIGNATURE.length() - 2) == 'A' ? 'B' : 'A')
+                + JWT_KNOWN_SIGNATURE.substring(JWT_KNOWN_SIGNATURE.length() - 1);
+        String emptySignature = JWT_KNOWN_TOKEN.substring(0, JWT_KNOWN_TOKEN.lastIndexOf('.') + 1);
+        String tamperedPayload = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+                + ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyLCJhZG1pbiI6dHJ1ZX0"
+                + "." + JWT_KNOWN_SIGNATURE;
+
+        for (String[] body : List.of(
+                new String[] {tamperedSignature, JWT_VERIFY_SECRET},
+                new String[] {tamperedPayload, JWT_VERIFY_SECRET},
+                new String[] {JWT_KNOWN_TOKEN, "your-256-bit-secreT"},
+                new String[] {emptySignature, JWT_VERIFY_SECRET})) {
+            mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(jwtVerifyBody(body[0], body[1])))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.data.algorithm").value("HS256"))
+                    .andExpect(jsonPath("$.data.valid").value(false));
+        }
+
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(emptySignature, JWT_VERIFY_SECRET)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.signatureBytes").value(0))
+                .andExpect(jsonPath("$.data.valid").value(false));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/verify - should answer BAD_REQUEST for malformed tokens and disallowed algorithms")
+    void shouldRejectMalformedTokensAndAlgorithmsWithBadRequest() throws Exception {
+        String noneHeader = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"alg\":\"none\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String rs256Header = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"alg\":\"RS256\"}".getBytes(StandardCharsets.UTF_8));
+        String nonObjectHeader = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("[1,2]".getBytes(StandardCharsets.UTF_8));
+        String paddedPayload = Base64.getUrlEncoder()
+                .encodeToString("{\"sub\":\"1\"}".getBytes(StandardCharsets.UTF_8));
+        String payload = "eyJzdWIiOiI0MiIsInNjb3BlIjoidmVyaWZ5In0";
+
+        for (String token : List.of(
+                "only-two.segments",
+                JWT_VERIFY_HS384_TOKEN + ".extra",
+                noneHeader + "." + payload + ".",
+                rs256Header + "." + payload + ".AAAA",
+                nonObjectHeader + "." + payload + ".AAAA",
+                JWT_KNOWN_TOKEN.substring(0, JWT_KNOWN_TOKEN.lastIndexOf('.') + 1) + paddedPayload)) {
+            mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(jwtVerifyBody(token, JWT_VERIFY_SECRET)))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/verify - should answer VALIDATION_ERROR without journaling")
+    void shouldRejectBlankAndOversizedFieldsWithValidationErrorWithoutJournaling() throws Exception {
+        int before = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_VERIFY)
+                .count();
+
+        for (String body : List.of(
+                jwtVerifyBody("   ", JWT_VERIFY_SECRET),
+                "{\"token\":\"" + JWT_KNOWN_TOKEN + "\"}",
+                "{\"secretKey\":\"" + JWT_VERIFY_SECRET + "\"}",
+                jwtVerifyBody("a".repeat(16385), JWT_VERIFY_SECRET),
+                jwtVerifyBody(JWT_KNOWN_TOKEN, "k".repeat(8193)))) {
+            mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+
+        assertThat(journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_VERIFY)
+                .count()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/verify - should journal CRYPTO_JWT_VERIFY with redacted secrets and replay as VERIFIED")
+    void shouldJournalJwtVerifyOperationWithRedactedRequestAndVerifiedReplay() throws Exception {
+        Set<String> before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_VERIFY)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(JWT_KNOWN_TOKEN, JWT_VERIFY_SECRET)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(true));
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_VERIFY)
+                .filter(e -> !before.contains(e.id()))
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.request().path("token").asText()).isEqualTo("***");
+        assertThat(entry.request().path("secretKey").asText()).isEqualTo("***");
+        assertThat(entry.result().path("valid").asBoolean()).isTrue();
+        assertThat(entry.result().path("algorithm").asText()).isEqualTo("HS256");
+        assertThat(entry.result().has("token")).isFalse();
+        assertThat(entry.result().has("secretKey")).isFalse();
+        assertThat(entry.result().has("signature")).isFalse();
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("replay").path("state").asText()).isEqualTo(ReplayState.VERIFIED.name());
+        assertThat(replayed.path("result").path("valid").asBoolean()).isTrue();
+        assertThat(replayed.path("result").path("algorithm").asText()).isEqualTo("HS256");
+
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).contains("CRYPTO_JWT_VERIFY");
+        assertThat(listing).contains("\"token\":\"***\"");
+        assertThat(listing).contains("\"secretKey\":\"***\"");
+        assertThat(listing).doesNotContain(JWT_VERIFY_SECRET);
+        assertThat(listing).doesNotContain(JWT_KNOWN_SIGNATURE);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/verify - should never echo the token, signature or secret")
+    void shouldNeverEchoTokenSignatureOrSecret() throws Exception {
+        String validBody = mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(JWT_KNOWN_TOKEN, JWT_VERIFY_SECRET)))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(validBody).doesNotContain(JWT_KNOWN_TOKEN);
+        assertThat(validBody).doesNotContain(JWT_KNOWN_SIGNATURE);
+        assertThat(validBody).doesNotContain(JWT_VERIFY_SECRET);
+
+        String invalidBody = mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(JWT_KNOWN_TOKEN, "wrong-secret-value")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(false))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(invalidBody).doesNotContain(JWT_KNOWN_TOKEN);
+        assertThat(invalidBody).doesNotContain(JWT_KNOWN_SIGNATURE);
+        assertThat(invalidBody).doesNotContain("wrong-secret-value");
+
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).doesNotContain(JWT_KNOWN_TOKEN);
+        assertThat(listing).doesNotContain(JWT_KNOWN_SIGNATURE);
+        assertThat(listing).doesNotContain(JWT_VERIFY_SECRET);
     }
 
     // --- POST /api/v1/utils/crypto/checksum (UTILTOOLS-157) -----------------------------------

@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtVerifyRequest;
+import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.RandomResponse;
@@ -1857,6 +1859,305 @@ class CryptoServiceTest {
                 new JwtDecodeRequest(compact(base64Url("{\"alg\":\"HS256\",\"typ\":1}"), payload, signature))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("header.typ must be a string");
+    }
+
+    // --- JWT verify (UTILTOOLS-224) -----------------------------------------------------------
+
+    private static final String JWT_VERIFY_SECRET = "your-256-bit-secret";
+    private static final String JWT_VERIFY_HS384_SECRET = "verify-secret-key";
+    private static final String JWT_VERIFY_HS384_HEADER = "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9";
+    private static final String JWT_VERIFY_HS512_HEADER = "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9";
+    private static final String JWT_VERIFY_HS384_512_PAYLOAD =
+            "eyJzdWIiOiI0MiIsInNjb3BlIjoidmVyaWZ5In0";
+    private static final String JWT_VERIFY_HS384_SIGNATURE =
+            "BkttpyeQp_r1rTK7JnhIV4ngMrLzQXQjAzlefTR226MC1Kwi3NLlKzv9n_8b243t";
+    private static final String JWT_VERIFY_HS512_SIGNATURE =
+            "yrd-UFExtP2eJ9KTMv7cd5xd7Uozvs7hUh_KoYTexNY9TLt2Wt5o86nFSUn32X-pEeDVsOMEv-dJvJ1cH-OdQA";
+
+    private static String jwtMac(String jceAlgorithm, String signingInput, String secret) {
+        try {
+            Mac mac = Mac.getInstance(jceAlgorithm);
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), jceAlgorithm));
+            return base64Url(mac.doFinal(signingInput.getBytes(StandardCharsets.US_ASCII)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String jwtToken(String headerJson, String payloadJson, String jceAlgorithm,
+            String secret) {
+        String header = base64Url(headerJson);
+        String payload = base64Url(payloadJson);
+        return compact(header, payload, jwtMac(jceAlgorithm, header + "." + payload, secret));
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should verify the known HS256 vector")
+    void jwtVerifyShouldAcceptKnownHs256Vector() {
+        JwtVerifyResponse verified = cryptoService.jwtVerify(
+                new JwtVerifyRequest(JWT_KNOWN_TOKEN, JWT_VERIFY_SECRET));
+
+        assertThat(verified.algorithm()).isEqualTo("HS256");
+        assertThat(verified.type()).isEqualTo("JWT");
+        assertThat(verified.valid()).isTrue();
+        assertThat(verified.signatureBytes()).isEqualTo(32);
+        assertThat(verified.header().path("alg").asText()).isEqualTo("HS256");
+        assertThat(verified.payload().path("sub").asText()).isEqualTo("1234567890");
+        assertThat(verified.payload().path("name").asText()).isEqualTo("John Doe");
+        assertThat(verified.payload().path("iat").asInt()).isEqualTo(1516239022);
+
+        // The same token with the decode-only route still never claims verification.
+        assertThat(cryptoService.jwtDecode(new JwtDecodeRequest(JWT_KNOWN_TOKEN)).verified()).isFalse();
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should verify HS384 and HS512 tokens and report the MAC length")
+    void jwtVerifyShouldAcceptHs384AndHs512Tokens() {
+        String hs384Token = compact(JWT_VERIFY_HS384_HEADER, JWT_VERIFY_HS384_512_PAYLOAD,
+                JWT_VERIFY_HS384_SIGNATURE);
+        String hs512Token = compact(JWT_VERIFY_HS512_HEADER, JWT_VERIFY_HS384_512_PAYLOAD,
+                JWT_VERIFY_HS512_SIGNATURE);
+
+        JwtVerifyResponse hs384 = cryptoService.jwtVerify(
+                new JwtVerifyRequest(hs384Token, JWT_VERIFY_HS384_SECRET));
+        assertThat(hs384.algorithm()).isEqualTo("HS384");
+        assertThat(hs384.type()).isEqualTo("JWT");
+        assertThat(hs384.valid()).isTrue();
+        assertThat(hs384.signatureBytes()).isEqualTo(48);
+        assertThat(hs384.payload().path("sub").asText()).isEqualTo("42");
+        assertThat(hs384.payload().path("scope").asText()).isEqualTo("verify");
+
+        JwtVerifyResponse hs512 = cryptoService.jwtVerify(
+                new JwtVerifyRequest(hs512Token, JWT_VERIFY_HS384_SECRET));
+        assertThat(hs512.algorithm()).isEqualTo("HS512");
+        assertThat(hs512.valid()).isTrue();
+        assertThat(hs512.signatureBytes()).isEqualTo(64);
+
+        // A token signed with the wrong family must not verify under its own header.
+        assertThat(cryptoService.jwtVerify(new JwtVerifyRequest(hs384Token, JWT_VERIFY_SECRET)).valid())
+                .isFalse();
+        // Determinism: the same request answers the same verdict every time.
+        for (int i = 0; i < 3; i++) {
+            assertThat(cryptoService.jwtVerify(new JwtVerifyRequest(hs512Token, JWT_VERIFY_HS384_SECRET)))
+                    .isEqualTo(hs512);
+        }
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should report invalid when the signing input is tampered")
+    void jwtVerifyShouldReportInvalidForTamperedSigningInput() {
+        String tamperedHeaderToken = compact(base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"k2\"}"),
+                JWT_PAYLOAD_SEGMENT, JWT_SIGNATURE_SEGMENT);
+        String tamperedPayloadToken = compact(JWT_HEADER_SEGMENT,
+                base64Url("{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022,\"admin\":true}"),
+                JWT_SIGNATURE_SEGMENT);
+
+        assertThat(tamperedHeaderToken).isNotEqualTo(JWT_KNOWN_TOKEN);
+        assertThat(tamperedPayloadToken).isNotEqualTo(JWT_KNOWN_TOKEN);
+
+        JwtVerifyResponse tamperedHeader = cryptoService.jwtVerify(
+                new JwtVerifyRequest(tamperedHeaderToken, JWT_VERIFY_SECRET));
+        assertThat(tamperedHeader.algorithm()).isEqualTo("HS256");
+        assertThat(tamperedHeader.valid()).isFalse();
+        assertThat(tamperedHeader.signatureBytes()).isEqualTo(32);
+
+        JwtVerifyResponse tamperedPayload = cryptoService.jwtVerify(
+                new JwtVerifyRequest(tamperedPayloadToken, JWT_VERIFY_SECRET));
+        assertThat(tamperedPayload.valid()).isFalse();
+        assertThat(tamperedPayload.payload().path("admin").asBoolean()).isTrue();
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should report invalid when one character of the signature is flipped")
+    void jwtVerifyShouldReportInvalidForTamperedSignature() {
+        String flipped = JWT_SIGNATURE_SEGMENT.substring(0, 3)
+                + (JWT_SIGNATURE_SEGMENT.charAt(3) == 'A' ? 'B' : 'A')
+                + JWT_SIGNATURE_SEGMENT.substring(4);
+        assertThat(flipped).isNotEqualTo(JWT_SIGNATURE_SEGMENT);
+
+        JwtVerifyResponse verified = cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(JWT_HEADER_SEGMENT, JWT_PAYLOAD_SEGMENT, flipped),
+                        JWT_VERIFY_SECRET));
+        assertThat(verified.valid()).isFalse();
+        assertThat(verified.signatureBytes()).isEqualTo(32);
+
+        // A truncated signature is a mismatch too, never an exception.
+        JwtVerifyResponse truncated = cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(JWT_HEADER_SEGMENT, JWT_PAYLOAD_SEGMENT,
+                        JWT_SIGNATURE_SEGMENT.substring(0, 20)), JWT_VERIFY_SECRET));
+        assertThat(truncated.valid()).isFalse();
+        assertThat(truncated.signatureBytes()).isEqualTo(15);
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should report invalid for the wrong secret")
+    void jwtVerifyShouldReportInvalidForWrongSecret() {
+        JwtVerifyResponse verified = cryptoService.jwtVerify(
+                new JwtVerifyRequest(JWT_KNOWN_TOKEN, "your-256-bit-secreT"));
+        assertThat(verified.algorithm()).isEqualTo("HS256");
+        assertThat(verified.valid()).isFalse();
+        assertThat(verified.signatureBytes()).isEqualTo(32);
+        // The secret is never trimmed, so a padded secret is a different key.
+        assertThat(cryptoService.jwtVerify(new JwtVerifyRequest(JWT_KNOWN_TOKEN,
+                " " + JWT_VERIFY_SECRET + " ")).valid()).isFalse();
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should report invalid with zero signature bytes for an empty signature segment")
+    void jwtVerifyShouldReportInvalidForEmptySignature() {
+        JwtVerifyResponse verified = cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(JWT_HEADER_SEGMENT, JWT_PAYLOAD_SEGMENT, ""), JWT_VERIFY_SECRET));
+
+        assertThat(verified.algorithm()).isEqualTo("HS256");
+        assertThat(verified.type()).isEqualTo("JWT");
+        assertThat(verified.valid()).isFalse();
+        assertThat(verified.signatureBytes()).isZero();
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should reject malformed compact tokens and non-object segments")
+    void jwtVerifyShouldRejectMalformedCompactTokens() {
+        String header = base64Url("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+        String payload = base64Url("{\"sub\":\"1\"}");
+        String signature = jwtMac("HmacSHA256", header + "." + payload, JWT_VERIFY_SECRET);
+        String paddedHeader = Base64.getUrlEncoder()
+                .encodeToString("{\"alg\":\"HS256X\"}".getBytes(StandardCharsets.UTF_8));
+        String paddedPayload = Base64.getUrlEncoder()
+                .encodeToString("{\"sub\":\"1\"}".getBytes(StandardCharsets.UTF_8));
+        String paddedSignature = Base64.getUrlEncoder().encodeToString(new byte[] {1, 2});
+        String invalidUtf8 = base64Url(new byte[] {(byte) 0xC3, (byte) 0x28});
+
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest("two.segments", JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exactly three dot-separated segments");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, payload, signature) + ".extra", JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("exactly three dot-separated segments");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact("", payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header segment must not be empty");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, "", signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload segment must not be empty");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(paddedHeader, payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header segment must not be base64url padded");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, paddedPayload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload segment must not be base64url padded");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, payload, paddedSignature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("signature segment must not be base64url padded");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact("abc+def", payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header segment is not valid unpadded base64url");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, "abcde", signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload segment is not valid unpadded base64url");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, payload, "a/b+c"), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("signature segment is not valid unpadded base64url");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(invalidUtf8, payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header segment is not valid UTF-8");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(compact(header, invalidUtf8, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload segment is not valid UTF-8");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(base64Url("[1,2]"), payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header must be a JSON object");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(header, base64Url("\"just-a-string\""), signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload must be a JSON object");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(base64Url("{\"typ\":\"JWT\"}"), payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header.alg is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(base64Url("{\"alg\":\"  \"}"), payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header.alg is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(base64Url("{\"alg\":256}"), payload, signature), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header.alg is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(
+                compact(base64Url("{\"alg\":\"HS256\",\"typ\":1}"), payload, signature),
+                JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("header.typ must be a string");
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should reject alg=none and every non-HMAC algorithm")
+    void jwtVerifyShouldRejectDisallowedAlgorithms() {
+        String payload = base64Url("{\"sub\":\"1\"}");
+        for (String alg : List.of("none", "None", "NONE", "RS256", "RS384", "RS512", "ES256", "ES384",
+                "ES512", "PS256", "HS1", "HS256 ", "hs256", "HS512x", "EdDSA")) {
+            String header = base64Url("{\"alg\":\"" + alg + "\",\"typ\":\"JWT\"}");
+            String token = compact(header, payload, base64Url(new byte[] {1, 2, 3}));
+
+            assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(token, JWT_VERIFY_SECRET)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unsupported JWT algorithm: ")
+                    .hasMessageContaining("Supported: HS256, HS384, HS512")
+                    .hasMessageNotContaining(token)
+                    .hasMessageNotContaining(JWT_VERIFY_SECRET);
+        }
+
+        // alg=none with an empty signature is refused rather than answered valid=false.
+        String noneToken = compact(base64Url("{\"alg\":\"none\"}"), payload, "");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(noneToken, JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported JWT algorithm: none");
+    }
+
+    @Test
+    @DisplayName("jwtVerify - should enforce the same token and secret bounds as the HTTP contract")
+    void jwtVerifyShouldRejectBlankAndOversizedFields() {
+        assertThatThrownBy(() -> cryptoService.jwtVerify(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(null, JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("token is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest("   ", JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("token is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest("a".repeat(16385), JWT_VERIFY_SECRET)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("token must not exceed 16384 characters");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(JWT_KNOWN_TOKEN, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(new JwtVerifyRequest(JWT_KNOWN_TOKEN, "  ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey is required");
+        assertThatThrownBy(() -> cryptoService.jwtVerify(
+                new JwtVerifyRequest(JWT_KNOWN_TOKEN, "k".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey must be at most 8192 characters");
+
+        // A secret at exactly the 8192-character cap is used, not rejected: the documented token still
+        // verifies only under its own key, so this answers valid=false rather than an error.
+        JwtVerifyResponse atCapSecret = cryptoService.jwtVerify(
+                new JwtVerifyRequest(JWT_KNOWN_TOKEN, "k".repeat(8192)));
+        assertThat(atCapSecret.valid()).isFalse();
     }
 
     // --- hex (UTILTOOLS-152) ------------------------------------------------------------------
