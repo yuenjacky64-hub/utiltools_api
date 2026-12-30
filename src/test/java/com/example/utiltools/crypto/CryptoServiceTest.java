@@ -4,6 +4,8 @@ import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
+import com.example.utiltools.crypto.dto.Base45Request;
+import com.example.utiltools.crypto.dto.Base45Response;
 import com.example.utiltools.crypto.dto.Base85Request;
 import com.example.utiltools.crypto.dto.Base85Response;
 import com.example.utiltools.crypto.dto.Base64Request;
@@ -2834,5 +2836,182 @@ class CryptoServiceTest {
             values.add(cryptoService.random(16, "HEX").value());
         }
         assertThat(values).hasSize(64);
+    }
+
+    // --- RFC 9285 Base45 (UTILTOOLS-220) ------------------------------------------------------
+
+    /** The RFC 9285 alphabet, spelled out independently of the service constant. */
+    private static final String BASE45_TEST_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
+    /**
+     * Independent reference encoder written straight from the RFC 9285 contract: UTF-8 bytes in 2-byte
+     * big-endian groups, three least-significant-first base-45 digits per full group, two digits for a final
+     * single byte, so {@code 3 * (n / 2) + 2 * (n % 2)} characters out.
+     */
+    private static String referenceBase45Encode(byte[] payload) {
+        StringBuilder encoded = new StringBuilder();
+        int offset = 0;
+        while (offset + 2 <= payload.length) {
+            int group = ((payload[offset] & 0xFF) << 8) | (payload[offset + 1] & 0xFF);
+            int low = group % 45;
+            int middle = (group / 45) % 45;
+            int high = group / (45 * 45);
+            encoded.append(BASE45_TEST_ALPHABET.charAt(low))
+                    .append(BASE45_TEST_ALPHABET.charAt(middle))
+                    .append(BASE45_TEST_ALPHABET.charAt(high));
+            offset += 2;
+        }
+        if (offset < payload.length) {
+            int group = payload[offset] & 0xFF;
+            encoded.append(BASE45_TEST_ALPHABET.charAt(group % 45))
+                    .append(BASE45_TEST_ALPHABET.charAt(group / 45));
+        }
+        return encoded.toString();
+    }
+
+    @Test
+    @DisplayName("base45 - should encode and decode the known RFC 9285 vectors")
+    void base45ShouldEncodeAndDecodeKnownVectors() {
+        assertThat(cryptoService.base45(new Base45Request("ENCODE", "Hello!!")).result())
+                .isEqualTo("%69 VD92EX0");
+        assertThat(cryptoService.base45(new Base45Request("ENCODE", "base-45")).result())
+                .isEqualTo("UJCLQE7W581");
+        assertThat(cryptoService.base45(new Base45Request("ENCODE", "ietf!")).result())
+                .isEqualTo("QED8WEX0");
+        assertThat(cryptoService.base45(new Base45Request("encode", "Hello!!")))
+                .isEqualTo(new Base45Response("ENCODE", "%69 VD92EX0"));
+        assertThat(cryptoService.base45(new Base45Request("DECODE", "%69 VD92EX0")))
+                .isEqualTo(new Base45Response("DECODE", "Hello!!"));
+        assertThat(cryptoService.base45(new Base45Request("decode", "UJCLQE7W581")).result())
+                .isEqualTo("base-45");
+        assertThat(cryptoService.base45(new Base45Request("DECODE", "QED8WEX0")).result())
+                .isEqualTo("ietf!");
+    }
+
+    @Test
+    @DisplayName("base45 - should round-trip full and partial groups with 3*(n/2)+2*(n%2) characters")
+    void base45ShouldRoundTripFullAndPartialGroups() {
+        String[] samples = {
+                "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "abcdefg", "f", "fo", "foo", "foobar",
+                "Hello!!", "The quick brown fox jumps over the lazy dog"};
+        for (String sample : samples) {
+            byte[] bytes = sample.getBytes(StandardCharsets.UTF_8);
+            String encoded = cryptoService.base45(new Base45Request("ENCODE", sample)).result();
+            assertThat(encoded).as("encoded %s", sample)
+                    .hasSize(3 * (bytes.length / 2) + 2 * (bytes.length % 2));
+            assertThat(encoded).as("reference encode of %s", sample).isEqualTo(referenceBase45Encode(bytes));
+            assertThat(cryptoService.base45(new Base45Request("DECODE", encoded)).result())
+                    .as("decode(encode(%s))", sample)
+                    .isEqualTo(sample);
+        }
+        // Every byte length 0..7 with a 2-byte UTF-8 payload in the mix, so the tail group carries a
+        // continuation byte as well as ASCII.
+        for (int length = 0; length <= 7; length++) {
+            String sample = "\u00e9".repeat(length / 2) + "x".repeat(length % 2);
+            byte[] bytes = sample.getBytes(StandardCharsets.UTF_8);
+            String encoded = cryptoService.base45(new Base45Request("ENCODE", sample)).result();
+            assertThat(encoded).hasSize(3 * (bytes.length / 2) + 2 * (bytes.length % 2));
+            assertThat(encoded).isEqualTo(referenceBase45Encode(bytes));
+            assertThat(cryptoService.base45(new Base45Request("DECODE", encoded)).result()).isEqualTo(sample);
+        }
+    }
+
+    @Test
+    @DisplayName("base45 - should round-trip empty and Unicode payloads")
+    void base45ShouldRoundTripEmptyAndUnicode() {
+        assertThat(cryptoService.base45(new Base45Request("ENCODE", "")).result()).isEmpty();
+        assertThat(cryptoService.base45(new Base45Request("DECODE", "")).result()).isEmpty();
+
+        for (String sample : List.of("sn\u2603wman \u20ac", "\ud83d\ude80 rocket", "Gr\u00fc\u00dfe",
+                "\u65e5\u672c\u8a9e", " caf\u00e9 ", "\u00e9", "\u00e9\u00e9\u00e9", "\ud83d\ude80\ud83c\udf1f")) {
+            String encoded = cryptoService.base45(new Base45Request("ENCODE", sample)).result();
+            byte[] bytes = sample.getBytes(StandardCharsets.UTF_8);
+            assertThat(encoded).isEqualTo(referenceBase45Encode(bytes));
+            assertThat(cryptoService.base45(new Base45Request("DECODE", encoded)).result())
+                    .as("decode(encode(%s))", sample)
+                    .isEqualTo(sample);
+        }
+    }
+
+    @Test
+    @DisplayName("base45 - should enforce the 8192-character content cap")
+    void base45ShouldEnforceSizeCap() {
+        String atCap = "a".repeat(8192);
+        String encoded = cryptoService.base45(new Base45Request("ENCODE", atCap)).result();
+        assertThat(encoded).hasSize(3 * (8192 / 2));
+
+        // The cap bounds content characters, so a decode round-trip must stay inside it: the first 8190
+        // encoded characters (the largest multiple of 3 below the cap) decode back to 5460 ASCII bytes.
+        assertThat(cryptoService.base45(new Base45Request("DECODE", encoded.substring(0, 8190))).result())
+                .isEqualTo("a".repeat(5460));
+
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("ENCODE", "a".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "0".repeat(8193))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must be at most 8192 characters");
+        // The cap is on content characters, not on the encoded result: 4096 astral code points are 8192
+        // characters but 16,384 UTF-8 bytes, so the encoded payload is 3 * 8192 = 24,576 characters.
+        String emoji = "\ud83d\ude80".repeat(4096);
+        assertThat(emoji).hasSize(8192);
+        assertThat(cryptoService.base45(new Base45Request("ENCODE", emoji)).result())
+                .hasSize(3 * (8192 * 2 / 2));
+    }
+
+    @Test
+    @DisplayName("base45 - should reject off-alphabet, bad length, out-of-range groups and non-UTF-8")
+    void base45ShouldRejectInvalidAlphabetAndLengthAndUtf8() {
+        // Lowercase letters are outside the case-sensitive RFC 9285 alphabet.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "abc")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content contains a character outside the RFC 9285 Base45 alphabet: a");
+        // ';' sits next to ':' in ASCII but is not in the alphabet, and a non-ASCII character is rejected too.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "00;")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content contains a character outside the RFC 9285 Base45 alphabet: ;");
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "00\u00e9")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content contains a character outside the RFC 9285 Base45 alphabet: ");
+
+        // 3k+1 characters cannot be produced by the encoder.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "0000")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content is not a valid RFC 9285 Base45 length: ");
+
+        // ":::" folds to 44 + 45*44 + 2025*44 = 91,124, above the 0xFFFF a 3-character group can represent.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", ":::")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Base45 group is out of range: :::");
+
+        // "::" folds to 44 + 45*44 = 2,024, above the 0xFF a 2-character tail can represent.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "::")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Base45 final group is out of range: ::");
+
+        // "F5" is the encoding of the single byte 0xF0, which is not well-formed UTF-8.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("DECODE", "F5")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content decodes to bytes that are not valid UTF-8: ");
+
+        // Direct-caller guards: blank action, blank content, unknown action.
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("  ", "Hello!!")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("action must not be blank");
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("ENCODE", "   ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("content must not be blank");
+        assertThatThrownBy(() -> cryptoService.base45(new Base45Request("ROT13", "Hello!!")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("action must be ENCODE or DECODE, got: ROT13");
+
+        // Determinism: the codec is a pure function of (action, content).
+        String encoded = cryptoService.base45(new Base45Request("ENCODE", "determinism \u2603")).result();
+        for (int i = 0; i < 5; i++) {
+            assertThat(cryptoService.base45(new Base45Request("ENCODE", "determinism \u2603")).result())
+                    .isEqualTo(encoded);
+            assertThat(cryptoService.base45(new Base45Request("DECODE", encoded)).result())
+                    .isEqualTo("determinism \u2603");
+        }
     }
 }

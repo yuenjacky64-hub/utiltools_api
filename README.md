@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1576%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1585%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1576 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1585 unit and integration tests)
 
 ---
 
@@ -159,6 +159,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base58` | Encode or decode Bitcoin-alphabet Base58 strings (leading-zero preserving) |
 | `POST` | `/api/v1/utils/crypto/base85` | Encode or decode RFC 1924 Base85 strings (4-byte big-endian groups, `ceil(5n/4)` characters, 8192-character cap) |
+| `POST` | `/api/v1/utils/crypto/base45` | Encode or decode RFC 9285 Base45 strings (3 characters per byte pair, least-significant digit first, 2 characters for a final single byte, 8192-character cap) |
 | `POST` | `/api/v1/utils/crypto/hex` | Encode UTF-8 text to uppercase RFC 4648 hex or decode strict hex back to UTF-8 (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/checksum` | Compute a fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksum over UTF-8 content (algorithm case-insensitive), returning eight uppercase zero-padded hex digits plus the unsigned 32-bit decimal value (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/url` | Percent-encode or decode a URL component, path segment list or form value (`COMPONENT`, `PATH`, `FORM`); content capped at 8192 characters |
@@ -949,6 +950,58 @@ curl -X POST http://localhost:8080/api/v1/utils/crypto/base85 \
 }
 ```
 
+#### D3. Base45 (RFC 9285) Encode / Decode
+`POST /api/v1/utils/crypto/base45` is the RFC 9285 alphabet
+(`0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:`, 45 characters, index `0` = `'0'` … index `36` = `' '` … index
+`44` = `':'`) applied to UTF-8 bytes in **2-byte big-endian groups**, written **least-significant digit first**.
+
+- **Encoding** emits three characters per full 2-byte group (`c + 45*b + 45*45*a` for the 16-bit value
+  `a*256 + b`) and two characters for a final single byte, so the output is `3 * (n / 2) + 2 * (n % 2)`
+  characters — `"Hello!!"` → `%69 VD92EX0`, `"base-45"` → `UJCLQE7W581`, `"ietf!"` → `QED8WEX0`.
+- **Decoding** folds each 3-character group back to 2 bytes and a final 2-character group to 1 byte. Text of an
+  impossible length (`3k+1` characters), a 3-character group above `0xFFFF`, a 2-character tail above `0xFF`,
+  characters outside the alphabet (**lowercase included** — the alphabet is case-sensitive and `' '` is a legal
+  digit, so content is never trimmed) and decoded byte sequences that are not well-formed UTF-8 are rejected
+  with `400 BAD_REQUEST`.
+
+`content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`) and re-checked by the
+service guard (`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. As with Base58 and Base85, an
+unpaired UTF-16 surrogate is substituted with `?` by the UTF-8 conversion (the round-trip guarantee covers valid
+UTF-8 text). The cap is on `content` in *characters* while the codec works on *bytes*, so there is **no separate
+cap on the encoded result**: 8192 characters of 4-byte UTF-8 text is 32,768 bytes and encodes to 49,152
+characters.
+
+```bash
+# Encode
+curl -X POST http://localhost:8080/api/v1/utils/crypto/base45 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "action": "ENCODE",
+    "content": "Hello!!"
+  }'
+
+# Decode
+curl -X POST http://localhost:8080/api/v1/utils/crypto/base45 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "action": "DECODE",
+    "content": "%69 VD92EX0"
+  }'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "Base45 operation completed successfully",
+  "data": {
+    "action": "ENCODE",
+    "result": "%69 VD92EX0"
+  },
+  "timestamp": "2026-12-09T05:10:00.000000000Z"
+}
+```
+
 #### E. UUID Generator
 Query parameters:
 - `count` (optional, default `1`, max `100`)
@@ -1124,7 +1177,7 @@ same `ApiResponse` envelope, same validation, same replay guarantees, no client-
 `content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`, checked before the
 request is journalled, so an oversized call records no audit entry) and re-checked by the service guard
 (`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. The same cap applies to
-`/api/v1/utils/crypto/base64`, `/base32`, `/base58`, `/hex` and `/url/parse`, so every crypto codec shares one
+`/api/v1/utils/crypto/base64`, `/base32`, `/base58`, `/base45`, `/hex` and `/url/parse`, so every crypto codec shares one
 documented posture. The bound matters most here because percent-encoding expands every UTF-8 byte to as much
 as three characters (`%XX`).
 
@@ -2378,10 +2431,10 @@ curl -X POST http://localhost:8080/api/v1/utils/json/summary \
 
 ## 🧾 Operation Journal & Replay Verification
 
-All fifty-three journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All fifty-four journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
-`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/base85`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v3`, `crypto/uuid/v5`, `json/format`,
+`crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/base85`, `crypto/base45`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/uuid`, `crypto/uuid/v3`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
@@ -4944,8 +4997,8 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 
 - **`DateTimeServiceTest`**: Epoch parsing, timezone shifts, duration math, DST-aware shift arithmetic (month-end clamping, spring-forward, fall-back), boundary checks.
 - **`DateTimeControllerTest`**: Full HTTP endpoint testing with MockMvc, including shift validation and error envelopes.
-- **`CryptoServiceTest`**: Standard hashing vectors, HMAC calculations, Base64 encode/decode, Base58 known vector (`"Hello World!"` ⇄ `2NEpo7TZRRrLZSi2U`), leading-zero/NUL preservation, RFC 1924 Base85 known vector (`"Hello"` ⇄ `NM&qnZv`), the `"foo"` ⇄ `W^Zo` partial-final-group vector, 1/2/3-byte partial-group and 4-byte round-trips, off-alphabet and non-UTF-8 Base85 rejection and the 8192-character guard, Unicode round-trip, invalid-alphabet and non-UTF-8 rejection, URL percent-encoding across `COMPONENT`/`PATH`/`FORM` (round-trip, mode-specific `+`, malformed escape and undecodable UTF-8 rejection), UUID v4 generation, UUIDv7 fixed-clock vector, UUIDv8 fixed-clock vector and counter-modulo-65536 masking, fixed-clock UUIDv1 and UUIDv6 vectors, `version=V1|V4|V6|V7|V8` parsing, clock-regression monotonicity, UUID inspection with the UUIDv1 (`f81d4fae-7dec-11d0-a765-00a0c91e6bf6` → `854991792216`) and UUIDv6 (`1EC9414C-232A-6B00-B3C8-9F6BDECED846` → `1645557742000`) Gregorian vectors, `floorDiv` flooring for pre-epoch identifiers, and `null` timestamps for every other version including v4 and v8, and 8-thread x 2000 duplicate-free V1/V6 concurrency invariants alongside 8-thread x 10000 duplicate-free V7/V8 concurrency invariants.
-- **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` / `CRYPTO_BASE85` journal/replay (`VERIFIED`), plus the Base85 route 200 envelope for `ENCODE`/`DECODE`, lowercase action normalisation and the 400 `VALIDATION_ERROR`/`BAD_REQUEST` rejections, including `version=V1|V4|V6|V7|V8` selection, compact UUIDv6, UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, the 400 unified envelope for an unknown `version`, and `uuid/inspect` with the UUIDv1 and UUIDv6 Gregorian-millisecond vectors plus the `null` timestamp for v4 and v8.
+- **`CryptoServiceTest`**: Standard hashing vectors, HMAC calculations, Base64 encode/decode, Base58 known vector (`"Hello World!"` ⇄ `2NEpo7TZRRrLZSi2U`), leading-zero/NUL preservation, RFC 1924 Base85 known vector (`"Hello"` ⇄ `NM&qnZv`), the `"foo"` ⇄ `W^Zo` partial-final-group vector, RFC 9285 Base45 known vectors (`"Hello!!"` ⇄ `%69 VD92EX0`, `"base-45"` ⇄ `UJCLQE7W581`, `"ietf!"` ⇄ `QED8WEX0`) with their full/partial-group and Unicode round-trips, 1/2/3-byte partial-group and 4-byte round-trips, off-alphabet and non-UTF-8 Base85 rejection and the 8192-character guard, Unicode round-trip, invalid-alphabet and non-UTF-8 rejection, URL percent-encoding across `COMPONENT`/`PATH`/`FORM` (round-trip, mode-specific `+`, malformed escape and undecodable UTF-8 rejection), UUID v4 generation, UUIDv7 fixed-clock vector, UUIDv8 fixed-clock vector and counter-modulo-65536 masking, fixed-clock UUIDv1 and UUIDv6 vectors, `version=V1|V4|V6|V7|V8` parsing, clock-regression monotonicity, UUID inspection with the UUIDv1 (`f81d4fae-7dec-11d0-a765-00a0c91e6bf6` → `854991792216`) and UUIDv6 (`1EC9414C-232A-6B00-B3C8-9F6BDECED846` → `1645557742000`) Gregorian vectors, `floorDiv` flooring for pre-epoch identifiers, and `null` timestamps for every other version including v4 and v8, and 8-thread x 2000 duplicate-free V1/V6 concurrency invariants alongside 8-thread x 10000 duplicate-free V7/V8 concurrency invariants.
+- **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` / `CRYPTO_BASE85` journal/replay (`VERIFIED`), plus the Base85 route 200 envelope for `ENCODE`/`DECODE`, lowercase action normalisation and the 400 `VALIDATION_ERROR`/`BAD_REQUEST` rejections, the RFC 9285 Base45 route (`%69 VD92EX0` ⇄ `"Hello!!"`) with its blank/oversized/bad-action `VALIDATION_ERROR`, malformed-Base45 and non-UTF-8 `BAD_REQUEST` rejections and `CRYPTO_BASE45` journal/replay (`VERIFIED`), including `version=V1|V4|V6|V7|V8` selection, compact UUIDv6, UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, the 400 unified envelope for an unknown `version`, and `uuid/inspect` with the UUIDv1 and UUIDv6 Gregorian-millisecond vectors plus the `null` timestamp for v4 and v8.
 - **`JsonServiceTest`**: Formatting, minification, Jackson parsing error positions, JSONPath queries, six-op patch success, rollback to byte-identical original, missing paths, malformed pointers, `-` append, dry runs, input-not-mutated.
 - **`JsonControllerTest`**: JSON endpoints MockMvc test suite, including the 200 patch envelope, the 422 `PATCH_ROLLBACK` audit payload, empty-`operations` validation rejection, and the stale-fallback envelopes: an opt-in request served from the cache with `staleFallback`/`cachedAt`/`cacheAgeMillis` on an `OPEN` breaker, plus the unchanged `503` `CIRCUIT_OPEN` envelope for a miss, a different `jsonPath` and a non-opt-in caller.
 - **`TextServiceTest`**: Every operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`, including code-point reversal of multi-byte emoji/char-4 characters), sentence-case idempotence and `[.!?]`-run boundaries, diacritic slugging over NFD, emoji/surrogate-pair and multiline statistics, blank-text constraint violations, unknown-operation rejection, and `changed`/`length` measured in code points; plus replace coverage: `$n` group expansion, literal metacharacters, `all=false` first-match-only, case-insensitive matching, no-match results, invalid-regex rejection, code-point `length`, every request constraint bound, and the 1000000-character result bound; plus `text/wrap` coverage: greedy wrapping at a code-point width, whitespace-run collapsing to a single space, `breakLongWords=false` keeping an overlong word intact on its own line, `breakLongWords=true` chunking an overlong word at `maxLineLength` while never splitting an astral pair, `longestLineLength`/`lineCount`/`changed`/`length` accounting, and the oversized-result rejection; plus `text/lines` coverage: every operation (`TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`), CRLF/CR input normalisation, trailing-empty-line handling, case-insensitive deduplication and folding-aware stable sorting (both with `caseSensitive=false` and `true`), the `inputLineCount`/`outputLineCount`/`removedEmptyLines`/`removedDuplicates`/`changed`/code-point-`length` accounting, every bean constraint on the request and the oversized-result rejection.

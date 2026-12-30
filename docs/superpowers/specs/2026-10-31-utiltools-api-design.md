@@ -40,6 +40,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/crypto/base32` → `Base32Response`, journal `CRYPTO_BASE32`.
    - `POST /api/v1/utils/crypto/base58` → `Base58Response`, journal `CRYPTO_BASE58`.
    - `POST /api/v1/utils/crypto/base85` → `Base85Response`, journal `CRYPTO_BASE85` (RFC 1924 alphabet, 4-byte big-endian groups, `ceil(5n/4)` characters, decode pads the final group with `'u'` and rounds to the nearest `256^r` multiple).
+   - `POST /api/v1/utils/crypto/base45` → `Base45Response`, journal `CRYPTO_BASE45` (RFC 9285 alphabet `0-9A-Z $%*+-./:`, 2-byte big-endian groups written least-significant digit first, 3 characters per 2 bytes and 2 for a final single byte, pure and replayable).
    - `POST /api/v1/utils/crypto/hex` → `HexResponse`, journal `CRYPTO_HEX`.
    - `POST /api/v1/utils/crypto/checksum` → `ChecksumResponse`, journal `CRYPTO_CHECKSUM`.
    - `POST /api/v1/utils/crypto/url` → `UrlResponse`, journal `CRYPTO_URL`.
@@ -190,6 +191,8 @@ com.example.utiltools/
 │   ├── dto/
 │   │   ├── Base32Request.java
 │   │   ├── Base32Response.java
+│   │   ├── Base45Request.java
+│   │   ├── Base45Response.java
 │   │   ├── Base58Request.java
 │   │   ├── Base58Response.java
 │   │   ├── Base64Request.java
@@ -893,6 +896,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 110 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
 | 111 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
 | 112 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
+| 113 | `POST /api/v1/utils/crypto/base45` | `CryptoController.base45` | `@PostMapping("/base45")` | `Base45Request` | `Base45Response` | `CRYPTO_BASE45` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -947,6 +951,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_BASE32` | true | `POST /api/v1/utils/crypto/base32` |
 | `CRYPTO_BASE58` | true | `POST /api/v1/utils/crypto/base58` |
 | `CRYPTO_BASE85` | true | `POST /api/v1/utils/crypto/base85` |
+| `CRYPTO_BASE45` | true | `POST /api/v1/utils/crypto/base45` |
 | `CRYPTO_HEX` | true | `POST /api/v1/utils/crypto/hex` |
 | `CRYPTO_CHECKSUM` | true | `POST /api/v1/utils/crypto/checksum` |
 | `CRYPTO_URL` | true | `POST /api/v1/utils/crypto/url` |

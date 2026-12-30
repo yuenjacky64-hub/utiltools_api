@@ -9,6 +9,8 @@ import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
+import com.example.utiltools.crypto.dto.Base45Request;
+import com.example.utiltools.crypto.dto.Base45Response;
 import com.example.utiltools.crypto.dto.Base85Request;
 import com.example.utiltools.crypto.dto.Base85Response;
 import com.example.utiltools.crypto.dto.Base64Request;
@@ -264,6 +266,10 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         return record(OperationType.CRYPTO_BASE85, request, () -> cryptoService.base85(request));
     }
 
+    public Base45Response base45(Base45Request request) {
+        return record(OperationType.CRYPTO_BASE45, request, () -> cryptoService.base45(request));
+    }
+
     public HexResponse hex(HexRequest request) {
         return record(OperationType.CRYPTO_HEX, request, () -> cryptoService.hex(request));
     }
@@ -510,6 +516,7 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             case CRYPTO_BASE32 -> cryptoService.base32((Base32Request) request);
             case CRYPTO_BASE58 -> cryptoService.base58((Base58Request) request);
             case CRYPTO_BASE85 -> cryptoService.base85((Base85Request) request);
+            case CRYPTO_BASE45 -> cryptoService.base45((Base45Request) request);
             case CRYPTO_HEX -> cryptoService.hex((HexRequest) request);
             case CRYPTO_CHECKSUM -> cryptoService.checksum((ChecksumRequest) request);
             case CRYPTO_URL -> cryptoService.url((UrlRequest) request);

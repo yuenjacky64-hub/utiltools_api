@@ -4,6 +4,8 @@ import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
+import com.example.utiltools.crypto.dto.Base45Request;
+import com.example.utiltools.crypto.dto.Base45Response;
 import com.example.utiltools.crypto.dto.Base85Request;
 import com.example.utiltools.crypto.dto.Base85Response;
 import com.example.utiltools.crypto.dto.Base64Request;
@@ -118,10 +120,17 @@ public class CryptoService {
     /** Alphabet index of {@link #BASE85_PAD_DIGIT}; part of the documented remainder arithmetic. */
     private static final int BASE85_PAD_VALUE = 56;
     private static final int BASE85_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
+    private static final char[] BASE45_ALPHABET =
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:".toCharArray(); // 45 chars, index 36 = ' ', 44 = ':'
+    private static final int BASE45_RADIX = 45;
+    private static final int BASE45_GROUP_BYTES = 2;
+    private static final int BASE45_GROUP_CHARS = 3;
+    private static final int BASE45_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int HEX_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int CHECKSUM_MAX_CONTENT_LENGTH = CRYPTO_MAX_CONTENT_LENGTH; // Javadoc {@value} + guard unchanged
     private static final int[] BASE58_INDEX = new int[128];
     private static final int[] BASE85_INDEX = new int[128];
+    private static final int[] BASE45_INDEX = new int[128];
 
     static {
         Arrays.fill(BASE58_INDEX, -1);
@@ -131,6 +140,11 @@ public class CryptoService {
         Arrays.fill(BASE85_INDEX, -1);
         for (int i = 0; i < BASE85_RADIX; i++) {
             BASE85_INDEX[BASE85_ALPHABET[i]] = i;
+        }
+        // No lowercase seeding: the RFC 9285 alphabet is case-sensitive, so lowercase letters stay -1.
+        Arrays.fill(BASE45_INDEX, -1);
+        for (int i = 0; i < BASE45_RADIX; i++) {
+            BASE45_INDEX[BASE45_ALPHABET[i]] = i;
         }
     }
 
@@ -1131,6 +1145,142 @@ public class CryptoService {
     private static void writeBase85Group(byte[] decoded, int offset, long value, int count) {
         for (int i = 0; i < count; i++) {
             decoded[offset + i] = (byte) (value >>> (8 * (BASE85_GROUP_BYTES - 1 - i)));
+        }
+    }
+
+    /**
+     * RFC 9285 Base45 codec over the 45-character alphabet
+     * {@code 0-9A-Z $%*+-./:} (index 36 = {@code ' '}, index 44 = {@code ':'}). {@code ENCODE} consumes the UTF-8
+     * bytes two at a time as a big-endian group and emits three digits per full group, <em>least-significant
+     * digit first</em> (the opposite of {@code base85}); a final single byte is emitted as two digits with the
+     * same least-significant-first order, so the output length is exactly
+     * {@code 3 * (n / 2) + 2 * (n % 2)} characters for {@code n} bytes and {@code ""} for empty input.
+     * {@code DECODE} folds 3 characters as {@code c0 + 45 * c1 + 2025 * c2} and 2 characters as
+     * {@code c0 + 45 * c1}.
+     *
+     * <p>Off-alphabet characters ({@code ch >= 128} included; the alphabet is case-sensitive, so lowercase
+     * letters are off-alphabet), a {@code len % 3 == 1} input, a 3-character group above {@code 0xFFFF} and a
+     * 2-character tail above {@code 0xFF} are rejected before use — the last two instead of silently
+     * truncating, so a group the encoder cannot produce is never accepted — and decoded bytes must be
+     * well-formed UTF-8 ({@link CharsetDecoder} with {@code CodingErrorAction.REPORT}, exactly as
+     * {@code decodeBase85}). Input is capped at {@value #BASE45_MAX_CONTENT_LENGTH} characters by this guard as
+     * well as by {@code @Size(max = 8192)} on the DTO, so a direct (non-HTTP) caller cannot push unbounded
+     * content into the encoder.
+     *
+     * <p>The cap is on {@code content} <em>characters</em>, not on the encoded result: 8192 characters of
+     * 4-byte UTF-8 text is 32,768 bytes and encodes to 49,152 Base45 characters, so there is no separate
+     * output cap. Documented limits, inherited from the base58 posture: the invariant
+     * {@code decode(encode(x)) == x} holds for valid UTF-8 text. Content whose UTF-16 form carries an unpaired
+     * surrogate is not rejected — {@link String#getBytes(java.nio.charset.Charset)} substitutes {@code '?'}
+     * (0x3F), so such input round-trips lossily. Unlike {@code base58}, an empty {@code content} is accepted at
+     * the service level because the codec's zero-length semantics ("" ⇄ "") must be reachable, while
+     * trim-based {@code @NotBlank} still rejects it over HTTP; content made only of NUL characters is likewise
+     * unreachable over HTTP but accepted here.
+     *
+     * <p>This method is a pure function of {@code (action, content)} — no clock, no randomness, no
+     * locale-sensitive formatting — which is precisely what makes a {@code CRYPTO_BASE45} journal entry
+     * replayable.
+     */
+    public Base45Response base45(Base45Request request) {
+        if (request == null || request.action() == null || request.action().isBlank()) {
+            throw new IllegalArgumentException("action must not be blank");
+        }
+        if (request.content() == null || (request.content().isBlank() && !request.content().isEmpty())) {
+            throw new IllegalArgumentException("content must not be blank");
+        }
+        if (request.content().length() > BASE45_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "content must be at most " + BASE45_MAX_CONTENT_LENGTH + " characters");
+        }
+        return switch (request.action().trim().toUpperCase(Locale.ROOT)) {
+            case "ENCODE" -> new Base45Response("ENCODE",
+                    encodeBase45(request.content().getBytes(StandardCharsets.UTF_8)));
+            case "DECODE" -> new Base45Response("DECODE", decodeBase45(request.content()));
+            default -> throw new IllegalArgumentException(
+                    "action must be ENCODE or DECODE, got: " + request.action());
+        };
+    }
+
+    /**
+     * RFC 9285 encoder: three least-significant-first base-45 digits per 2-byte big-endian group, and two
+     * digits for a final single byte, so the total is {@code 3 * (n / 2) + 2 * (n % 2)} characters.
+     */
+    private static String encodeBase45(byte[] bytes) {
+        StringBuilder encoded = new StringBuilder(
+                (bytes.length / BASE45_GROUP_BYTES) * BASE45_GROUP_CHARS
+                        + (bytes.length % BASE45_GROUP_BYTES) * 2);
+        int offset = 0;
+        while (offset + BASE45_GROUP_BYTES <= bytes.length) {
+            int value = ((bytes[offset] & 0xFF) << 8) | (bytes[offset + 1] & 0xFF);
+            encoded.append(BASE45_ALPHABET[value % BASE45_RADIX]);
+            value /= BASE45_RADIX;
+            encoded.append(BASE45_ALPHABET[value % BASE45_RADIX]);
+            encoded.append(BASE45_ALPHABET[value / BASE45_RADIX]);
+            offset += BASE45_GROUP_BYTES;
+        }
+        if (offset < bytes.length) {
+            int value = bytes[offset] & 0xFF;
+            encoded.append(BASE45_ALPHABET[value % BASE45_RADIX]);
+            encoded.append(BASE45_ALPHABET[value / BASE45_RADIX]);
+        }
+        return encoded.toString();
+    }
+
+    /**
+     * Strict RFC 9285 decoder: the alphabet is gated character by character first (no trimming, no case
+     * folding — the alphabet is case-sensitive and {@code ' '} is a legal digit), {@code len % 3 == 1} is
+     * rejected as unrepresentable, 3-character groups above {@code 0xFFFF} and a 2-character tail above
+     * {@code 0xFF} are rejected instead of truncated, and the accumulated bytes must be well-formed UTF-8.
+     */
+    private static String decodeBase45(String content) {
+        for (int i = 0; i < content.length(); i++) {
+            char ch = content.charAt(i);
+            if (ch >= 128 || BASE45_INDEX[ch] < 0) {
+                throw new IllegalArgumentException(
+                        "content contains a character outside the RFC 9285 Base45 alphabet: " + ch);
+            }
+        }
+        int length = content.length();
+        int tailChars = length % BASE45_GROUP_CHARS;
+        if (tailChars == 1) {
+            throw new IllegalArgumentException(
+                    "content is not a valid RFC 9285 Base45 length: a final group of 1 character cannot be "
+                            + "produced by the encoder, got: " + length + " characters");
+        }
+        byte[] decoded = new byte[(length / BASE45_GROUP_CHARS) * BASE45_GROUP_BYTES + (tailChars == 0 ? 0 : 1)];
+        int written = 0;
+        int offset = 0;
+        while (offset + BASE45_GROUP_CHARS <= length) {
+            int value = BASE45_INDEX[content.charAt(offset)]
+                    + BASE45_RADIX * BASE45_INDEX[content.charAt(offset + 1)]
+                    + BASE45_RADIX * BASE45_RADIX * BASE45_INDEX[content.charAt(offset + 2)];
+            if (value > 0xFFFF) {
+                throw new IllegalArgumentException(
+                        "Base45 group is out of range: "
+                                + content.substring(offset, offset + BASE45_GROUP_CHARS));
+            }
+            decoded[written++] = (byte) (value >>> 8);
+            decoded[written++] = (byte) value;
+            offset += BASE45_GROUP_CHARS;
+        }
+        if (tailChars == 2) {
+            int value = BASE45_INDEX[content.charAt(offset)]
+                    + BASE45_RADIX * BASE45_INDEX[content.charAt(offset + 1)];
+            if (value > 0xFF) {
+                throw new IllegalArgumentException(
+                        "Base45 final group is out of range: " + content.substring(offset, offset + 2));
+            }
+            decoded[written] = (byte) value;
+        }
+
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        try {
+            return decoder.decode(ByteBuffer.wrap(decoded)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(
+                    "content decodes to bytes that are not valid UTF-8: " + e.getMessage(), e);
         }
     }
 

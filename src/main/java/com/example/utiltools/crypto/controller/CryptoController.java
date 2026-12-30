@@ -8,6 +8,8 @@ import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base85Request;
 import com.example.utiltools.crypto.dto.Base85Response;
+import com.example.utiltools.crypto.dto.Base45Request;
+import com.example.utiltools.crypto.dto.Base45Response;
 import com.example.utiltools.crypto.dto.Base64Request;
 import com.example.utiltools.crypto.dto.Base64Response;
 import com.example.utiltools.crypto.dto.ChecksumRequest;
@@ -119,6 +121,19 @@ public class CryptoController {
     public ApiResponse<Base85Response> base85(@Valid @RequestBody Base85Request request) {
         Base85Response result = auditedOperations.base85(request);
         return ApiResponse.success(result, "Base85 operation completed successfully");
+    }
+
+    @PostMapping("/base45")
+    @Operation(summary = "Encode or decode RFC 9285 Base45 strings",
+            description = "Deterministic RFC 9285 Base45 over UTF-8 bytes (alphabet "
+                    + "0-9A-Z $%*+-./:); encoding emits three characters per byte pair, "
+                    + "least-significant digit first, and two characters for a final single byte, "
+                    + "decoding rejects a length of 3k+1 characters, out-of-range groups, characters "
+                    + "outside the alphabet (lowercase included) and byte sequences that are not valid "
+                    + "UTF-8 with 400 BAD_REQUEST. Content is capped at 8192 characters.")
+    public ApiResponse<Base45Response> base45(@Valid @RequestBody Base45Request request) {
+        Base45Response result = auditedOperations.base45(request);
+        return ApiResponse.success(result, "Base45 operation completed successfully");
     }
 
     @PostMapping("/hex")
