@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1638%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1660%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1638 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1660 unit and integration tests)
 
 ---
 
@@ -216,6 +216,8 @@ utiltools_api/
 | `GET` | `/api/v1/utils/jobs` | List job snapshots newest first; optional `status` filter and `limit` (default `20`, clamped to `1..100`) |
 | `GET` | `/api/v1/utils/jobs/redrives` | Read-only operator view of the accepted redrive history, newest first; optional `limit` (default `20`, clamped to `1..100`). Each bounded record carries only `jobId`, `previousAttempt`, `newAttempt`, `previousMaxAttempts`, `newMaxAttempts`, `redrives` and `redrivenAt` - no item payloads, no secrets, no request bodies |
 | `GET` | `/api/v1/utils/jobs/quarantine-status` | Read-only operator view of the batch-hash failover budget: the configured `utiltools.jobs.max-auto-failovers`, whether automatic lease-expiry failover is enabled, the count of non-terminal jobs whose budget is spent, and the `FAILED` (`EXECUTION_LEASE_EXPIRED`) / `QUEUED` / retained counts; never submits, retries, cancels, evicts or reaps |
+| `POST` | `/api/v1/utils/jobs/{jobId}/force-cancel` | Operator-fenced finalization of a job stuck in `CANCELLING` behind a live, renewed lease (`200` with the `CANCELLED` snapshot — the job is terminal on return, hence `200` not `202`), body `{"expectedAttempt": n, "reason": "..."}`; only a job that is `CANCELLING` at exactly `expectedAttempt` is finalized, through the same single-winner worker/reaper/drain writer, so the winner clears lease, `results` and `checkpoint`, records the `CANCELLED` attempt, closes the pending attempt's `BATCH_HASH` journal entry once and releases the per-client quota, the reserved capacity unit and the running slot exactly once, then appends one record to the force-cancel log; an already `CANCELLED` job at the same attempt answers `200` idempotently with no second record and no second release; `400` `VALIDATION_ERROR` for a missing/non-positive `expectedAttempt` or a missing, blank, over-200-character or control-bearing `reason`, `404` `JOB_NOT_FOUND` for an unknown or evicted id, `409` `JOB_CANCELLATION_CONFLICT` for a stale `expectedAttempt` or a `QUEUED`/`RUNNING`/`COMPLETED`/`FAILED` job, and every refusal leaves the snapshot, counters, audit journal and force-cancel log unchanged |
+| `GET` | `/api/v1/utils/jobs/force-cancels` | Read-only operator view of the winning force-cancels, newest first; optional `limit` (default `20`, clamped to `1..100`). The bounded log keeps the newest 100 records in memory and dies with the process; each record carries only `jobId`, `attempt`, `previousStatus`, `status`, `redrives`, `autoFailovers`, `reason` and `forcedAt` - no items, results, idempotency keys, algorithm, secret or client key; an empty log answers `200` with an empty list, the literal path is matched before `GET /api/v1/utils/jobs/{jobId}`, and the read mutates nothing |
 | `GET` | `/api/v1/utils/audit/entries` | List journal entries (newest first) with optional `limit`, `state` & `operation` filters |
 | `GET` | `/api/v1/utils/audit/entries/{id}` | Fetch a single journal entry (redacted request/result) |
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay` | Replay a deterministic SUCCEEDED entry and verify the outcome |
@@ -3843,6 +3845,23 @@ a `QUEUED`, `CANCELLING`, `COMPLETED` or `CANCELLED` job is `409 JOB_RETRY_CONFL
 cannot buy its generation more time. A lease that is never renewed still lapses on schedule,
 `reapExpiredExecutions` marks the job `FAILED` exactly as before, and the retry path then starts
 `attempt + 1`.
+
+A job that `DELETE` moved `RUNNING` → `CANCELLING` keeps its per-client quota charge, its global reserved
+capacity unit and its per-client running slot until a worker reaches a checkpoint, the reaper fails it or the
+shutdown drain settles it - so a worker wedged in a stalled hash behind a live, renewed lease holds a client's
+ceilings indefinitely. `POST` `/api/v1/utils/jobs/{jobId}/force-cancel` is the operator's immediate exit: read
+the job's current `attempt` from `GET /api/v1/utils/jobs/{jobId}` and submit it as `expectedAttempt` together
+with a short printable `reason`. The route reuses the *same* single-winner `CANCELLING` → `CANCELLED` writer as
+the worker checkpoint, the lease reaper and the shutdown drain, so exactly one of them can win and only the
+winner clears the lease, `results` and `checkpoint`, records the `CANCELLED` attempt, closes the pending
+attempt's `BATCH_HASH` journal entry once and releases the quota, the reserved capacity unit and the running
+slot once. A stale `expectedAttempt`, or a job that is `QUEUED`, `RUNNING`, `COMPLETED` or `FAILED`, is
+`409 JOB_CANCELLATION_CONFLICT` and changes nothing; a repeat call against the `CANCELLED` job at the same
+attempt is an idempotent `200` that writes no second record and releases nothing twice. Each winning transition
+appends one payload-free record (`jobId`, `attempt`, `previousStatus`, `status`, `redrives`, `autoFailovers`,
+`reason`, `forcedAt`) to a bounded in-memory log of the newest 100, readable newest-first through
+`GET` `/api/v1/utils/jobs/force-cancels` (`limit` clamped to `1..100`, default `20`, empty list when nothing has
+been force-cancelled) - so an operator can see which force-cancels actually won.
 
 Ineligible retries are rejected **without mutating state**: an unknown or already-evicted `jobId` is
 `404 JOB_NOT_FOUND`; a `QUEUED`, `RUNNING`, `CANCELLING`, `COMPLETED` or `CANCELLED` job is

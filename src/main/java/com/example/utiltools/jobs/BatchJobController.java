@@ -140,6 +140,69 @@ public class BatchJobController {
         return ApiResponse.success(jobService.redriveLog(limit), "Job redrives retrieved");
     }
 
+    @GetMapping("/force-cancels")
+    @Operation(summary = "List winning operator force-cancels",
+            description = "Read-only operator view of the bounded, in-memory force-cancel log: winning "
+                    + "POST /api/v1/utils/jobs/{jobId}/force-cancel transitions only, newest first, capped by "
+                    + "limit (clamped to 1..100, default 20). The log holds the newest 100 records - the oldest "
+                    + "is dropped first - and dies with the process. Every element is payload-free (jobId, "
+                    + "attempt, previousStatus, status, redrives, autoFailovers, reason, forcedAt): no hashed "
+                    + "content, digest list, dedup key, secret or client key is exposed. An empty log answers 200 "
+                    + "with an empty list (never 404). The literal path is matched before GET /{jobId}, so it is "
+                    + "never shadowed by a job id lookup, and the read mutates no job row, counter or log entry")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                    description = "Winning force-cancel records, newest first, at most the clamped limit")
+    })
+    public ApiResponse<List<JobForceCancelRecord>> forceCancels(
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ApiResponse.success(jobService.forceCancelLog(limit), "Job force-cancels retrieved");
+    }
+
+    @PostMapping("/{jobId}/force-cancel")
+    @Operation(summary = "Force-cancel a stuck CANCELLING batch hash job",
+            description = "Operator-fenced finalization for a job that DELETE /api/v1/utils/jobs/{jobId} moved "
+                    + "RUNNING -> CANCELLING and whose worker is wedged (a stalled hash behind a live, renewed "
+                    + "lease): until something terminalizes it, the job keeps its per-client quota charge, its "
+                    + "global reserved-capacity unit and its per-client running slot. The body carries "
+                    + "expectedAttempt (the attempt the operator observed, 1-based) and a reason of 1..200 "
+                    + "printable characters. The route reuses the same single-winner CANCELLING -> CANCELLED "
+                    + "writer as the worker checkpoint, the lease reaper and the shutdown drain, so only one of "
+                    + "them can ever win: the winner clears the lease, the digests and the checkpoint, records the "
+                    + "CANCELLED attempt, closes the pending attempt's BATCH_HASH journal entry once and releases "
+                    + "the per-client quota, the reserved capacity unit and the running slot exactly once, and "
+                    + "appends one payload-free record to GET /api/v1/utils/jobs/force-cancels. Only a job that is "
+                    + "CANCELLING at expectedAttempt is finalized and answers 200 with the CANCELLED snapshot (the "
+                    + "job is terminal on return, hence 200 rather than 202); an already CANCELLED job at the same "
+                    + "attempt answers 200 idempotently without a second record or a second release. 400 "
+                    + "VALIDATION_ERROR for an absent, null or non-positive expectedAttempt or an absent, blank, "
+                    + "oversized or control-bearing reason, 404 JOB_NOT_FOUND for an unknown or evicted id, and "
+                    + "409 JOB_CANCELLATION_CONFLICT for a stale expectedAttempt (checked first) or a QUEUED, "
+                    + "RUNNING, COMPLETED or FAILED job; every refusal leaves the snapshot, the counters, the "
+                    + "audit journal and the log byte-identical")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                    description = "CANCELLED with the finalized job snapshot; the transition released the "
+                            + "quota, the reserved capacity unit and the running slot exactly once and appended "
+                            + "one force-cancel record (an already CANCELLED job at the same attempt answers 200 "
+                            + "with no record and no release)"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                    description = "VALIDATION_ERROR - expectedAttempt is missing, null or below 1, or reason is "
+                            + "missing, blank, longer than 200 characters or contains a control character"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                    description = "JOB_NOT_FOUND - unknown or already evicted job id"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                    description = "JOB_CANCELLATION_CONFLICT - stale expectedAttempt or a QUEUED, RUNNING, "
+                            + "COMPLETED or FAILED job; nothing is mutated and nothing is logged")
+    })
+    public ResponseEntity<ApiResponse<BatchHashJobResponse>> forceCancel(@PathVariable String jobId,
+            @Valid @RequestBody JobForceCancelRequest request) {
+        // 200, not 202: the job is terminal on return - the shared writer has already written CANCELLED.
+        return ResponseEntity.ok(ApiResponse.success(
+                jobService.forceCancel(jobId, request.expectedAttempt(), request.reason()),
+                "Job force-cancelled"));
+    }
+
     @DeleteMapping("/{jobId}")
     @Operation(summary = "Cancel a batch hash job",
             description = "Cancellation is cooperative. A QUEUED job is withdrawn immediately (QUEUED -> CANCELLED); "

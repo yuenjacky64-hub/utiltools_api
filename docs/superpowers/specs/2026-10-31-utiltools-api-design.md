@@ -97,6 +97,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/jobs/{jobId}/retry-failed` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/heartbeat` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/redrive` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - `GET /api/v1/utils/jobs/force-cancels` → `List<JobForceCancelRecord>`, no journalled operation.
+   - `POST /api/v1/utils/jobs/{jobId}/force-cancel` → `BatchHashJobResponse`, no journalled operation.
    - Execution share is bounded as well as admission order: `utiltools.jobs.max-running-jobs-per-client`
      (default `0`, disabled; accepts `0` or `1..utiltools.jobs.max-active-jobs-per-client`) caps how many
      worker lanes one client may occupy in the `RUNNING` state, while `utiltools.jobs.max-redrives` bounds
@@ -357,6 +359,8 @@ com.example.utiltools/
 │   ├── IdempotencyConflictException.java
 │   ├── JobAttempt.java
 │   ├── JobCancellationConflictException.java
+│   ├── JobForceCancelRecord.java
+│   ├── JobForceCancelRequest.java
 │   ├── JobNotFoundException.java
 │   ├── JobQueueFullException.java
 │   ├── JobQuotaExceededException.java
@@ -939,6 +943,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 118 | `POST /api/v1/utils/contact/dispatch/clients` | `ContactDispatchGateController.suspendClient` | `@PostMapping("/clients")` | `ContactClientDispatchSuspendRequest` | `ContactClientDispatchGateResponse` | `—` |
 | 119 | `GET /api/v1/utils/contact/dispatch/clients` | `ContactDispatchGateController.clientGates` | `@GetMapping("/clients")` | `—` | `List<ContactClientDispatchGateResponse>` | `—` |
 | 120 | `POST /api/v1/utils/contact/dispatch/clients/{suspensionId}/resume` | `ContactDispatchGateController.resumeClient` | `@PostMapping("/clients/{suspensionId}/resume")` | `—` | `ContactClientDispatchGateResponse` | `—` |
+| 121 | `GET /api/v1/utils/jobs/force-cancels` | `BatchJobController.forceCancels` | `@GetMapping("/force-cancels")` | `—` | `List<JobForceCancelRecord>` | `—` |
+| 122 | `POST /api/v1/utils/jobs/{jobId}/force-cancel` | `BatchJobController.forceCancel` | `@PostMapping("/{jobId}/force-cancel")` | `JobForceCancelRequest` | `BatchHashJobResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
