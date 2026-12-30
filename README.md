@@ -3920,6 +3920,7 @@ utiltools.jobs.retention-seconds=300
 utiltools.jobs.cleanup-interval-ms=60000
 utiltools.jobs.max-attempts=3
 utiltools.jobs.max-active-jobs-per-client=20
+utiltools.jobs.max-running-jobs-per-client=0
 utiltools.jobs.default-deadline-seconds=0
 utiltools.jobs.max-retained-jobs=1000
 utiltools.jobs.max-auto-failovers=0
@@ -3934,6 +3935,7 @@ utiltools.jobs.max-auto-failovers=0
 | `utiltools.jobs.max-attempts` | `3` | Ceiling on execution attempts per job, where the first submission is attempt `1`; a `FAILED` job at this count answers `409 JOB_RETRY_CONFLICT`. Values below `1` are clamped to `1`. Global — it is not settable per request |
 | `utiltools.jobs.default-deadline-seconds` | `0` | Server default total-life bound (seconds) applied when a request omits `deadlineSeconds`; it covers **queue wait plus execution** and, once `deadlineAt` passes, moves the job to `FAILED` with `JOB_DEADLINE_EXCEEDED` while keeping the checkpoint prefix for a retry. `0` disables the default, so a deploy that never sets it behaves exactly as before. Anything outside `0..3600` fails startup |
 | `utiltools.jobs.max-active-jobs-per-client` | `20` | Ceiling on one client's concurrent **non-terminal** jobs (`QUEUED`, `RUNNING` or `CANCELLING`), keyed by the same identity the rate limiter resolves (see [I](#i-rate-limiting-interaction-explicit-decision)); one more submission answers `429 JOB_QUOTA_EXCEEDED` with `limit` and `activeJobs` in `details`. A slot is released as each job reaches `COMPLETED`, `FAILED` or `CANCELLED` — a `DELETE` on a `RUNNING` job records the cancellation without releasing the slot, which is released once by the terminal `CANCELLED` write. Values below `1` fail startup. Set it at or above `worker-count + queue-capacity` to restore pre-quota (unbounded per client) admission |
+| `utiltools.jobs.max-running-jobs-per-client` | `0` | Ceiling on one client's concurrent **executing** attempts — the number of worker lanes a single caller may occupy. `0` disables the ceiling, so the dispatcher fills every worker from the round-robin lanes exactly as before. Accepts `0` or `1..max-active-jobs-per-client`; a negative value or one above `max-active-jobs-per-client` fails startup naming this property. A slot is acquired only when an attempt is actually handed to a worker and released exactly once when that attempt reaches `COMPLETED`, `FAILED` or `CANCELLED`; `QUEUED` attempts, requeued attempts awaiting retry, retry-failed, redrive or automatic failover, and a `RUNNING -> CANCELLING` transition hold or release nothing |
 | `utiltools.jobs.max-retained-jobs` | `1000` | Hard cap on retained **terminal** rows (`COMPLETED`, `FAILED`, `CANCELLED`) in the in-memory registry, enforced together with `retention-seconds`: once the cap is exceeded the oldest terminal job by `completedAt` is unregistered (with its idempotency key) so a fast submit/complete churn cannot grow the registry without bound. `QUEUED`, `RUNNING` and `CANCELLING` rows are never evicted, so the registry stays at or below `max-retained-jobs + worker-count + queue-capacity` rows. Values below `1` fail startup |
 
 | `utiltools.jobs.max-auto-failovers` | `0` | Bounded automatic recovery from a lapsed execution lease: `0` keeps today's behaviour (a reaped `RUNNING` job ends `FAILED` / `EXECUTION_LEASE_EXPIRED` and needs `POST …/retry`), `N` lets the reaper redrive such a job as `attempt + 1` from its checkpoint at most `N` times per job. Negative values fail startup. Global - it is not settable per request |
@@ -3973,6 +3975,26 @@ order, admitting one queued attempt at a time to the bounded executor
 - **Global bounds unchanged.** The dispatcher admits nothing while `running + in-flight
   lanes == worker-count + queue-capacity`; nothing is pre-admitted, and the executor's
   `AbortPolicy` remains only a backstop — the capacity check itself is what rejects.
+- **Execution fairness (per-client running ceiling).** Round-robin bounds admission *order*,
+  and `utiltools.jobs.max-running-jobs-per-client` bounds the *execution share* that order
+  buys: with a positive cap, the number of attempts a client owns in the `RUNNING` state
+  never exceeds the cap, so one caller with long batches can no longer occupy every worker
+  while other callers' queued work waits. The invariant, stated exactly: while the cap is
+  positive, a client whose counted `RUNNING` attempts have reached the cap is never handed
+  another attempt; its lane stays **parked** in order — nothing is dropped, reordered or
+  marked served — and the dispatcher keeps filling free workers from the other eligible
+  clients; when every still-queued client is capped the dispatcher blocks on the release
+  notification rather than spinning, and the next terminal transition wakes it. A running
+  slot is acquired only at the actual hand-off to a worker and released exactly once on
+  every terminal path (worker completion or failure, cooperative cancellation, deadline
+  expiry, execution-lease expiry, automatic failover, drain sweep, and a rejected executor
+  hand-off, which also restores the lane entry), and a worker fenced by generation never
+  releases a newer attempt's slot. `QUEUED` work — including attempts requeued by retry,
+  retry-failed, redrive or automatic failover — holds no running slot until the dispatcher
+  admits it, and a quota or queue-full refusal leaves the running count, quota count and
+  capacity reservation untouched. With the default `0` the accounting short-circuits: one
+  client may still use every worker, and capacity, quota, lease, deadline, retry, redrive,
+  cancellation and drain behaviour are unchanged.
 
 Queue-full rollback is unchanged in shape: a submission that cannot hold a slot throws
 `JobQueueFullException` (`429 JOB_QUEUE_FULL`), and the rejection is one atomic no-op to

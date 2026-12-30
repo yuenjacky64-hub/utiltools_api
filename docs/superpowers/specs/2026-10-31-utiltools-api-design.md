@@ -97,6 +97,10 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/jobs/{jobId}/retry-failed` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/heartbeat` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/redrive` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - Execution share is bounded as well as admission order: `utiltools.jobs.max-running-jobs-per-client`
+     (default `0`, disabled; accepts `0` or `1..utiltools.jobs.max-active-jobs-per-client`) caps how many
+     worker lanes one client may occupy in the `RUNNING` state, while `utiltools.jobs.max-redrives` bounds
+     the operator redrive budget described in §4.4.
 
 6. **Audit Journal (`/api/v1/utils/audit`)**:
    - Append-only journal of utility calls with verify, replay, reap and quarantine surfaces.
@@ -709,6 +713,21 @@ The worked examples below are illustrative; §4.3 is the normative, machine-chec
      ```json
      { "jobId": "0f1c…9a", "status": "RUNNING", "attempt": 1, "leaseExpiresAt": "2026-10-31T00:41:00Z" }
      ```
+
+**Execution fairness.** Round-robin admission bounds a client's *order* in the queue;
+`utiltools.jobs.max-running-jobs-per-client` bounds the *execution share* that order buys. The default `0`
+disables the ceiling, so the dispatcher fills every worker from the round-robin lanes exactly as before.
+With a positive cap, a client whose counted `RUNNING` attempts have reached the cap is never handed another
+attempt: its lane is parked in order — nothing is dropped, reordered or marked served — while free workers
+keep taking other eligible clients' work, and when every still-queued client is capped the dispatcher waits
+for a release notification instead of spinning. A running slot is acquired only at the hand-off of an
+attempt to a worker and released exactly once on every terminal path (worker completion or failure,
+cooperative cancellation, deadline expiry, execution-lease expiry, automatic failover, drain sweep, and a
+rejected executor hand-off, which also restores the lane entry); a worker fenced by generation never
+releases a newer attempt's slot. `QUEUED` work — including attempts requeued by retry, retry-failed, redrive
+or automatic failover — holds no running slot until the dispatcher admits it, and a quota or queue-full
+refusal leaves the running count, quota count and capacity reservation untouched. Non-default values outside
+`1..utiltools.jobs.max-active-jobs-per-client`, negative included, fail startup naming the property.
 
 #### Audit Journal Utility
 1. `GET /api/v1/utils/audit/entries`
