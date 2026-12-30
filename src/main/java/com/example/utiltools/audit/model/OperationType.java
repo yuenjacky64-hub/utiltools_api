@@ -28,6 +28,9 @@ public enum OperationType {
     CRYPTO_URL_PARSE(true),
     CRYPTO_IDN(true),
     CRYPTO_JWT_DECODE(true),
+    // A pure MAC check over the retained request (no clock, no randomness): replay re-verifies the
+    // stored token byte-identically instead of trusting the stored verdict.
+    CRYPTO_JWT_VERIFY(true),
     CRYPTO_UUID(false),
     // UUIDv3 is a pure function of the journalled namespace and name (MD5, no clock, no randomness),
     // so a stored entry replays byte-identically.

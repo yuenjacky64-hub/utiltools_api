@@ -24,6 +24,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtVerifyRequest;
+import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.RandomResponse;
@@ -200,6 +202,24 @@ public class CryptoController {
     public ApiResponse<JwtDecodeResponse> jwtDecode(@Valid @RequestBody JwtDecodeRequest request) {
         JwtDecodeResponse result = auditedOperations.jwtDecode(request);
         return ApiResponse.success(result, "JWT decoded successfully (signature not verified)");
+    }
+
+    @PostMapping("/jwt/verify")
+    @Operation(summary = "Verify an HS256/HS384/HS512 JWT signature in constant time",
+            description = "Strict RFC 7519/7515 compact-token parse with the same rules as /jwt/decode: exactly "
+                    + "three dot-separated unpadded base64url segments, strict UTF-8, JSON-object header and "
+                    + "payload, header.alg required. Only the JWS MAC is verified: header.alg must be HS256, "
+                    + "HS384 or HS512 (alg=none, RS*, ES*, PS* and unknown algorithms are 400 BAD_REQUEST), and "
+                    + "HmacSHA256/HmacSHA384/HmacSHA512 is computed over the exact ASCII header.payload signing "
+                    + "input with the UTF-8 secretKey, then compared with MessageDigest.isEqual. A well-formed "
+                    + "token whose signature is wrong or empty answers 200 with valid=false; malformed tokens "
+                    + "and disallowed algorithms are 400 BAD_REQUEST; blank or oversized token/secretKey are "
+                    + "400 VALIDATION_ERROR before any journal entry. Returns algorithm, type, header, payload, "
+                    + "valid and signatureBytes; the raw token, signature segment and secret are never echoed. "
+                    + "Journalled as CRYPTO_JWT_VERIFY with token and secretKey redacted.")
+    public ApiResponse<JwtVerifyResponse> jwtVerify(@Valid @RequestBody JwtVerifyRequest request) {
+        JwtVerifyResponse result = auditedOperations.jwtVerify(request);
+        return ApiResponse.success(result, "JWT signature verification complete");
     }
 
     @PostMapping("/totp")

@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtVerifyRequest;
+import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.RandomResponse;
@@ -2097,6 +2099,112 @@ public class CryptoService {
                 !signatureSegment.isEmpty(),
                 signatureBytes.length,
                 false);
+    }
+
+    /**
+     * Verifies the JWS signature of a compact HMAC-signed JWT in constant time.
+     *
+     * <p>The token is parsed with exactly the rules of {@link #jwtDecode(JwtDecodeRequest)}: three
+     * dot-separated unpadded base64url segments, strict UTF-8, JSON-object header and payload, a
+     * non-blank string {@code header.alg} and a string {@code header.typ} when present. Only the JWS
+     * MAC is checked: the algorithm is read from the header and must be one of {@code HS256},
+     * {@code HS384}, {@code HS512} — never a caller-supplied value, so there is no algorithm-confusion
+     * or {@code alg=none} path. The MAC is computed over the exact ASCII bytes of
+     * {@code headerSegment + "." + payloadSegment} with the UTF-8 secret and compared with
+     * {@link MessageDigest#isEqual(byte[], byte[])}; a well-formed token whose signature is wrong or
+     * empty answers {@code valid=false} instead of an error. Neither the token, the signature segment
+     * nor the secret is echoed in the response.
+     */
+    public JwtVerifyResponse jwtVerify(JwtVerifyRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        String token = request.token();
+        if (token == null || token.isBlank()) {
+            throw new IllegalArgumentException("token is required");
+        }
+        if (token.length() > JWT_MAX_TOKEN_LENGTH) {
+            throw new IllegalArgumentException(
+                    "token must not exceed " + JWT_MAX_TOKEN_LENGTH + " characters");
+        }
+        String secretKey = request.secretKey();
+        if (secretKey == null || secretKey.isBlank()) {
+            throw new IllegalArgumentException("secretKey is required");
+        }
+        if (secretKey.length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "secretKey must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
+        String[] segments = token.split(JWT_SEGMENT_SEPARATOR_REGEX, -1);
+        if (segments.length != JWT_SEGMENT_COUNT) {
+            throw new IllegalArgumentException("JWT must have exactly three dot-separated segments");
+        }
+        String headerSegment = segments[0];
+        String payloadSegment = segments[1];
+        String signatureSegment = segments[2];
+        if (headerSegment.isEmpty()) {
+            throw new IllegalArgumentException("JWT header segment must not be empty");
+        }
+        if (payloadSegment.isEmpty()) {
+            throw new IllegalArgumentException("JWT payload segment must not be empty");
+        }
+        if (headerSegment.indexOf('=') >= 0) {
+            throw new IllegalArgumentException("JWT header segment must not be base64url padded");
+        }
+        if (payloadSegment.indexOf('=') >= 0) {
+            throw new IllegalArgumentException("JWT payload segment must not be base64url padded");
+        }
+        if (signatureSegment.indexOf('=') >= 0) {
+            throw new IllegalArgumentException("JWT signature segment must not be base64url padded");
+        }
+        byte[] headerBytes = decodeJwtSegment(headerSegment, "header");
+        byte[] payloadBytes = decodeJwtSegment(payloadSegment, "payload");
+        byte[] signatureBytes = signatureSegment.isEmpty()
+                ? new byte[0]
+                : decodeJwtSegment(signatureSegment, "signature");
+        String headerText = decodeJwtUtf8(headerBytes, "header");
+        String payloadText = decodeJwtUtf8(payloadBytes, "payload");
+        JsonNode header = parseJwtSegment(headerText, "header");
+        JsonNode payload = parseJwtSegment(payloadText, "payload");
+
+        JsonNode algorithmNode = header.get("alg");
+        if (algorithmNode == null || !algorithmNode.isTextual() || algorithmNode.asText().isBlank()) {
+            throw new IllegalArgumentException("JWT header.alg is required and must be a non-blank string");
+        }
+        JsonNode typeNode = header.get("typ");
+        if (typeNode != null && !typeNode.isTextual()) {
+            throw new IllegalArgumentException("JWT header.typ must be a string when present");
+        }
+        // The algorithm comes only from the header and is allowlisted before any Mac is constructed,
+        // so alg=none and every non-HMAC family are refused rather than silently downgraded.
+        String alg = algorithmNode.asText();
+        String hmacAlg = switch (alg) {
+            case "HS256" -> "HmacSHA256";
+            case "HS384" -> "HmacSHA384";
+            case "HS512" -> "HmacSHA512";
+            default -> throw new IllegalArgumentException(
+                    "Unsupported JWT algorithm: " + alg + ". Supported: HS256, HS384, HS512");
+        };
+        // The signing input is the raw segment text, never a re-encoded or re-padded header/payload.
+        String signingInput = headerSegment + "." + payloadSegment;
+        byte[] expectedBytes;
+        try {
+            Mac mac = Mac.getInstance(hmacAlg);
+            mac.init(new SecretKeySpec(secretKey.getBytes(StandardCharsets.UTF_8), hmacAlg));
+            expectedBytes = mac.doFinal(signingInput.getBytes(StandardCharsets.US_ASCII));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalArgumentException(
+                    "Failed to generate HMAC with algorithm " + hmacAlg + ": " + e.getMessage(), e);
+        }
+        // Constant-time comparison: a wrong or empty signature answers valid=false, never an error.
+        boolean valid = MessageDigest.isEqual(expectedBytes, signatureBytes);
+        return new JwtVerifyResponse(
+                alg,
+                typeNode == null ? null : typeNode.asText(),
+                header,
+                payload,
+                valid,
+                signatureBytes.length);
     }
 
     private byte[] decodeJwtSegment(String segment, String segmentName) {

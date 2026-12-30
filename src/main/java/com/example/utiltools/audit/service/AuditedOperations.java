@@ -27,6 +27,8 @@ import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtVerifyRequest;
+import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
 import com.example.utiltools.crypto.dto.Pbkdf2Response;
 import com.example.utiltools.crypto.dto.TotpRequest;
@@ -329,6 +331,17 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         return record(OperationType.CRYPTO_JWT_DECODE, request, () -> cryptoService.jwtDecode(request));
     }
 
+    /**
+     * Journals a constant-time JWT signature verification as {@link OperationType#CRYPTO_JWT_VERIFY}.
+     * The journalled request keeps the caller-supplied token and secret only in the retained original
+     * used by replay; {@code AuditJournalService.SENSITIVE_FIELDS} already redacts {@code token} and
+     * {@code secretKey} in the served request tree, and the recorded response carries no token,
+     * signature segment or secret.
+     */
+    public JwtVerifyResponse jwtVerify(JwtVerifyRequest request) {
+        return record(OperationType.CRYPTO_JWT_VERIFY, request, () -> cryptoService.jwtVerify(request));
+    }
+
     public JsonFormatResponse format(JsonFormatRequest request) {
         return record(OperationType.JSON_FORMAT, request, () -> jsonService.format(request));
     }
@@ -533,6 +546,9 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             case CRYPTO_UUID_V5 -> cryptoService.generateUuidV5(new UuidV5Request(
                     stringOf(request, "namespace"), stringOf(request, "name")));
             case CRYPTO_JWT_DECODE -> cryptoService.jwtDecode((JwtDecodeRequest) request);
+            // Re-verifies the retained token instead of trusting the stored verdict, so a stored
+            // valid=true cannot survive a request that no longer verifies.
+            case CRYPTO_JWT_VERIFY -> cryptoService.jwtVerify((JwtVerifyRequest) request);
             // A TOTP step is wall-clock dependent: claimReplay already refuses the non-deterministic
             // operation, and this arm is the defence-in-depth refusal behind it.
             case CRYPTO_TOTP -> throw new ReplayConflictException(null,

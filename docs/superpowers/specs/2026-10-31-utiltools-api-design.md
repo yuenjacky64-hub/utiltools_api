@@ -215,6 +215,8 @@ com.example.utiltools/
 │   │   ├── IdnResponse.java
 │   │   ├── JwtDecodeRequest.java
 │   │   ├── JwtDecodeResponse.java
+│   │   ├── JwtVerifyRequest.java
+│   │   ├── JwtVerifyResponse.java
 │   │   ├── Pbkdf2Request.java
 │   │   ├── Pbkdf2Response.java
 │   │   ├── RandomResponse.java
@@ -916,6 +918,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 111 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
 | 112 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
 | 113 | `POST /api/v1/utils/crypto/base45` | `CryptoController.base45` | `@PostMapping("/base45")` | `Base45Request` | `Base45Response` | `CRYPTO_BASE45` |
+| 114 | `POST /api/v1/utils/crypto/jwt/verify` | `CryptoController.jwtVerify` | `@PostMapping("/jwt/verify")` | `JwtVerifyRequest` | `JwtVerifyResponse` | `CRYPTO_JWT_VERIFY` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -976,6 +979,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_URL` | true | `POST /api/v1/utils/crypto/url` |
 | `CRYPTO_URL_PARSE` | true | `POST /api/v1/utils/crypto/url/parse` |
 | `CRYPTO_JWT_DECODE` | true | `POST /api/v1/utils/crypto/jwt/decode` |
+| `CRYPTO_JWT_VERIFY` | true | `POST /api/v1/utils/crypto/jwt/verify` |
 | `CRYPTO_UUID` | false | `GET /api/v1/utils/crypto/uuid` |
 | `CRYPTO_TOTP` | false | `POST /api/v1/utils/crypto/totp` |
 | `CRYPTO_PBKDF2` | true | `POST /api/v1/utils/crypto/pbkdf2` |
