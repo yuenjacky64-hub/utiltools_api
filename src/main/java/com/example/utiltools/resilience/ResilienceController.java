@@ -57,9 +57,9 @@ public class ResilienceController {
     }
 
     @PostMapping("/probe")
-    @Operation(summary = "Force a trial call in the HALF_OPEN window", description = "Drives one guarded JSONPath call for the fingerprint named by the X-Client-Fingerprint header (default when absent): success closes that fingerprint's breaker once the success threshold is met, failure returns it to OPEN and is recorded with trigger PROBE_FAILED")
+    @Operation(summary = "Force a trial call in the HALF_OPEN window", description = "Drives one guarded JSONPath call for the fingerprint named by the X-Client-Fingerprint header (default when absent): success closes that fingerprint's breaker once the success threshold is met, failure returns it to OPEN and is recorded with trigger PROBE_FAILED; json is capped at 1,000,000 characters and jsonPath at 4096 characters, and an over-limit value answers 400 VALIDATION_ERROR before any JSONPath evaluation or breaker probe runs. An absent body or a blank field falls back to {\"probe\":true} / $.probe")
     public ApiResponse<CircuitBreaker.ProbeResult> probe(
-            @RequestBody(required = false) ProbeRequest request,
+            @Valid @RequestBody(required = false) ProbeRequest request,
             @RequestHeader(value = Fingerprints.HEADER, required = false) String fingerprintHeader) {
         String json = request == null || request.json() == null || request.json().isBlank()
                 ? DEFAULT_PROBE_JSON : request.json();
