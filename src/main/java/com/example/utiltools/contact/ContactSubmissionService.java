@@ -292,9 +292,9 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.default-deadline-seconds:0}") int defaultDeadlineSeconds,
             @Value("${utiltools.contact.max-client-dispatch-gates:100}")
             int maxClientDispatchGates,
+            Clock clock,
             @Value("${utiltools.contact.max-dispatching-per-client:0}")
-            int maxDispatchingPerClient,
-            Clock clock) {
+            int maxDispatchingPerClient) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
                 Math.max(1, workerCount),
@@ -2084,7 +2084,7 @@ public class ContactSubmissionService {
                             servedThisRound.clear();
                             continue;
                         }
-                        break; // every non-empty lane is capped (or none exist): park, don't spin
+                        break; // nothing eligible (all lanes capped, or round just cleared): park
                     }
                     if (!handOffs.isEmpty()) {
                         break;
@@ -2113,8 +2113,10 @@ public class ContactSubmissionService {
      * client is already at the dispatching cap is rotated to the tail with its entries, its lane
      * and its ring slot intact and is never marked served, so the skipped lane consumes no turn
      * and an uncapped client later in the ring is served in the same sweep. A {@code null} entry
-     * means no client is eligible: {@code roundComplete} distinguishes "every non-empty lane was
-     * served this round" from "every non-empty lane is capped (or none exist)".
+     * means no client is eligible in this sweep: {@code roundComplete} is true whenever the round
+     * mark is non-empty, so the dispatcher opens the next round instead of parking behind a capped
+     * lane (REQ-03), and only an empty round mark — no lane eligible at all, because every
+     * non-empty lane is capped or no lane exists — parks the dispatcher.
      */
     private Poll pollNextLocked() {
         pollSweeps.incrementAndGet();
@@ -2124,7 +2126,6 @@ public class ContactSubmissionService {
             servedThisRound.clear();
         }
         int sweep = laneOrder.size();
-        boolean cappedLaneSeen = false;
         for (int i = 0; i < sweep; i++) {
             String key = laneOrder.pollFirst();
             if (key == null) {
@@ -2137,7 +2138,6 @@ public class ContactSubmissionService {
             if (atDispatchCapLocked(key)) {
                 // REQ-03: keep the entries, the lane and the turn; REQ-04: never mark it served.
                 laneOrder.addLast(key);
-                cappedLaneSeen = true;
                 continue;
             }
             if (servedThisRound.contains(key)) {
@@ -2155,9 +2155,12 @@ public class ContactSubmissionService {
             servedThisRound.add(key);
             return new Poll(entry, key, false);
         }
-        // A skipped capped lane keeps the round open, so it can never hand an already-served
-        // client a second turn in the same round (REQ-04).
-        return new Poll(null, null, !cappedLaneSeen && !servedThisRound.isEmpty());
+        // REQ-03 / REQ-04: a capped lane never enters the round mark, so reporting the round
+        // complete hands the already-served clients no second turn inside this round - the round
+        // is cleared and restarted - while an uncapped client with more queued entries keeps
+        // dispatching on the free workers instead of being throttled to one attempt per capped
+        // lane release. Only an empty round mark parks the dispatcher.
+        return new Poll(null, null, !servedThisRound.isEmpty());
     }
 
     /**
@@ -2583,8 +2586,9 @@ public class ContactSubmissionService {
     /** One queued attempt on a client lane: the row id plus the attempt generation it belongs to. */
     /**
      * REQ-03 / REQ-04: one poll outcome — {@code entry != null} hands that entry off with its
-     * client key, {@code roundComplete} opens the next round, and neither means every non-empty
-     * lane is at the dispatching cap (park, never spin).
+     * client key, {@code roundComplete} opens the next round, and neither means no lane is
+     * eligible at all — every non-empty lane is at the dispatching cap, or none exist (park,
+     * never spin).
      */
     private record Poll(LaneEntry entry, String clientKey, boolean roundComplete) {
     }

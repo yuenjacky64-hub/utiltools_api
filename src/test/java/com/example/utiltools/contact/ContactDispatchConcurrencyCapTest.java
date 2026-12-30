@@ -425,6 +425,62 @@ class ContactDispatchConcurrencyCapTest {
     }
 
     /**
+     * DOD-03 / REQ-03 / REQ-04 (mixed state): while one client's lane sits at the cap, an uncapped
+     * client with several queued submissions keeps taking the free workers instead of being
+     * throttled behind the capped lane — the dispatcher must not park while an eligible uncapped
+     * entry exists — and the capped lane's queued entries stay queued until their client's slots
+     * return.
+     */
+    @Test
+    @DisplayName("DOD-03: an uncapped client keeps dispatching on free workers while another lane is capped")
+    void uncappedClientKeepsDispatchingWhileAnotherLaneIsCapped() {
+        CapDispatcher held = newDispatcher();
+        ContactSubmissionService local = startService(held, 4, 3, 4, 0, 0L, 2);
+        held.holdAll = true;
+
+        ContactSubmissionResponse a1 = local.submit(request("k-m-a1", "A in flight"), "client-a");
+        ContactSubmissionResponse a2 = local.submit(request("k-m-a2", "A in flight too"), "client-a");
+        awaitCondition(() -> held.dispatchOrder().contains(a1.id() + "@1")
+                && held.dispatchOrder().contains(a2.id() + "@1"));
+        // client-a is now at the cap of two with a pending entry; client-b queues three behind it.
+        ContactSubmissionResponse a3 = local.submit(request("k-m-a3", "A capped"), "client-a");
+        ContactSubmissionResponse b1 = local.submit(request("k-m-b1", "B first"), "client-b");
+        ContactSubmissionResponse b2 = local.submit(request("k-m-b2", "B second"), "client-b");
+        ContactSubmissionResponse b3 = local.submit(request("k-m-b3", "B third"), "client-b");
+
+        // Two worker slots are still free and client-b is uncapped, so BOTH of client-b's eligible
+        // submissions must be handed off: the capped lane can neither consume client-b's turns nor
+        // park the dispatcher with idle workers (REQ-03 / REQ-04).
+        awaitCondition(() -> held.dispatchOrder().contains(b2.id() + "@1"));
+        assertThat(held.dispatchOrder()).containsExactlyInAnyOrder(a1.id() + "@1", b1.id() + "@1",
+                a2.id() + "@1", b2.id() + "@1");
+        // The cap is per client: client-a's third submission and client-b's third submission are
+        // both capped out and stay in their lanes, uncounted.
+        assertThat(held.dispatchOrder()).doesNotContain(a3.id() + "@1", b3.id() + "@1");
+        assertThat(waitingLaneEntries(local, "client-a")).containsExactly(a3.id() + "@1");
+        assertThat(waitingLaneEntries(local, "client-b")).containsExactly(b3.id() + "@1");
+        assertThat(local.dispatchingInFlightForClient("client-a")).isEqualTo(2);
+        assertThat(local.dispatchingInFlightForClient("client-b")).isEqualTo(2);
+        assertThat(local.dispatchingClientCount()).isEqualTo(2);
+        assertThat(dispatchStartedOf(local, a3.id())).isFalse();
+        assertThat(dispatchStartedOf(local, b3.id())).isFalse();
+
+        // All four worker slots are busy, so the dispatcher is now parked on the worker budget
+        // rather than on the cap: releasing the held attempts drains every queued entry.
+        held.release();
+        for (ContactSubmissionResponse drained : List.of(a1, a2, a3, b1, b2, b3)) {
+            assertThat(pollUntil(local, drained.id(), ContactStatus.DELIVERED).status())
+                    .isEqualTo(ContactStatus.DELIVERED);
+        }
+        assertThat(held.dispatchOrder()).containsExactlyInAnyOrder(a1.id() + "@1", b1.id() + "@1",
+                a2.id() + "@1", b2.id() + "@1", a3.id() + "@1", b3.id() + "@1");
+        awaitCondition(() -> local.dispatchingInFlightForClient("client-a") == 0
+                && local.dispatchingInFlightForClient("client-b") == 0);
+        assertThat(local.dispatchingClientCount()).isZero();
+        assertThat(lanes(local)).isEmpty();
+    }
+
+    /**
      * DOD-07 / REQ-04: a skipped capped lane keeps its entries, its lane and its ring slot, is
      * never marked served, and an uncapped client queued behind it still dispatches in the same
      * round; the capped client cannot take a second turn inside that round either.
@@ -470,17 +526,18 @@ class ContactDispatchConcurrencyCapTest {
         assertThat(pollUntil(local, b1.id(), ContactStatus.DELIVERED).status())
                 .isEqualTo(ContactStatus.DELIVERED);
         awaitCondition(() -> held.dispatchOrder().contains(a2.id() + "@1"));
-        // client-a is capped again by a2 and does not get a second turn in the same round: a3 stays
-        // queued behind client-b's b2, and neither is handed off while a2 holds its slot.
+        // client-a is capped again by a2, so a3 gets no second turn in the same round and stays
+        // queued; the uncapped client-b lane is served on the free worker instead of being parked
+        // behind the capped lane (REQ-03).
         assertThat(local.dispatchingInFlightForClient("client-a")).isEqualTo(1);
-        assertThat(held.dispatchOrder()).doesNotContain(b2.id() + "@1", a3.id() + "@1");
+        assertThat(held.dispatchOrder()).doesNotContain(a3.id() + "@1");
+        assertThat(pollUntil(local, b2.id(), ContactStatus.DELIVERED).status())
+                .isEqualTo(ContactStatus.DELIVERED);
         assertThat(waitingLaneEntries(local, "client-a")).containsExactly(a3.id() + "@1");
-        assertThat(waitingLaneEntries(local, "client-b")).containsExactly(b2.id() + "@1");
+        assertThat(waitingLaneEntries(local, "client-b")).isEmpty();
 
         held.releaseSubmission(a2.id());
         assertThat(pollUntil(local, a2.id(), ContactStatus.DELIVERED).status())
-                .isEqualTo(ContactStatus.DELIVERED);
-        assertThat(pollUntil(local, b2.id(), ContactStatus.DELIVERED).status())
                 .isEqualTo(ContactStatus.DELIVERED);
         assertThat(pollUntil(local, a3.id(), ContactStatus.DELIVERED).status())
                 .isEqualTo(ContactStatus.DELIVERED);
