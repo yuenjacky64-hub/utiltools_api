@@ -240,4 +240,31 @@ class AuditReplaySuspendTest {
         assertThat(mutableJournal.find(entry.id()).orElseThrow().replay().state())
                 .isEqualTo(ReplayState.IN_PROGRESS);
     }
+
+    /** UTILTOOLS-222 DOD-05: an aborted suspension cannot be resumed; a fresh claim mints a new claimId. */
+    @Test
+    @DisplayName("DOD-05: resume refuses an aborted claim and a fresh claim mints a new claimId")
+    void resumeRefusesAbortedClaimAndFreshClaimMintsNewClaimId() {
+        createSucceededEntry();
+        AuditEntry entry = findEntry();
+        journal.claimReplay(entry.id());
+        AuditEntry suspended = replayService.suspend(entry.id(), "maintenance window");
+        String suspendedClaimId = suspended.replay().claimId();
+        assertThat(suspendedClaimId).isNotBlank();
+
+        AuditEntry aborted = replayService.abort(entry.id(), suspendedClaimId, "cancel the pause");
+        assertThat(aborted.replay().state()).isEqualTo(ReplayState.ABORTED);
+        assertThat(aborted.replay().claimId()).isEqualTo(suspendedClaimId);
+        assertThat(aborted.replay().suspensionId()).isNull();
+
+        assertThatThrownBy(() -> replayService.resume(entry.id(), "back"))
+                .isInstanceOf(ReplayConflictException.class)
+                .hasMessageContaining("entry has no active suspension to resume");
+
+        ReplayClaim fresh = journal.claimReplay(entry.id());
+        assertThat(fresh.claimId()).isNotBlank().isNotEqualTo(suspendedClaimId);
+        assertThat(fresh.entry().replay().state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(journal.find(entry.id()).orElseThrow().replay().state())
+                .isEqualTo(ReplayState.IN_PROGRESS);
+    }
 }

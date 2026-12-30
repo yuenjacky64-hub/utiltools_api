@@ -39,8 +39,9 @@ import java.util.List;
         + "replay renews its own claim under the journal lock every "
         + "utiltools.audit.replay-heartbeat-seconds, so a long invocation outlives the lease instead of "
         + "losing it; renewal is owner-fenced and never exposes the owner token. "
-        + "POST /entries/{id}/replay/abort is the operator control that ends a wedged live claim: it "
-        + "fences on the non-secret per-claim claimId, records ABORTED (a claim outcome, never an entry "
+        + "POST /entries/{id}/replay/abort is the operator control that ends a wedged live or ownerless "
+        + "claim - a leased IN_PROGRESS claim, a resumed lease-less IN_PROGRESS claim or a SUSPENDED "
+        + "claim: it fences on the non-secret per-claim claimId, records ABORTED (a claim outcome, never an entry "
         + "state), leaves the entry SUCCEEDED and replayable, and appends one bounded row to the "
         + "payload-free abort log readable at GET /replay-aborts. "
         + "POST /entries/{id}/replay/reset is the operator-fenced exit from replay-lease quarantine: it "
@@ -152,24 +153,31 @@ public class AuditController {
     }
 
     @PostMapping("/entries/{id}/replay/abort")
-    @Operation(summary = "Abort a live replay claim",
+    @Operation(summary = "Abort a live or ownerless replay claim",
                description = """
-                       Operator control that ends an in-flight replay claim immediately instead of
-                       waiting for its lease to lapse. The body carries the non-secret `claimId` of the
+                       Operator control that ends a replay claim immediately instead of waiting for its
+                       lease to lapse. It accepts a leased `IN_PROGRESS` claim with an unexpired lease, a
+                       resumed lease-less `IN_PROGRESS` claim (`leaseExpiresAt` null, no owner) and a
+                       `SUSPENDED` claim (which holds no lease, so no lease check applies): `SUSPENDED ->
+                       ABORTED` and ownerless `IN_PROGRESS -> ABORTED` join the existing `IN_PROGRESS ->
+                       ABORTED` exit. The body carries the non-secret `claimId` of the
                        claim being aborted (required, at most 64 characters — a generation token, not an
                        authentication secret) and an optional `reason` (at most 200 characters). Abort,
-                       completion, heartbeat renewal, reaping and eviction serialize under the journal
-                       lock, so exactly one of them wins: after a successful abort the owning replay's
-                       completion is rejected, its heartbeat renewal returns empty and its request
-                       answers 409 REPLAY_CONFLICT, so ABORTED can never be overwritten by VERIFIED or
-                       MISMATCH. ABORTED is a claim outcome, not an entry state: the entry stays
+                       completion, heartbeat renewal, suspend, resume, reaping and eviction serialize
+                       under the journal lock, so exactly one of them wins: after a successful abort the
+                       owning replay's completion is rejected, its heartbeat renewal returns empty and its
+                       request answers 409 REPLAY_CONFLICT, so ABORTED can never be overwritten by VERIFIED
+                       or MISMATCH. ABORTED is a claim outcome, not an entry state: the entry stays
                        SUCCEEDED with its original result and completedAt untouched, the replay-lease
                        exhaustion/quarantine counters do not move, and the entry remains replayable
-                       under a fresh claimId. Repeating the same abort with the current `claimId` is
+                       under a fresh claimId. The suspension fields (`suspensionId`, `suspendedAt`,
+                       `reason`), the lease (`leaseExpiresAt`) and `nextRetryAt` are cleared, while
+                       `claimId` is preserved. Repeating the same abort with the current `claimId` is
                        idempotent (200, no new abort row). Answers 400 VALIDATION_ERROR for a blank
                        claimId or an oversized reason, 404 NOT_FOUND for an unknown entry and 409
-                       REPLAY_CONFLICT for no live claim, a stale claimId or a terminal replay, with no
-                       mutation on any refusal. Success appends exactly one bounded, payload-free row to
+                       REPLAY_CONFLICT for no live or ownerless claim, a stale claimId, a terminal replay
+                       or an expired leased claim (the reaper owns that one), with no mutation on any
+                       refusal. Success appends exactly one bounded, payload-free row to
                        GET /replay-aborts; no request, result, owner token, lease deadline or retry
                        deadline is returned.""")
     public ApiResponse<AuditEntry> abortReplay(@PathVariable String id,

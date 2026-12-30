@@ -243,8 +243,11 @@ public class AuditReplayService {
     }
 
     /**
-     * Operator abort of a live replay claim (REQ-03): a single delegate to {@link
-     * AuditJournalService#abortReplay}, which owns the lock and the guard chain.
+     * Operator abort of a replay claim (REQ-03): a single delegate to {@link
+     * AuditJournalService#abortReplay}, which owns the lock and the guard chain. Accepted sources
+     * are any claim with no live lease (a {@code SUSPENDED} claim, or an {@code IN_PROGRESS}
+     * claim whose {@code leaseExpiresAt} is {@code null} after a resume) and any live leased
+     * {@code IN_PROGRESS} claim.
      *
      * <p>Deliberately no pre-{@code find} 404 shortcut: {@code abortReplay} already raises {@link
      * AuditEntryNotFoundException} and pre-checking would open a window between the 404 and the
