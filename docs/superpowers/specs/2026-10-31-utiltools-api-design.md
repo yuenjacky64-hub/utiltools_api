@@ -163,6 +163,9 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/contact/dispatch` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/suspend` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/resume` → `ContactDispatchGateResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/dispatch/clients` → `ContactClientDispatchGateResponse`, no journalled operation.
+   - `GET /api/v1/utils/contact/dispatch/clients` → `List<ContactClientDispatchGateResponse>`, no journalled operation.
+   - `POST /api/v1/utils/contact/dispatch/clients/{suspensionId}/resume` → `ContactClientDispatchGateResponse`, no journalled operation.
 
 ---
 
@@ -439,6 +442,8 @@ com.example.utiltools/
 ├── contact/
 │   ├── ContactAttempt.java
 │   ├── ContactAuditDescriptor.java
+│   ├── ContactClientDispatchGateResponse.java
+│   ├── ContactClientDispatchSuspendRequest.java
 │   ├── ContactController.java
 │   ├── ContactDispatchGateConflictException.java
 │   ├── ContactDispatchGateController.java
@@ -931,6 +936,9 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 115 | `GET /api/v1/utils/contact/dispatch` | `ContactDispatchGateController.gate` | `@GetMapping` | `—` | `ContactDispatchGateResponse` | `—` |
 | 116 | `POST /api/v1/utils/contact/dispatch/suspend` | `ContactDispatchGateController.suspend` | `@PostMapping("/suspend")` | `ContactDispatchSuspendRequest` | `ContactDispatchGateResponse` | `—` |
 | 117 | `POST /api/v1/utils/contact/dispatch/resume` | `ContactDispatchGateController.resume` | `@PostMapping("/resume")` | `ContactDispatchResumeRequest` | `ContactDispatchGateResponse` | `—` |
+| 118 | `POST /api/v1/utils/contact/dispatch/clients` | `ContactDispatchGateController.suspendClient` | `@PostMapping("/clients")` | `ContactClientDispatchSuspendRequest` | `ContactClientDispatchGateResponse` | `—` |
+| 119 | `GET /api/v1/utils/contact/dispatch/clients` | `ContactDispatchGateController.clientGates` | `@GetMapping("/clients")` | `—` | `List<ContactClientDispatchGateResponse>` | `—` |
+| 120 | `POST /api/v1/utils/contact/dispatch/clients/{suspensionId}/resume` | `ContactDispatchGateController.resumeClient` | `@PostMapping("/clients/{suspensionId}/resume")` | `—` | `ContactClientDispatchGateResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1052,7 +1060,9 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
   `PassResetConflictException`, `IdempotencyConflictException`, `JobRetryConflictException`,
   `ContactTransitionConflictException`, `ContactDispatchSuspendedException` (`409
   CONTACT_DISPATCH_SUSPENDED`) and `ContactDispatchGateConflictException` (`409
-  CONTACT_DISPATCH_GATE_CONFLICT`)); `404` for `AuditEntryNotFoundException`, `JobNotFoundException`,
+  CONTACT_DISPATCH_GATE_CONFLICT`, with `details.kind` `ALREADY_SUSPENDED`, `TOKEN_MISMATCH`,
+  `NOT_SUSPENDED`, `PROCESS_WIDE_GATE_ACTIVE` or the per-client `CLIENT_GATE_CAPACITY_EXCEEDED`));
+  `404` for `AuditEntryNotFoundException`, `JobNotFoundException`,
   `ContactSubmissionNotFoundException`.
 - `429` carries the rate-limit envelope (`RateLimitHeaders`, `ContactQuotaExceededException`,
   `JobQuotaExceededException`); `503` is returned by an open circuit (`CircuitBreakerOpenException`) and by a full

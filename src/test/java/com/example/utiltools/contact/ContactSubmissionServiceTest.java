@@ -712,6 +712,108 @@ class ContactSubmissionServiceTest {
                 .hasMessageContaining("default-deadline-seconds");
     }
 
+    /**
+     * REQ-03 / REQ-04 (this task): every admission path that already checks the process-wide gate
+     * also honours a per-client gate. A new submit, a manual retry and a redrive for the gated
+     * client all answer {@code CONTACT_DISPATCH_SUSPENDED} before any capacity, attempt, redrive,
+     * idempotency or journal state moves; a due automatic retry is deferred without mutation; the
+     * other client is still admitted and delivered; and after the gate is resumed the deferred
+     * retry is admitted at its pushed slot. The gated client's already-terminal rows are never
+     * rewritten by the gate moves themselves (REQ-04 drain-not-drop).
+     */
+    @Test
+    @DisplayName("REQ-03/REQ-04: a per-client gate refuses submit, retry and redrive and defers the due scan until resume")
+    void perClientGateRefusesSubmitRetryRedriveAndDeferredScanAdmitsAfterResume() {
+        AuditJournalService journal = newJournal();
+        startServiceForQuota(1, 8, 3, 20);
+        service.setAuditJournal(journal);
+        // Generations 1-3 fail while the two fixture rows are driven: the seed row's attempt 1 and
+        // the three attempts of the DEAD_LETTERED row (attempt ceiling with maxAttempts=3). The
+        // dispatcher is generation-keyed, so the failures are cleared once the fixture exists.
+        dispatcher.failGenerations.addAll(Set.of(1, 2, 3));
+
+        ContactSubmissionResponse seed = service.submit(request("k-gate-1", "first"), "client-a");
+        ContactSubmissionResponse failed = pollUntil(seed.id(), ContactStatus.FAILED);
+        assertThat(failed.attempt()).isEqualTo(1);
+        assertThat(failed.currentAttempt().nextRetryAt()).isNotNull();
+
+        ContactSubmissionResponse doomed = service.submit(request("k-gate-2", "second"), "client-a");
+        pollUntil(doomed.id(), ContactStatus.FAILED);
+        service.retry(doomed.id());
+        pollUntil(doomed.id(), ContactStatus.FAILED);
+        service.retry(doomed.id());
+        ContactSubmissionResponse deadLettered = pollUntil(doomed.id(), ContactStatus.DEAD_LETTERED);
+        assertThat(deadLettered.attempt()).isEqualTo(3);
+        // Everything from here on dispatches successfully: client-b's admission and the seed
+        // row's resumed automatic retry.
+        dispatcher.failGenerations.clear();
+
+        // REQ-01 / REQ-02: the gate opens from the seed selector under registryLock and reports the
+        // opaque suspension id, the selector, the opening instant and the reason.
+        ContactClientDispatchGateResponse gate =
+                service.suspendClientDispatch(seed.id(), "noisy client");
+        assertThat(gate.suspended()).isTrue();
+        assertThat(gate.suspensionId()).isNotBlank();
+        assertThat(gate.submissionId()).isEqualTo(seed.id());
+        assertThat(gate.suspendedAt()).isEqualTo(clock.instant());
+        assertThat(gate.reason()).isEqualTo("noisy client");
+
+        // REQ-04: the gate fences one client only - client-b is admitted and delivered as before.
+        ContactSubmissionResponse other =
+                service.submit(request("k-gate-b", "hello from b"), "client-b");
+        assertThat(pollUntil(other.id(), ContactStatus.DELIVERED).attempt()).isEqualTo(1);
+
+        Map<String, String> rowsBefore = submissionRowSnapshot();
+        Map<String, String> idempotencyBefore = new LinkedHashMap<>(idempotencyIndex());
+        Object pendingBefore = readField(service, "pendingAttempts");
+        int activeBefore = activeSubmissionsOf(service, "client-a");
+        int journalBefore = journal.size();
+        List<Integer> callsBefore = dispatcher.calls();
+
+        // REQ-03: submit, retry and redrive are refused before any state is written.
+        assertThatThrownBy(() -> service.submit(request("k-gate-3", "third"), "client-a"))
+                .isInstanceOf(ContactDispatchSuspendedException.class)
+                .hasMessageContaining("suspended");
+        assertThatThrownBy(() -> service.retry(seed.id()))
+                .isInstanceOf(ContactDispatchSuspendedException.class);
+        assertThatThrownBy(() -> service.redrive(doomed.id()))
+                .isInstanceOf(ContactDispatchSuspendedException.class);
+
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsBefore);
+        assertThat(idempotencyIndex()).isEqualTo(idempotencyBefore);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(pendingBefore);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(activeBefore);
+        assertThat(journal.size()).isEqualTo(journalBefore);
+        assertThat(dispatcher.calls()).isEqualTo(callsBefore);
+
+        // REQ-03: a due automatic retry is deferred, not dropped - the row keeps its status,
+        // attempt and error, only its schedule moves to the next backoff slot, and neither a
+        // journal entry nor a dispatch happens.
+        clock.advance(2L); // past the seed row's nextRetryAt (t0 + 1 s backoff base)
+        Instant scanNow = clock.instant();
+        assertThat(service.retryDueSubmissions(scanNow)).isZero();
+        ContactSubmissionResponse deferred = service.get(seed.id());
+        assertThat(deferred.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(deferred.attempt()).isEqualTo(1);
+        assertThat(deferred.currentAttempt().error()).isEqualTo(failed.currentAttempt().error());
+        assertThat(deferred.currentAttempt().nextRetryAt()).isAfter(scanNow);
+        assertThat(journal.size()).isEqualTo(journalBefore);
+        assertThat(dispatcher.calls()).isEqualTo(callsBefore);
+        assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(pendingBefore);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(activeBefore);
+
+        // REQ-02 / REQ-03: after resume the deferred retry is admitted at the pushed slot.
+        clock.advance(10L);
+        assertThat(service.resumeClientDispatch(gate.suspensionId()).suspended()).isFalse();
+        assertThat(service.clientDispatchGates()).isEmpty();
+        assertThat(service.retryDueSubmissions(clock.instant())).isEqualTo(1);
+        ContactSubmissionResponse admitted = pollUntil(seed.id(), ContactStatus.DELIVERED);
+        assertThat(admitted.attempt()).isEqualTo(2);
+        assertThat(journal.size()).isGreaterThan(journalBefore);
+        assertThat(service.get(doomed.id()).status()).isEqualTo(ContactStatus.DEAD_LETTERED);
+        assertThat(service.get(doomed.id())).isEqualTo(deadLettered);
+    }
+
     private ContactSubmissionResponse pollUntil(String id,
             java.util.function.Predicate<ContactStatus> match) {
         long deadline = System.currentTimeMillis() + 5_000;

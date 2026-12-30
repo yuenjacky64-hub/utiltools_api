@@ -316,9 +316,255 @@ class ContactDispatchGateServiceTest {
         assertThat(journal.size()).isEqualTo(journalRowsBeforeGate);
     }
 
+    /**
+     * DOD-02 / REQ-01 / REQ-02 / REQ-05: one per-client gate opens through a selector submission
+     * and retires only for its exact token, two clients hold independent gates, a per-client gate
+     * cannot open under the process-wide gate while a process-wide suspend overlays it and its
+     * resume leaves it intact - and every refusal (duplicate suspend, unknown selector, stale
+     * token, resume of a retired token, resume with no gate) leaves the gate map and every
+     * submission row byte-identical, with no journal entry and no normalized client key in any
+     * response or conflict.
+     */
+    @Test
+    @DisplayName("REQ-01/REQ-02/REQ-05/DOD-02: the per-client gate lifecycle, independent clients, global overlay and every refusal leave state byte-identical")
+    void perClientGateLifecycleAndRefusalsLeaveStateByteIdentical() {
+        startGateServiceWithClientGateCapacity(3);
+        AuditJournalService journal = newJournal();
+        service.setAuditJournal(journal);
+
+        ContactSubmissionResponse alphaRow = deliveredRow("k-alpha", "client-alpha");
+        ContactSubmissionResponse betaRow = deliveredRow("k-beta", "client-beta");
+        int journalRows = journal.size();
+        Map<String, String> rows = submissionRowSnapshot();
+        assertThat(service.clientDispatchGates()).isEmpty();
+        assertThat(clientGateMap()).isEmpty();
+
+        // -- 1. A suspend resolves the selector to its normalized client under registryLock and
+        //       hands out an opaque token; nothing about the client key reaches the snapshot.
+        Instant openedAt = clock.instant();
+        String alphaReason = "noisy sender flooding the delivery seam";
+        ContactClientDispatchGateResponse alpha =
+                service.suspendClientDispatch(alphaRow.id(), alphaReason);
+        assertThat(alpha.suspended()).isTrue();
+        assertThat(alpha.submissionId()).isEqualTo(alphaRow.id());
+        assertThat(alpha.suspendedAt()).isEqualTo(openedAt);
+        assertThat(alpha.reason()).isEqualTo(alphaReason);
+        assertThat(alpha.suspensionId()).isNotBlank()
+                .hasSizeLessThanOrEqualTo(ContactSubmissionService.MAX_DISPATCH_SUSPENSION_ID_LENGTH)
+                .doesNotContain("client-alpha");
+        assertThat(alpha.toString()).doesNotContain("client-alpha");
+        assertThat(service.clientDispatchGates()).containsExactly(alpha);
+        assertThat(service.clientDispatchGates().toString())
+                .doesNotContain("client-alpha", "client-beta");
+        // A gate move rewrites no submission row, opens no journal entry and charges no quota.
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(activeSubmissionsOf("client-alpha")).isZero();
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // -- 2. The other client keeps its own independent gate.
+        clock.advance(5L);
+        ContactClientDispatchGateResponse beta =
+                service.suspendClientDispatch(betaRow.id(), "second noisy sender");
+        assertThat(beta.suspended()).isTrue();
+        assertThat(beta.suspendedAt()).isEqualTo(clock.instant());
+        assertThat(beta.suspensionId()).isNotEqualTo(alpha.suspensionId());
+        assertThat(service.clientDispatchGates()).containsExactly(alpha, beta);
+        assertThat(clientGateMap()).containsOnlyKeys("client-alpha", "client-beta");
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // -- 3. Duplicate suspend: single-winner refusal, the live gate untouched.
+        Map<String, Object> gatesAtRefusal = clientGateMap();
+        assertThatThrownBy(() -> service.suspendClientDispatch(alphaRow.id(), "duplicate suspend"))
+                .isInstanceOf(ContactDispatchGateConflictException.class)
+                .satisfies(ex -> {
+                    ContactDispatchGateConflictException conflict =
+                            (ContactDispatchGateConflictException) ex;
+                    assertThat(conflict.kind())
+                            .isEqualTo(ContactDispatchGateConflictException.Kind.ALREADY_SUSPENDED);
+                    assertThat(conflict.suspendedAt()).isEqualTo(alpha.suspendedAt());
+                    assertThat(conflict.getMessage()).doesNotContain("client-alpha");
+                });
+        assertThat(clientGateMap()).isEqualTo(gatesAtRefusal);
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // -- 4. An unknown selector answers 404 and changes nothing.
+        assertThatThrownBy(() -> service.suspendClientDispatch("no-such-submission", "unknown selector"))
+                .isInstanceOf(ContactSubmissionNotFoundException.class);
+        assertThat(clientGateMap()).isEqualTo(gatesAtRefusal);
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // -- 5. A stale token cannot release a live gate.
+        assertThatThrownBy(() -> service.resumeClientDispatch("stale-token"))
+                .isInstanceOf(ContactDispatchGateConflictException.class)
+                .satisfies(ex -> {
+                    ContactDispatchGateConflictException conflict =
+                            (ContactDispatchGateConflictException) ex;
+                    assertThat(conflict.kind())
+                            .isEqualTo(ContactDispatchGateConflictException.Kind.TOKEN_MISMATCH);
+                    assertThat(conflict.suspendedAt()).isNull();
+                });
+        assertThat(clientGateMap()).isEqualTo(gatesAtRefusal);
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // -- 6. The exact token retires exactly its own gate and is echoed once.
+        ContactClientDispatchGateResponse retiredAlpha =
+                service.resumeClientDispatch(alpha.suspensionId());
+        assertThat(retiredAlpha.suspended()).isFalse();
+        assertThat(retiredAlpha.suspensionId()).isEqualTo(alpha.suspensionId());
+        assertThat(retiredAlpha.submissionId()).isEqualTo(alphaRow.id());
+        assertThat(retiredAlpha.suspendedAt()).isEqualTo(alpha.suspendedAt());
+        assertThat(retiredAlpha.reason()).isEqualTo(alphaReason);
+        assertThat(service.clientDispatchGates()).containsExactly(beta);
+        assertThat(clientGateMap()).containsOnlyKeys("client-beta");
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // A late replay of the retired token cannot release the other client's gate.
+        assertThatThrownBy(() -> service.resumeClientDispatch(alpha.suspensionId()))
+                .isInstanceOf(ContactDispatchGateConflictException.class)
+                .satisfies(ex -> assertThat(((ContactDispatchGateConflictException) ex).kind())
+                        .isEqualTo(ContactDispatchGateConflictException.Kind.TOKEN_MISMATCH));
+        assertThat(service.clientDispatchGates()).containsExactly(beta);
+        assertThat(clientGateMap()).containsOnlyKeys("client-beta");
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+
+        // -- 7. The last gate retires too; a resume with no gate is NOT_SUSPENDED.
+        assertThat(service.resumeClientDispatch(beta.suspensionId()).suspended()).isFalse();
+        assertThat(service.clientDispatchGates()).isEmpty();
+        assertThat(clientGateMap()).isEmpty();
+        assertThatThrownBy(() -> service.resumeClientDispatch(beta.suspensionId()))
+                .isInstanceOf(ContactDispatchGateConflictException.class)
+                .satisfies(ex -> {
+                    ContactDispatchGateConflictException conflict =
+                            (ContactDispatchGateConflictException) ex;
+                    assertThat(conflict.kind())
+                            .isEqualTo(ContactDispatchGateConflictException.Kind.NOT_SUSPENDED);
+                    assertThat(conflict.suspendedAt()).isNull();
+                });
+        assertThat(clientGateMap()).isEmpty();
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        // -- 8. Global overlay: no per-client gate opens under the process-wide gate, and the
+        //       process-wide resume leaves the existing per-client gate intact.
+        ContactClientDispatchGateResponse alphaAgain =
+                service.suspendClientDispatch(alphaRow.id(), "alpha again");
+        ContactDispatchGateResponse global = service.suspendDispatch("delivery seam failing");
+        assertThat(global.suspended()).isTrue();
+        Map<String, Object> gatesUnderGlobal = clientGateMap();
+        assertThat(gatesUnderGlobal).containsOnlyKeys("client-alpha");
+        assertThatThrownBy(() -> service.suspendClientDispatch(betaRow.id(), "under the global gate"))
+                .isInstanceOf(ContactDispatchGateConflictException.class)
+                .satisfies(ex -> {
+                    ContactDispatchGateConflictException conflict =
+                            (ContactDispatchGateConflictException) ex;
+                    assertThat(conflict.kind()).isEqualTo(
+                            ContactDispatchGateConflictException.Kind.PROCESS_WIDE_GATE_ACTIVE);
+                    assertThat(conflict.suspendedAt()).isEqualTo(global.suspendedAt());
+                    assertThat(conflict.getMessage()).doesNotContain("client-beta");
+                });
+        assertThat(clientGateMap()).isEqualTo(gatesUnderGlobal);
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(journal.size()).isEqualTo(journalRows);
+
+        assertThat(service.resumeDispatch(global.suspensionId()).suspended()).isFalse();
+        assertThat(service.dispatchGate().suspended()).isFalse();
+        assertThat(service.clientDispatchGates()).containsExactly(alphaAgain);
+        assertThat(clientGateMap()).containsOnlyKeys("client-alpha");
+        assertThat(submissionRowSnapshot()).isEqualTo(rows);
+        assertThat(journal.size()).isEqualTo(journalRows);
+    }
+
+    /**
+     * DOD-06 / REQ-05: {@code utiltools.contact.max-client-dispatch-gates} bounds the per-client
+     * gate map - at the bound a new gate is refused with 409 kind
+     * {@code CLIENT_GATE_CAPACITY_EXCEEDED} and no live gate is evicted, the refused client keeps
+     * admitting, and resuming one gate frees exactly one slot. A non-positive bound fails
+     * construction, mirroring the startup property validation.
+     */
+    @Test
+    @DisplayName("REQ-05/DOD-06: a full per-client gate map refuses without eviction and a non-positive bound fails construction")
+    void clientGateCapacityRefusesWithoutEvictionAndInvalidBoundFailsStartup() {
+        startGateServiceWithClientGateCapacity(2);
+        ContactSubmissionResponse alphaRow = deliveredRow("k-alpha", "client-alpha");
+        ContactSubmissionResponse betaRow = deliveredRow("k-beta", "client-beta");
+        ContactSubmissionResponse gammaRow = deliveredRow("k-gamma", "client-gamma");
+
+        ContactClientDispatchGateResponse alpha =
+                service.suspendClientDispatch(alphaRow.id(), "first noisy sender");
+        ContactClientDispatchGateResponse beta =
+                service.suspendClientDispatch(betaRow.id(), "second noisy sender");
+        Map<String, Object> gatesAtBound = clientGateMap();
+        Map<String, String> rowsAtBound = submissionRowSnapshot();
+        assertThat(gatesAtBound).hasSize(2);
+
+        // The bounded map refuses the third gate instead of evicting a live one.
+        assertThatThrownBy(() -> service.suspendClientDispatch(gammaRow.id(), "third noisy sender"))
+                .isInstanceOf(ContactDispatchGateConflictException.class)
+                .satisfies(ex -> {
+                    ContactDispatchGateConflictException conflict =
+                            (ContactDispatchGateConflictException) ex;
+                    assertThat(conflict.kind()).isEqualTo(
+                            ContactDispatchGateConflictException.Kind.CLIENT_GATE_CAPACITY_EXCEEDED);
+                    assertThat(conflict.suspendedAt()).isNull();
+                    assertThat(conflict.getMessage()).contains("max-client-dispatch-gates=2")
+                            .doesNotContain("client-alpha", "client-beta", "client-gamma");
+                });
+        assertThat(clientGateMap()).isEqualTo(gatesAtBound);
+        assertThat(service.clientDispatchGates()).containsExactly(alpha, beta);
+        assertThat(submissionRowSnapshot()).isEqualTo(rowsAtBound);
+
+        // The refused client was never gated and no gate was evicted: it still admits.
+        ContactSubmissionResponse admitted = service.submit(
+                request("k-gamma-2", "still admitted"), "client-gamma");
+        assertThat(pollUntil(admitted.id(), ContactStatus.DELIVERED).id()).isEqualTo(admitted.id());
+        assertThat(service.clientDispatchGates()).containsExactly(alpha, beta);
+
+        // Resuming one gate frees exactly one slot, so the refused client's gate then opens.
+        assertThat(service.resumeClientDispatch(alpha.suspensionId()).suspended()).isFalse();
+        ContactClientDispatchGateResponse gamma =
+                service.suspendClientDispatch(gammaRow.id(), "third noisy sender");
+        assertThat(gamma.suspended()).isTrue();
+        assertThat(service.clientDispatchGates()).containsExactly(beta, gamma);
+        assertThat(clientGateMap()).containsOnlyKeys("client-beta", "client-gamma");
+
+        // A non-positive bound fails construction like every other startup property validation.
+        for (int invalidBound : new int[] {0, -3}) {
+            assertThatThrownBy(() -> new ContactSubmissionService(new GateDispatcher(), 1, 4, 0L,
+                    3, LEASE_SECONDS, 1000, 0, clock, 1000, 60_000, 1000, 3, 20,
+                    ContactSubmissionService.DEFAULT_PURGE_TOMBSTONE_CAPACITY, 0, invalidBound))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("max-client-dispatch-gates");
+        }
+    }
+
     // ---------------------------------------------------------------------
     //  Harness
     // ---------------------------------------------------------------------
+
+    /** startGateService plus an explicit per-client gate capacity (REQ-05). */
+    private ContactSubmissionService startGateServiceWithClientGateCapacity(int maxClientGates) {
+        dispatcher = new GateDispatcher();
+        service = new ContactSubmissionService(dispatcher, 2, 16, 0L, 3, LEASE_SECONDS, 1000, 0,
+                clock, 1000, 60_000, 1000, 3, 20,
+                ContactSubmissionService.DEFAULT_PURGE_TOMBSTONE_CAPACITY, 0, maxClientGates);
+        return service;
+    }
+
+    /** A delivered row owned by {@code clientKey}: the selector one client's gate opens through. */
+    private ContactSubmissionResponse deliveredRow(String key, String clientKey) {
+        ContactSubmissionResponse submitted =
+                service.submit(request(key, "gate selector " + key), clientKey);
+        return pollUntil(submitted.id(), ContactStatus.DELIVERED);
+    }
+
+    /** The live per-client gate map (normalized key -> gate), copied for byte-identity checks. */
+    private Map<String, Object> clientGateMap() {
+        Map<String, Object> live = readField(service, "clientDispatchSuspensions");
+        return new LinkedHashMap<>(live);
+    }
 
     private ContactSubmissionService startGateService(int workerCount, int queueCapacity,
             int maxAttempts, int baseSeconds, int capSeconds, int maxActive) {
