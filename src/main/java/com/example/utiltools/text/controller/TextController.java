@@ -51,7 +51,8 @@ public class TextController {
     @Operation(summary = "Transform text case and format",
             description = "Applies one deterministic operation to the supplied text: UPPER, LOWER, TITLE, CAMEL, SNAKE, KEBAB, SLUG, SENTENCE_CASE, REVERSE or TOGGLE_CASE. "
                     + "The response echoes the normalised operation plus the result, whether it changed, and the code-point length of the result. "
-                    + "A transformed result that would exceed the 1000000-character bound is rejected with 400 BAD_REQUEST. "
+                    + "A transformed result that would exceed the 1000000-character bound is rejected with "
+                    + "400 BAD_REQUEST and message 'transformed result exceeds 1000000 characters'. "
                     + "Every call is journalled as TEXT_TRANSFORM and can be replayed.")
     public ApiResponse<TextTransformResponse> transform(@Valid @RequestBody TextTransformRequest request) {
         TextTransformResponse result = auditedOperations.transform(request);
