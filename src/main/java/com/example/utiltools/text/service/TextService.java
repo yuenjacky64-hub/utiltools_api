@@ -203,6 +203,9 @@ public class TextService {
             default -> throw new IllegalArgumentException("Unsupported operation '" + request.operation()
                     + "'. Allowed values: " + ALLOWED_OPERATIONS);
         };
+        if (result.length() > MAX_RESULT_CHARS) {
+            throw new IllegalArgumentException("transformed result exceeds " + MAX_RESULT_CHARS + " characters");
+        }
         boolean changed = !result.equals(text);
         int length = result.codePointCount(0, result.length());
         return new TextTransformResponse(operation, result, changed, length);

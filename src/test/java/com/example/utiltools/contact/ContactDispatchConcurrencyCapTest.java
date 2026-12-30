@@ -338,8 +338,10 @@ class ContactDispatchConcurrencyCapTest {
         assertThat(local.dispatchingClientCount()).isEqualTo(2);
 
         // The duplicate bought client-a no extra worker slot: it is still capped, its entries are
-        // still queued and nothing new was dispatched.
-        assertThat(held.dispatchOrder()).containsExactly(a1.id() + "@1", b1.id() + "@1");
+        // still queued and nothing new was dispatched. (Their two pool threads record the hand-offs
+        // concurrently, so only the membership of the pair is asserted - not the order.)
+        assertThat(held.dispatchOrder())
+                .containsExactlyInAnyOrder(a1.id() + "@1", b1.id() + "@1");
         assertThat(waitingLaneEntries(local, "client-a")).containsExactly(a2.id() + "@1", a3.id() + "@1");
 
         // Drain: a2 then a3 (each on its own released slot), and the map empties completely.

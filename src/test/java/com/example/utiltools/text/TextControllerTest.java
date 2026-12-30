@@ -419,6 +419,26 @@ class TextControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/text/transform - an expanded result past the bound returns 400 BAD_REQUEST and journals FAILED")
+    void shouldRejectOversizedTransformResultWith400BadRequest() throws Exception {
+        // 500_001 U+00DF upper-case to 1_000_002 UTF-16 units, two past the bound.
+        String text = "\u00df".repeat(500_001);
+
+        mockMvc.perform(post("/api/v1/utils/text/transform")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"text\": \"%s\", \"operation\": \"UPPER\"}".formatted(text)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(containsString("transformed result exceeds 1000000 characters")));
+
+        mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].operation").value("TEXT_TRANSFORM"))
+                .andExpect(jsonPath("$.data[0].state").value("FAILED"));
+    }
+
+    @Test
     @DisplayName("a normalize call is journalled as TEXT_NORMALIZE and replays as VERIFIED")
     void shouldJournalAndReplayTextNormalize() throws Exception {
         mockMvc.perform(post("/api/v1/utils/text/normalize")
