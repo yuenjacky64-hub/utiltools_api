@@ -2,6 +2,8 @@ package com.example.utiltools.common;
 
 import com.example.utiltools.bulkhead.BulkheadQuarantineConflictException;
 import com.example.utiltools.bulkhead.BulkheadQuarantineNotFoundException;
+import com.example.utiltools.contact.ContactDispatchGateConflictException;
+import com.example.utiltools.contact.ContactDispatchSuspendedException;
 import com.example.utiltools.contact.ContactIdempotencyConflictException;
 import com.example.utiltools.contact.ContactQueueFullException;
 import com.example.utiltools.contact.ContactQuotaExceededException;
@@ -251,6 +253,30 @@ public class GlobalExceptionHandler {
             ContactSubmissionNotFoundException ex) {
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "CONTACT_SUBMISSION_NOT_FOUND", null);
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(response);
+    }
+
+    @ExceptionHandler(ContactDispatchSuspendedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactDispatchSuspended(
+            ContactDispatchSuspendedException ex) {
+        // Bounded detail only: the instant the active suspension was opened. Neither the operator
+        // reason nor the release token is surfaced by a refused admission.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("suspendedAt", ex.suspendedAt());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "CONTACT_DISPATCH_SUSPENDED", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(ContactDispatchGateConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactDispatchGateConflict(
+            ContactDispatchGateConflictException ex) {
+        // Bounded details only: the refusal kind and the still-active gate instant, never request text.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("kind", ex.kind().name());
+        details.put("suspendedAt", ex.suspendedAt());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "CONTACT_DISPATCH_GATE_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
     @ExceptionHandler(BulkheadQuarantineNotFoundException.class)
