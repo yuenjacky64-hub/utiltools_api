@@ -61,7 +61,7 @@ class BatchHashForceCancelConcurrencyTest {
 
     @Test
     @DisplayName("force-cancel race - operator, reaper and returning worker terminalize once and release once")
-    void shouldTerminalizeOnceAndReleaseOnceWhenForceCancelRacesWorkerAndReaper() throws Exception {
+    void shouldRaceForceCancelAgainstWorkerAndReaperWithOneWinner() throws Exception {
         AuditJournalService journal = newJournal();
         MutableJobClock clock = new MutableJobClock(LEASE_START);
         List<String> gated = new ArrayList<>();

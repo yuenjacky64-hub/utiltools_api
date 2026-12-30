@@ -7227,7 +7227,7 @@ class BatchHashJobServiceTest {
      */
     @Test
     @DisplayName("force-cancel - a stuck CANCELLING job is finalized once and the wedged worker's late result is fenced")
-    void shouldForceCancelCancellingJobWithLiveLeaseAndFenceTheWedgedWorker() throws Exception {
+    void shouldForceCancelCancellingJobWithLiveLeaseAndBlockLateWorker() throws Exception {
         AuditJournalService journal = newJournal();
         MutableJobClock clock = new MutableJobClock(LEASE_START);
         LeaseCryptoService crypto = new LeaseCryptoService("stalled");
@@ -7298,7 +7298,7 @@ class BatchHashJobServiceTest {
      */
     @Test
     @DisplayName("force-cancel - stale attempt, wrong status and an invalid body are all refused")
-    void shouldRefuseForceCancelOnStaleAttemptWrongStatusAndInvalidBody() throws Exception {
+    void shouldRefuseForceCancelOnStaleAttemptWrongStatusAndInvalidReason() throws Exception {
         AuditJournalService journal = newJournal();
         MutableJobClock clock = new MutableJobClock(LEASE_START);
         LeaseCryptoService crypto = new LeaseCryptoService("stall-a", "stall-b");
@@ -7380,7 +7380,7 @@ class BatchHashJobServiceTest {
      */
     @Test
     @DisplayName("force-cancel - every refusal leaves the snapshot, counters, journal and log untouched")
-    void shouldLeaveSnapshotCountersJournalAndLogUnchangedOnEveryRefusal() throws Exception {
+    void shouldLeaveSnapshotCountersAndLogUnchangedOnEveryForceCancelRefusal() throws Exception {
         AuditJournalService journal = newJournal();
         MutableJobClock clock = new MutableJobClock(LEASE_START);
         LeaseCryptoService crypto = new LeaseCryptoService("stall");

@@ -1445,7 +1445,7 @@ class BatchJobControllerTest {
      */
     @Test
     @DisplayName("POST /api/v1/utils/jobs/{jobId}/force-cancel - should map the winning finalization and every refusal")
-    void shouldForceCancelStuckJobAndMapEveryRefusal() throws Exception {
+    void shouldForceCancelAndMapEveryRefusal() throws Exception {
         // 400: the fence is required and 1-based, the reason is 1..200 printable characters.
         for (String body : List.of("{}", "{\"reason\": \"no fence\"}",
                 "{\"expectedAttempt\": 0, \"reason\": \"zero fence\"}",
