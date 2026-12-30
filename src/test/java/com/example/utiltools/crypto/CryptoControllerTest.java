@@ -44,8 +44,10 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -1454,6 +1456,165 @@ class CryptoControllerTest {
 
         JsonNode replayed = objectMapper.readTree(replayBody).path("data");
         assertThat(replayed.path("result").path("result").asText()).isEqualTo("NM&qnZy;B1a%^NF");
+    }
+
+    // --- POST /api/v1/utils/crypto/base45 (UTILTOOLS-220) -------------------------------------
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base45 - should encode and decode the known RFC 9285 vectors")
+    void base45ShouldEncodeAndDecodeKnownVectors() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "Hello!!"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("ENCODE"))
+                .andExpect(jsonPath("$.data.result").value("%69 VD92EX0"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "encode", "content": "base-45"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.action").value("ENCODE"))
+                .andExpect(jsonPath("$.data.result").value("UJCLQE7W581"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "DECODE", "content": "QED8WEX0"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.action").value("DECODE"))
+                .andExpect(jsonPath("$.data.result").value("ietf!"));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "decode", "content": "%69 VD92EX0"}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("DECODE"))
+                .andExpect(jsonPath("$.data.result").value("Hello!!"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base45 - should reject blank, oversized and bad action")
+    void base45ShouldRejectBlankOversizedAndBadAction() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "   "}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(content().string(containsString("content is required")));
+
+        String oversized = "a".repeat(8193);
+        int before = journal.list(200, null).size();
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\": \"ENCODE\", \"content\": \"" + oversized + "\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(content().string(containsString("content must be at most 8192 characters")));
+        assertThat(journal.list(200, null).size()).isEqualTo(before);
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ROT13", "content": "Hello!!"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(content().string(containsString("action must be either ENCODE or DECODE")));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"content": "Hello!!"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(content().string(containsString("action is required: ENCODE or DECODE")));
+
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("action", "ENCODE", "content", "a".repeat(8192)))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.result").isNotEmpty());
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base45 - should reject malformed Base45 and non-UTF-8 with 400")
+    void base45ShouldRejectMalformedBase45AndNonUtf8() throws Exception {
+        // Lowercase letters are outside the case-sensitive RFC 9285 alphabet.
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "DECODE", "content": "abc"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(content().string(containsString(
+                        "content contains a character outside the RFC 9285 Base45 alphabet: ")));
+
+        // 4 characters is 3k+1: no encoder emits it.
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "DECODE", "content": "0000"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(content().string(containsString("content is not a valid RFC 9285 Base45 length: ")));
+
+        // "F5" is the encoding of the single byte 0xF0, which is not well-formed UTF-8: 400, never a 500.
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "DECODE", "content": "F5"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(content().string(containsString(
+                        "content decodes to bytes that are not valid UTF-8: ")));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base45 - should journal and replay a CRYPTO_BASE45 entry")
+    void base45ShouldJournalAndReplayVerified() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/crypto/base45")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"action": "ENCODE", "content": "Hello!!"}
+                                """))
+                .andExpect(status().isOk());
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_BASE45)
+                .toList();
+        assertThat(entries).isNotEmpty();
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        assertThat(entry.result().path("result").asText()).isEqualTo("%69 VD92EX0");
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("result").path("result").asText()).isEqualTo("%69 VD92EX0");
     }
 
     @Test
