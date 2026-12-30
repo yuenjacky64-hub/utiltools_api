@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1570%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1576%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1570 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1576 unit and integration tests)
 
 ---
 
@@ -175,7 +175,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/pbkdf2` | Derive a password-based key with PBKDF2-HMAC-SHA256 (default) or PBKDF2-HMAC-SHA512 from a `password`/`salt` pair (each up to 8192 chars), `iterations` (1..1000000) and `keyLengthBytes` (16..128), returning the lowercase hex `derivedKeyHex` plus the effective `algorithm`, `iterations` and `keyLengthBytes`; deterministic for identical inputs and journalled as `CRYPTO_PBKDF2` with the password redacted |
 | `POST` | `/api/v1/utils/json/format` | Pretty-print or minify JSON strings; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/validate` | Check JSON syntax validity and report exact syntax error line/col; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
-| `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes; the optional `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) selects the isolated circuit breaker machine and an absent, blank or malformed header uses the `default` machine (never a `400`), so one caller's `OPEN` machine fast-fails only that fingerprint; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/query` | Evaluate JSONPath queries and extract matching nodes; the optional `X-Client-Fingerprint` header (`[A-Za-z0-9_.:-]{1,64}`) selects the isolated circuit breaker machine and an absent, blank or malformed header uses the `default` machine (never a `400`), so one caller's `OPEN` machine fast-fails only that fingerprint; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it); `jsonPath` is capped at 4096 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/patch` | Apply an ordered RFC 6902-style patch atomically, with reverse-order rollback and audit; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/patch/generate` | Generate the deterministic RFC 6902 `add`/`remove`/`replace` operations that turn `jsonA` into `jsonB` (objects by member, arrays by index with highest-first trailing removals and ascending appends, `replace` for scalar/type changes including the `""` root, RFC 6901 `~0`/`~1` key escaping, 100-operation cap, both documents fenced at depth 64), returning `operations`, `operationCount` and `summary`, journalled as `JSON_PATCH_GENERATE`; `jsonA` and `jsonB` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/merge-patch` | Apply an RFC 7396 merge-patch document (`null` deletes, objects merge recursively, arrays/scalars replace) as a journalled `JSON_MERGE_PATCH`; `json` and `patch` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
