@@ -286,7 +286,7 @@ public class CryptoService {
         byte[] contentBytes = request.content().getBytes(StandardCharsets.UTF_8);
 
         if (request.secretKey() != null && !request.secretKey().isBlank()) {
-            String hmacAlg = "Hmac" + standardAlg.replace("-", "");
+            String hmacAlg = hmacAlgorithmFor(standardAlg);
             try {
                 Mac mac = Mac.getInstance(hmacAlg);
                 SecretKeySpec secretKey = new SecretKeySpec(request.secretKey().getBytes(StandardCharsets.UTF_8), hmacAlg);
@@ -340,7 +340,7 @@ public class CryptoService {
         }
         // Algorithm normalisation is reused from hash(), so the accepted aliases are identical.
         String standardAlg = normalizeAlgorithm(request.algorithm().trim().toUpperCase(Locale.ROOT));
-        String hmacAlg = "Hmac" + standardAlg.replace("-", "");
+        String hmacAlg = hmacAlgorithmFor(standardAlg);
         byte[] signature = decodeHexSignature(request.signature());
         byte[] expectedBytes;
         try {
@@ -2032,7 +2032,26 @@ public class CryptoService {
             case "SHA512", "SHA-512" -> "SHA-512";
             case "SHA1", "SHA-1" -> "SHA-1";
             case "MD5" -> "MD5";
-            default -> throw new IllegalArgumentException("Unsupported hash algorithm: " + raw + ". Supported: SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1.");
+            case "SHA3-256" -> "SHA3-256";
+            case "SHA3-384" -> "SHA3-384";
+            case "SHA3-512" -> "SHA3-512";
+            default -> throw new IllegalArgumentException("Unsupported hash algorithm: " + raw + ". Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1.");
+        };
+    }
+
+    /**
+     * Maps an already-canonicalised standard digest name to its JCE HMAC algorithm name.
+     *
+     * <p>The SHA-3 family keeps its hyphen in the JCE name ({@code HmacSHA3-256}, {@code HmacSHA3-384},
+     * {@code HmacSHA3-512}); the historical hyphen-stripping expression would produce the invalid
+     * {@code HmacSHA3256}. Every other algorithm reproduces that expression's output byte-for-byte.
+     */
+    private static String hmacAlgorithmFor(String standardAlgorithm) {
+        return switch (standardAlgorithm) {
+            case "SHA3-256" -> "HmacSHA3-256";
+            case "SHA3-384" -> "HmacSHA3-384";
+            case "SHA3-512" -> "HmacSHA3-512";
+            default -> "Hmac" + standardAlgorithm.replace("-", "");
         };
     }
 

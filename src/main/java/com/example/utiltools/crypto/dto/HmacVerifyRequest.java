@@ -20,8 +20,8 @@ import jakarta.validation.constraints.Size;
 public record HmacVerifyRequest(
         @Schema(description = "Hash algorithm of the HMAC, case-insensitive", example = "SHA-256")
         @NotBlank(message = "algorithm is required (e.g., SHA-256, SHA-512, MD5)")
-        @Pattern(regexp = "(?i)^(SHA-224|SHA224|SHA-256|SHA-384|SHA-512|SHA-1|MD5|SHA384)$",
-                message = "Unsupported hash algorithm. Supported: SHA-224, SHA-256, SHA-384, SHA-512, MD5, SHA-1")
+        @Pattern(regexp = "(?i)^(SHA-224|SHA224|SHA-256|SHA-384|SHA-512|SHA-1|MD5|SHA384|SHA3-256|SHA3-384|SHA3-512)$",
+                message = "Unsupported hash algorithm. Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1")
         String algorithm,
         @Schema(description = "UTF-8 text the signature was computed over", example = "what do ya want for nothing?")
         @NotBlank(message = "content is required")
