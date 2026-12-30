@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Concurrency tests for the contact dispatch admission gate (REQ-04 / DOD-07).
@@ -237,9 +238,247 @@ class ContactDispatchGateConcurrencyTest {
         }
     }
 
+    /**
+     * DOD-03 / REQ-03 / REQ-04 / REQ-06: one client's per-client suspend races {@code submit},
+     * {@code retry} and {@code redrive} for that same client. Whatever the interleaving, once the
+     * suspend returns nothing more is admitted for that client - 25 late submissions, a late
+     * retry and a late redrive are all refused with 409 {@code CONTACT_DISPATCH_SUSPENDED} and
+     * reserve no capacity, write no idempotency mapping, no row and no journal entry - while a
+     * different client keeps being admitted both during and after the race.
+     */
+    @Test
+    @DisplayName("REQ-06/DOD-03: a per-client suspend racing submit/retry/redrive admits nothing for that client afterwards while another client keeps being admitted")
+    void perClientSuspendRacingAdmissionsReservesNoCapacity()
+            throws Exception {
+        startGateService(2, 256, 3, 64);
+        AuditJournalService journal = newJournal();
+        service.setAuditJournal(journal);
+
+        // The selector row, plus one candidate per racing admission path: a retry-due FAILED row
+        // and a DEAD_LETTERED row, so submit, retry and redrive all meet the same fence.
+        ContactSubmissionResponse selector = deliveredRow("k-alpha-selector", "client-alpha");
+        List<String> retryCandidates = new ArrayList<>();
+        List<String> redriveCandidates = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            retryCandidates.add(failedRow("k-alpha-retry-" + i, "client-alpha").id());
+            redriveCandidates.add(deadLetteredRow("k-alpha-redrive-" + i, "client-alpha").id());
+        }
+        String spareRetry = failedRow("k-alpha-spare-retry", "client-alpha").id();
+        String spareRedrive = deadLetteredRow("k-alpha-spare-redrive", "client-alpha").id();
+        int preRaceRows = submissionRegistry().size();
+        assertThat(preRaceRows).isEqualTo(11);
+
+        dispatcher.holdAll = true;
+        int threads = 4;
+        ExecutorService callers = Executors.newFixedThreadPool(threads * 2);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<Race>> alphaRaces = new ArrayList<>();
+        List<Future<Race>> betaRaces = new ArrayList<>();
+        try {
+            for (int t = 0; t < threads; t++) {
+                final int id = t;
+                final String retryId = retryCandidates.get(t);
+                final String redriveId = redriveCandidates.get(t);
+                alphaRaces.add(callers.submit(() -> {
+                    Race race = new Race();
+                    start.await();
+                    for (int n = 0; n < 2; n++) {
+                        final int attemptIndex = n;
+                        race.attempt(() -> service.submit(
+                                request("k-alpha-race-" + id + "-" + attemptIndex, "racing suspend"),
+                                "client-alpha"));
+                    }
+                    race.attempt(() -> service.retry(retryId));
+                    race.attempt(() -> service.redrive(redriveId));
+                    return race;
+                }));
+                betaRaces.add(callers.submit(() -> {
+                    Race race = new Race();
+                    start.await();
+                    for (int n = 0; n < 4; n++) {
+                        final int attemptIndex = n;
+                        race.attempt(() -> service.submit(
+                                request("k-beta-race-" + id + "-" + attemptIndex, "unaffected client"),
+                                "client-beta"));
+                    }
+                    return race;
+                }));
+            }
+            start.countDown();
+            ContactClientDispatchGateResponse gate =
+                    service.suspendClientDispatch(selector.id(), "racing noisy sender");
+            Instant gateAt = gate.suspendedAt();
+
+            int alphaAdmitted = 0;
+            int alphaRefused = 0;
+            for (Future<Race> outcome : alphaRaces) {
+                Race race = outcome.get(30, TimeUnit.SECONDS);
+                for (ContactSubmissionResponse admitted : race.admitted) {
+                    assertThat(service.get(admitted.id()).status())
+                            .isEqualTo(ContactStatus.DISPATCHING);
+                    alphaAdmitted++;
+                }
+                for (Throwable thrown : race.refused) {
+                    assertThat(thrown).isInstanceOf(ContactDispatchSuspendedException.class);
+                    assertThat(((ContactDispatchSuspendedException) thrown).suspendedAt())
+                            .isEqualTo(gateAt);
+                    alphaRefused++;
+                }
+            }
+            // 2 submits + 1 retry + 1 redrive per racing thread: each one was either admitted
+            // before the suspend returned or refused by it, never parked half-way.
+            assertThat(alphaAdmitted + alphaRefused).isEqualTo(threads * 4);
+
+            int betaAdmitted = 0;
+            for (Future<Race> outcome : betaRaces) {
+                Race race = outcome.get(30, TimeUnit.SECONDS);
+                assertThat(race.refused).isEmpty();
+                for (ContactSubmissionResponse admitted : race.admitted) {
+                    assertThat(service.get(admitted.id()).status())
+                            .isEqualTo(ContactStatus.DISPATCHING);
+                    betaAdmitted++;
+                }
+            }
+            assertThat(betaAdmitted).isEqualTo(threads * 4);
+            assertThat(submissionRegistry())
+                    .hasSize(preRaceRows + alphaAdmitted + betaAdmitted);
+
+            // ---- After the suspend returned: nothing more is admitted for that client.
+            int rowsAtGate = submissionRegistry().size();
+            int journalAtGate = journal.size();
+            int idempotencyAtGate = idempotencyIndex().size();
+            Object pendingAtGate = readField(service, "pendingAttempts");
+            int alphaQuotaAtGate = activeSubmissionsOf("client-alpha");
+            Map<String, String> rowsSnapshotAtGate = rowSnapshot();
+
+            for (int n = 0; n < 25; n++) {
+                final int late = n;
+                assertThatThrownBy(() -> service.submit(
+                        request("k-alpha-late-" + late, "late admission"), "client-alpha"))
+                        .isInstanceOf(ContactDispatchSuspendedException.class)
+                        .satisfies(thrown -> assertThat(
+                                ((ContactDispatchSuspendedException) thrown).suspendedAt())
+                                .isEqualTo(gateAt));
+            }
+            assertThatThrownBy(() -> service.retry(spareRetry))
+                    .isInstanceOf(ContactDispatchSuspendedException.class)
+                    .satisfies(thrown -> assertThat(
+                            ((ContactDispatchSuspendedException) thrown).suspendedAt())
+                            .isEqualTo(gateAt));
+            assertThatThrownBy(() -> service.redrive(spareRedrive))
+                    .isInstanceOf(ContactDispatchSuspendedException.class)
+                    .satisfies(thrown -> assertThat(
+                            ((ContactDispatchSuspendedException) thrown).suspendedAt())
+                            .isEqualTo(gateAt));
+
+            assertThat(submissionRegistry()).hasSize(rowsAtGate);
+            assertThat(rowSnapshot()).isEqualTo(rowsSnapshotAtGate);
+            assertThat(journal.size()).isEqualTo(journalAtGate);
+            assertThat(idempotencyIndex()).hasSize(idempotencyAtGate);
+            for (int n = 0; n < 25; n++) {
+                assertThat(idempotencyIndex()).doesNotContainKey("k-alpha-late-" + n);
+            }
+            assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(pendingAtGate);
+            assertThat(activeSubmissionsOf("client-alpha")).isEqualTo(alphaQuotaAtGate);
+            Map<String, Object> gates = readField(service, "clientDispatchSuspensions");
+            assertThat(gates).as("only the raced client is gated").containsOnlyKeys("client-alpha");
+
+            // ---- A different client is still admitted while the gate is live.
+            ContactSubmissionResponse gamma = service.submit(
+                    request("k-gamma-late", "unaffected client"), "client-gamma");
+            assertThat(service.get(gamma.id()).status()).isEqualTo(ContactStatus.DISPATCHING);
+            assertThat(submissionRegistry()).hasSize(rowsAtGate + 1);
+
+            // ---- Resume: the gate map is empty again and every already-admitted attempt drains.
+            assertThat(service.resumeClientDispatch(gate.suspensionId()).suspended()).isFalse();
+            assertThat(service.clientDispatchGates()).isEmpty();
+            dispatcher.holdAll = false;
+            dispatcher.release();
+            awaitCondition(() -> Integer.valueOf(0).equals(readField(service, "pendingAttempts")));
+            for (String id : submissionRegistry().keySet()) {
+                assertThat(service.get(id).status()).isIn(ContactStatus.DELIVERED,
+                        ContactStatus.FAILED, ContactStatus.DEAD_LETTERED);
+            }
+            // The refused rows were never admitted, so they keep the shape the gate found them in.
+            assertThat(service.get(spareRetry).status()).isEqualTo(ContactStatus.FAILED);
+            assertThat(service.get(spareRedrive).status()).isEqualTo(ContactStatus.DEAD_LETTERED);
+            assertThat(service.get(spareRetry).attempt()).isEqualTo(1);
+            assertThat(service.get(spareRedrive).attempt()).isEqualTo(3);
+            assertThat((Object) readField(submissionRegistry().get(spareRedrive), "redrives"))
+                    .isEqualTo(0);
+        } finally {
+            callers.shutdownNow();
+        }
+    }
+
     // ---------------------------------------------------------------------
     //  Harness
     // ---------------------------------------------------------------------
+
+    /** One racing thread's outcome: what it admitted and what was refused. */
+    private static final class Race {
+        final List<ContactSubmissionResponse> admitted = new ArrayList<>();
+        final List<Throwable> refused = new ArrayList<>();
+
+        void attempt(java.util.function.Supplier<ContactSubmissionResponse> call) {
+            try {
+                admitted.add(call.get());
+            } catch (Throwable thrown) {
+                refused.add(thrown);
+            }
+        }
+    }
+
+    /** A delivered row owned by {@code client}. */
+    private ContactSubmissionResponse deliveredRow(String key, String client) {
+        ContactSubmissionResponse submitted = service.submit(request(key, "candidate " + key), client);
+        return pollUntil(submitted.id(), ContactStatus.DELIVERED);
+    }
+
+    /** White-box: a delivered row reshaped into the retry-due FAILED shape (the road for retry). */
+    private ContactSubmissionResponse failedRow(String key, String client) {
+        ContactSubmissionResponse delivered = deliveredRow(key, client);
+        Object row = submissionRegistry().get(delivered.id());
+        setField(row, "status", ContactStatus.FAILED);
+        setField(row, "attempt", 1);
+        setField(row, "nextRetryAt", clock.instant());
+        setField(row, "error", "attempt 1 failed");
+        return service.get(delivered.id());
+    }
+
+    /** White-box: a delivered row reshaped into DEAD_LETTERED (the road for redrive). */
+    private ContactSubmissionResponse deadLetteredRow(String key, String client) {
+        ContactSubmissionResponse delivered = deliveredRow(key, client);
+        Object row = submissionRegistry().get(delivered.id());
+        setField(row, "status", ContactStatus.DEAD_LETTERED);
+        setField(row, "attempt", 3);
+        setField(row, "maxAttempts", 3);
+        setField(row, "error", "attempt 3 failed");
+        return service.get(delivered.id());
+    }
+
+    /** Every row's observable state, so a purity assertion is a single map comparison. */
+    private Map<String, String> rowSnapshot() {
+        Map<String, String> rows = new java.util.LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : submissionRegistry().entrySet()) {
+            Object row = entry.getValue();
+            rows.put(entry.getKey(), readField(row, "status") + "|" + readField(row, "attempt")
+                    + "|" + readField(row, "redrives") + "|" + readField(row, "maxAttempts")
+                    + "|" + readField(row, "error") + "|" + readField(row, "executionLeaseExpiresAt")
+                    + "|" + readField(row, "lastHeartbeatAt") + "|" + readField(row, "nextRetryAt"));
+        }
+        return rows;
+    }
+
+    private static void setField(Object target, String name, Object value) {
+        try {
+            Field field = target.getClass().getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(target, value);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
 
     private ContactSubmissionService startGateService(int workerCount, int queueCapacity,
             int maxAttempts, int maxActive) {

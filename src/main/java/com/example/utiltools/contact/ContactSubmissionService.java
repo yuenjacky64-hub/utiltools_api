@@ -125,6 +125,10 @@ public class ContactSubmissionService {
     public static final int MAX_DISPATCH_SUSPENSION_REASON_LENGTH = 200;
     /** REQ-01 (this task): longest suspend/resume token, mirrored by the request record. */
     public static final int MAX_DISPATCH_SUSPENSION_ID_LENGTH = 64;
+    /** REQ-01 (this task): longest operator-supplied selector submissionId (bounded like the tokens). */
+    public static final int MAX_CLIENT_SELECTOR_ID_LENGTH = 64;
+    /** REQ-05 (this task): default capacity of the per-client dispatch gate map. */
+    public static final int DEFAULT_MAX_CLIENT_DISPATCH_GATES = 100;
 
     static final int MAX_ERROR_TEXT = 200;
     public static final int DEFAULT_LIST_LIMIT = 20;
@@ -165,6 +169,8 @@ public class ContactSubmissionService {
     /** Server-side total-life bound applied when a request omits {@code deadlineSeconds};
      *  {@code 0} disables it (REQ-02). */
     private final int defaultDeadlineSeconds;
+    /** REQ-05 bounded capacity of the per-client dispatch gate map. */
+    private final int maxClientDispatchGates;
     private final Clock clock;
     /** Optional audit journal; stays absent in test slices and direct construction. */
     private volatile AuditJournalService journal;
@@ -180,6 +186,16 @@ public class ContactSubmissionService {
 
     /** The active gate state (REQ-01): one release token, one instant, one bounded reason. */
     private record DispatchSuspension(String suspensionId, Instant suspendedAt, String reason) {
+    }
+
+    /**
+     * REQ-01 (this task): one live per-client gate. Keyed in
+     * {@link #clientDispatchSuspensions} by the normalized client key, which is never emitted: the
+     * operator sees only the opaque {@code suspensionId} and the selector {@code submissionId} it
+     * was opened through.
+     */
+    private record ClientDispatchSuspension(String suspensionId, String selectorSubmissionId,
+            Instant suspendedAt, String reason) {
     }
 
     /** Per-pass quarantine; a real guard with the documented defaults outside Spring (REQ-03). */
@@ -198,6 +214,14 @@ public class ContactSubmissionService {
      * #registryLock} (INV-C1).
      */
     private final LinkedHashMap<String, MutableSubmission> submissions = new LinkedHashMap<>();
+    /**
+     * REQ-01 / REQ-05 (this task): normalized client key -> live per-client gate, insertion
+     * ordered (oldest first) and bounded by {@link #maxClientDispatchGates}. Read and written only
+     * under {@link #registryLock}, so a per-client gate move and the admission it fences are one
+     * atomic step (INV-PC1).
+     */
+    private final Map<String, ClientDispatchSuspension> clientDispatchSuspensions =
+            new LinkedHashMap<>();
     /** Idempotency key -> submission id; only live rows (INV-C5). Guarded by {@link #registryLock}. */
     private final Map<String, String> idempotencyIndex = new HashMap<>();
     /** Monotone admission order; the {@code list} newest-first sort key. */
@@ -248,6 +272,8 @@ public class ContactSubmissionService {
             int maxActiveSubmissionsPerClient,
             @Value("${utiltools.contact.purge-tombstone-capacity:100}") int purgeTombstoneCapacity,
             @Value("${utiltools.contact.default-deadline-seconds:0}") int defaultDeadlineSeconds,
+            @Value("${utiltools.contact.max-client-dispatch-gates:100}")
+            int maxClientDispatchGates,
             Clock clock) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
@@ -265,7 +291,8 @@ public class ContactSubmissionService {
                 maxRedrives,
                 maxActiveSubmissionsPerClient,
                 purgeTombstoneCapacity,
-                defaultDeadlineSeconds);
+                defaultDeadlineSeconds,
+                maxClientDispatchGates);
     }
 
     /**
@@ -361,6 +388,24 @@ public class ContactSubmissionService {
             int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
             int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
             int defaultDeadlineSeconds) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity, defaultDeadlineSeconds,
+                DEFAULT_MAX_CLIENT_DISPATCH_GATES);
+    }
+
+    /**
+     * Test-visible constructor with the per-client dispatch gate capacity explicit (REQ-05):
+     * {@code maxClientDispatchGates} bounds how many per-client gates may be live at once; a
+     * non-positive value fails construction, exactly like the startup property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds, int maxClientDispatchGates) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -375,6 +420,7 @@ public class ContactSubmissionService {
         this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
         this.purgeTombstoneCapacity = purgeTombstoneCapacity;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
+        this.maxClientDispatchGates = maxClientDispatchGates;
         // REQ-02: fail startup on a non-positive quota instead of silently disabling the bound.
         if (maxActiveSubmissionsPerClient <= 0) {
             throw new IllegalStateException(
@@ -408,6 +454,13 @@ public class ContactSubmissionService {
                     "invalid contact deadline configuration: utiltools.contact."
                             + "default-deadline-seconds=" + defaultDeadlineSeconds
                             + " must be within 0.." + MAX_DEADLINE_SECONDS);
+        }
+        // REQ-05: a non-positive per-client gate capacity would silently disable the bound.
+        if (maxClientDispatchGates <= 0) {
+            throw new IllegalStateException(
+                    "invalid contact dispatch gate configuration: utiltools.contact."
+                            + "max-client-dispatch-gates=" + maxClientDispatchGates
+                            + " must be positive");
         }
         this.clock = clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
@@ -527,6 +580,133 @@ public class ContactSubmissionService {
     }
 
     /**
+     * REQ-01 / REQ-02 / REQ-05 (this task): opens one per-client admission gate. The selector
+     * {@code submissionId} resolves to its normalized client key under {@link #registryLock}, so no
+     * raw client key is an input, and the returned snapshot carries only the opaque
+     * {@code suspensionId}, the selector and the bounded reason — never the key (A-01).
+     *
+     * <p>Checks run in a fixed order so a refusal mutates nothing (INV-PC2): unknown or purged
+     * selector ({@code 404 CONTACT_SUBMISSION_NOT_FOUND}), a live process-wide gate
+     * ({@code 409} kind {@code PROCESS_WIDE_GATE_ACTIVE}), a client that is already gated
+     * ({@code 409} kind {@code ALREADY_SUSPENDED}), then the bounded gate map
+     * ({@code 409} kind {@code CLIENT_GATE_CAPACITY_EXCEEDED}, no eviction). Opening the gate
+     * rewrites no submission row, stops none of that client's already-admitted attempts and writes
+     * no audit journal entry (INV-PC4 / INV-PC6).</p>
+     *
+     * @param submissionId the operator-supplied selector submission id (1..64 printable chars)
+     * @param reason       the operator's bounded reason (1..200 printable chars)
+     * @return the newly opened per-client gate snapshot, including the release token
+     */
+    public ContactClientDispatchGateResponse suspendClientDispatch(String submissionId,
+            String reason) {
+        synchronized (registryLock) {
+            // The controller's bean validation already answered 400 for a malformed body; the
+            // service re-checks the bounds so a direct caller cannot publish unbounded text.
+            if (submissionId == null || submissionId.isBlank()
+                    || submissionId.length() > MAX_CLIENT_SELECTOR_ID_LENGTH) {
+                throw new IllegalArgumentException("submissionId must be 1..64 printable characters");
+            }
+            if (reason == null || reason.isBlank()
+                    || reason.length() > MAX_DISPATCH_SUSPENSION_REASON_LENGTH) {
+                throw new IllegalArgumentException("reason must be 1..200 printable characters");
+            }
+            MutableSubmission selector = requireSubmissionLocked(submissionId);
+            if (dispatchSuspension != null) {
+                // REQ-05: the process-wide gate overlays every client, so no per-client gate may be
+                // opened while it is active.
+                throw ContactDispatchGateConflictException
+                        .processWideGateActive(dispatchSuspension.suspendedAt());
+            }
+            String clientKey = normalizeClientKey(selector.clientKey);
+            ClientDispatchSuspension live = clientDispatchSuspensions.get(clientKey);
+            if (live != null) {
+                // REQ-02: single-winner transition - the live gate is left exactly as it is.
+                throw ContactDispatchGateConflictException.alreadySuspended(live.suspendedAt());
+            }
+            if (clientDispatchSuspensions.size() >= maxClientDispatchGates) {
+                // REQ-05: bounded state - refuse at the bound instead of evicting a live gate.
+                throw ContactDispatchGateConflictException
+                        .clientGateCapacityExceeded(maxClientDispatchGates);
+            }
+            ClientDispatchSuspension gate = new ClientDispatchSuspension(UUID.randomUUID().toString(),
+                    selector.submissionId, clock.instant(), reason);
+            clientDispatchSuspensions.put(clientKey, gate);
+            return clientGateSnapshot(gate);
+        }
+    }
+
+    /**
+     * REQ-01 (this task): the live per-client gates, oldest first. Pure read under
+     * {@link #registryLock}: nothing is gated, no row is rewritten and no journal entry is opened.
+     * The list is bounded by {@code utiltools.contact.max-client-dispatch-gates} and carries no
+     * normalized client key (A-01).
+     *
+     * @return the live per-client gate snapshots in insertion order
+     */
+    public List<ContactClientDispatchGateResponse> clientDispatchGates() {
+        synchronized (registryLock) {
+            List<ContactClientDispatchGateResponse> gates = new ArrayList<>();
+            for (ClientDispatchSuspension gate : clientDispatchSuspensions.values()) {
+                gates.add(clientGateSnapshot(gate));
+            }
+            return gates;
+        }
+    }
+
+    /**
+     * REQ-02 (this task): retires one per-client gate only for the exact live {@code suspensionId}.
+     * No live gate at all answers {@code 409} kind {@code NOT_SUSPENDED}; a stale or foreign token
+     * answers {@code 409} kind {@code TOKEN_MISMATCH} and leaves every live gate in place. The
+     * retired token is removed from the map, so a late replay can never release another client's
+     * gate (A-02). Both refusals pass {@code suspendedAt = null}: a per-client gate instant belongs
+     * to an unnamed third party and is not disclosed (INV-PC3).
+     *
+     * @param suspensionId the release token handed out by
+     *        {@link #suspendClientDispatch(String, String)}
+     * @return the retired gate echoed once with {@code suspended = false}
+     */
+    public ContactClientDispatchGateResponse resumeClientDispatch(String suspensionId) {
+        synchronized (registryLock) {
+            if (suspensionId == null || suspensionId.isBlank()
+                    || suspensionId.length() > MAX_DISPATCH_SUSPENSION_ID_LENGTH) {
+                throw new IllegalArgumentException("suspensionId must be 1..64 printable characters");
+            }
+            if (clientDispatchSuspensions.isEmpty()) {
+                throw ContactDispatchGateConflictException.notSuspended();
+            }
+            String matchedKey = null;
+            for (Map.Entry<String, ClientDispatchSuspension> entry
+                    : clientDispatchSuspensions.entrySet()) {
+                if (entry.getValue().suspensionId().equals(suspensionId)) {
+                    matchedKey = entry.getKey();
+                    break;
+                }
+            }
+            if (matchedKey == null) {
+                throw ContactDispatchGateConflictException.tokenMismatch(null);
+            }
+            ClientDispatchSuspension released = clientDispatchSuspensions.remove(matchedKey);
+            return new ContactClientDispatchGateResponse(false, released.suspensionId(),
+                    released.selectorSubmissionId(), released.suspendedAt(), released.reason());
+        }
+    }
+
+    /** REQ-01: the per-client gate projection, always read under {@link #registryLock}. */
+    private ContactClientDispatchGateResponse clientGateSnapshot(ClientDispatchSuspension gate) {
+        return new ContactClientDispatchGateResponse(true, gate.suspensionId(),
+                gate.selectorSubmissionId(), gate.suspendedAt(), gate.reason());
+    }
+
+    /**
+     * REQ-01 / REQ-06: the one client-identity normalization this task adds - the same rule
+     * {@code enqueueLocked} already applies, so a legacy null-key row is gated as
+     * {@code unknown} and never as a distinct bucket.
+     */
+    private static String normalizeClientKey(String clientKey) {
+        return clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
+    }
+
+    /**
      * REQ-02 / REQ-03 / REQ-04: the admission fence. Called at the top of every admission
      * critical section — submit, retry, redrive and the automatic-retry admission — before any
      * capacity is reserved, so a refusal mutates nothing at all: no attempt, no {@code DISPATCHING}
@@ -535,10 +715,18 @@ public class ContactSubmissionService {
      * reservation share {@link #registryLock}, a suspend that has returned can never be overtaken
      * by an admission.
      */
-    private void requireDispatchGateOpenLocked() {
+    private void requireDispatchGateOpenLocked(String clientKey) {
         DispatchSuspension gate = dispatchSuspension;
         if (gate != null) {
             throw ContactDispatchSuspendedException.suspended(gate.suspendedAt());
+        }
+        // REQ-03 (this task): the per-client gate is checked by the same fence, in the same
+        // registryLock section, so precedence is explicit - the process-wide gate always wins
+        // (INV-PC5) and a per-client refusal reuses 409 CONTACT_DISPATCH_SUSPENDED exactly.
+        ClientDispatchSuspension clientGate =
+                clientDispatchSuspensions.get(normalizeClientKey(clientKey));
+        if (clientGate != null) {
+            throw ContactDispatchSuspendedException.suspended(clientGate.suspendedAt());
         }
     }
 
@@ -612,7 +800,7 @@ public class ContactSubmissionService {
             // REQ-02 (this task): a new submission is refused while the operator gate is closed,
             // before any capacity, row, index entry, charge or journal entry exists. An idempotent
             // replay of an existing row already returned above and is therefore still served.
-            requireDispatchGateOpenLocked();
+            requireDispatchGateOpenLocked(resolvedClient);
             reserveAdmissionLocked(resolvedClient);
             MutableSubmission submission = new MutableSubmission(UUID.randomUUID().toString(), name,
                     email, message, key, fingerprint, admittedAt,
@@ -860,7 +1048,7 @@ public class ContactSubmissionService {
             // REQ-02 (this task): a manual retry is refused while the operator gate is closed.
             // The check runs before the row is snapshotted or any counter is touched, and it sits
             // outside the try below so the refusal is never journaled (INV-G2).
-            requireDispatchGateOpenLocked();
+            requireDispatchGateOpenLocked(submission.clientKey);
             int nextAttempt = submission.attempt + 1;
             // REQ-01 (this task): the retrying caller's request id is captured here, under the
             // lock, before the attempt is handed to the executor.
@@ -966,7 +1154,7 @@ public class ContactSubmissionService {
             // REQ-02 (this task): a redrive is refused while the operator gate is closed, before
             // the attempt budget could be extended or the redrive counter spent. Outside the try
             // below, so the refusal opens and closes no journal entry (INV-G2).
-            requireDispatchGateOpenLocked();
+            requireDispatchGateOpenLocked(submission.clientKey);
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
             String previousError = submission.error;
@@ -1456,7 +1644,7 @@ public class ContactSubmissionService {
             // attempt is admitted or any counter is touched. It sits outside the try below so the
             // deferral writes no journal entry (INV-G2); the scanner's per-row catch pushes the
             // row's nextRetryAt to the next backoff slot.
-            requireDispatchGateOpenLocked();
+            requireDispatchGateOpenLocked(submission.clientKey);
             nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;

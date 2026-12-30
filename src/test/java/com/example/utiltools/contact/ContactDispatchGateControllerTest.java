@@ -7,17 +7,28 @@ import com.example.utiltools.ratelimit.RateLimitProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.validation.annotation.Validated;
+import org.springframework.validation.beanvalidation.MethodValidationInterceptor;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -56,6 +67,7 @@ class ContactDispatchGateControllerTest {
     private GateDispatcher dispatcher;
     private AuditJournalService journal;
     private ContactSubmissionService service;
+    private ContactDispatchGateController gateController;
     private MockMvc mockMvc;
 
     @BeforeEach
@@ -66,8 +78,15 @@ class ContactDispatchGateControllerTest {
         service = new ContactSubmissionService(dispatcher, 1, 8, 0L, 2, 30, 1000, 0, clock,
                 1000, 8000, 1000, 3, 5);
         service.setAuditJournal(journal);
+        // Spring Boot's MethodValidationPostProcessor proxies @Validated controllers, so a
+        // malformed {suspensionId} path variable raises ConstraintViolationException; mirror that
+        // proxy here so the 400 validation branch is proven on the route.
+        ProxyFactory proxyFactory = new ProxyFactory(new ContactDispatchGateController(service));
+        proxyFactory.setProxyTargetClass(true);
+        proxyFactory.addAdvice(new MethodValidationInterceptor());
+        gateController = (ContactDispatchGateController) proxyFactory.getProxy();
         mockMvc = MockMvcBuilders.standaloneSetup(
-                        new ContactDispatchGateController(service),
+                        gateController,
                         new ContactController(service, new RateLimitProperties(
                                 true, 1000, 60_000L, 30_000L, 1000, false)))
                 .setControllerAdvice(new GlobalExceptionHandler())
@@ -393,6 +412,252 @@ class ContactDispatchGateControllerTest {
         assertThat(released.getResponse().getContentAsString()).doesNotContain(token);
     }
 
+    /**
+     * DOD-01 / REQ-01: the three per-client routes are published with validated request records
+     * and OpenAPI metadata, and every response and conflict detail stays payload-free - no
+     * component carries the normalized client key the selector submission resolves to.
+     */
+    @Test
+    @DisplayName("REQ-01/DOD-01: the per-client gate routes expose validated records, OpenAPI metadata and leak no client key")
+    void clientGateRoutesExposeValidatedRecordsAndLeakNoClientKey() throws Exception {
+        String clientKey = "10.7.0.1";
+        String idA = jsonText(submitFrom(clientKey, "k-a", "noisy client row"), "id");
+        assertThat(awaitStatus(idA, ContactStatus.DELIVERED).attempt()).isEqualTo(1);
+
+        // -- GET /clients with no per-client gate: an empty list, mutating nothing.
+        mockMvc.perform(get(BASE + "/clients"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // -- 200: POST /clients opens one gate addressed only by the selector submission id.
+        MvcResult opened = mockMvc.perform(post(BASE + "/clients")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"submissionId\":\"" + idA + "\",\"reason\":\"noisy client\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.suspended").value(true))
+                .andExpect(jsonPath("$.data.submissionId").value(idA))
+                .andExpect(jsonPath("$.data.reason").value("noisy client"))
+                .andReturn();
+        String token = jsonText(opened, "suspensionId");
+        String suspendedAt = jsonText(opened, "suspendedAt");
+        assertThat(token).isNotBlank();
+        assertThat(suspendedAt).isNotBlank();
+        assertThat(jsonData(opened).keySet())
+                .containsExactlyInAnyOrder("suspended", "suspensionId", "submissionId",
+                        "suspendedAt", "reason");
+        assertThat(opened.getResponse().getContentAsString()).doesNotContain(clientKey);
+
+        // -- 200: GET /clients lists exactly that gate, still without the client key.
+        MvcResult listed = mockMvc.perform(get(BASE + "/clients"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].suspended").value(true))
+                .andExpect(jsonPath("$.data[0].suspensionId").value(token))
+                .andExpect(jsonPath("$.data[0].submissionId").value(idA))
+                .andExpect(jsonPath("$.data[0].suspendedAt").value(suspendedAt))
+                .andExpect(jsonPath("$.data[0].reason").value("noisy client"))
+                .andReturn();
+        assertThat(listed.getResponse().getContentAsString())
+                .doesNotContain(clientKey)
+                .doesNotContain("clientKey");
+
+        // -- 409 ALREADY_SUSPENDED: kind + suspendedAt only, and still no client key.
+        MvcResult duplicate = mockMvc.perform(post(BASE + "/clients")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"submissionId\":\"" + idA + "\",\"reason\":\"second\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_DISPATCH_GATE_CONFLICT"))
+                .andExpect(jsonPath("$.details.kind").value("ALREADY_SUSPENDED"))
+                .andExpect(jsonPath("$.details.suspendedAt").value(suspendedAt))
+                .andReturn();
+        assertThat(jsonDetails(duplicate).keySet())
+                .containsExactlyInAnyOrder("kind", "suspendedAt");
+        assertThat(duplicate.getResponse().getContentAsString()).doesNotContain(clientKey);
+
+        // -- 409 TOKEN_MISMATCH: the stale token discloses nothing either.
+        MvcResult mismatch = mockMvc.perform(post(BASE + "/clients/stale-token/resume"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONTACT_DISPATCH_GATE_CONFLICT"))
+                .andExpect(jsonPath("$.details.kind").value("TOKEN_MISMATCH"))
+                .andReturn();
+        assertThat(jsonDetails(mismatch).keySet())
+                .containsExactlyInAnyOrder("kind", "suspendedAt");
+        assertThat(mismatch.getResponse().getContentAsString()).doesNotContain(clientKey);
+
+        // -- 200: the exact live token retires the gate; the echo is key-free as well.
+        MvcResult resumed = mockMvc.perform(post(BASE + "/clients/" + token + "/resume"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.suspended").value(false))
+                .andExpect(jsonPath("$.data.submissionId").value(idA))
+                .andExpect(jsonPath("$.data.suspendedAt").value(suspendedAt))
+                .andReturn();
+        assertThat(jsonData(resumed).keySet())
+                .containsExactlyInAnyOrder("suspended", "suspensionId", "submissionId",
+                        "suspendedAt", "reason");
+        assertThat(resumed.getResponse().getContentAsString()).doesNotContain(clientKey);
+        mockMvc.perform(get(BASE + "/clients"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // -- 409 NOT_SUSPENDED: nothing live left to resume, detail is kind only.
+        MvcResult released = mockMvc.perform(post(BASE + "/clients/" + token + "/resume"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONTACT_DISPATCH_GATE_CONFLICT"))
+                .andExpect(jsonPath("$.details.kind").value("NOT_SUSPENDED"))
+                .andReturn();
+        assertThat(released.getResponse().getContentAsString())
+                .doesNotContain(clientKey)
+                .doesNotContain(token);
+
+        // -- DOD-01 metadata: @Validated controller, OpenAPI annotations on all three routes and
+        //    a fully constrained selector/reason request record.
+        Class<?> controllerType = AopUtils.getTargetClass(gateController);
+        assertThat(controllerType).isEqualTo(ContactDispatchGateController.class);
+        assertThat(controllerType.isAnnotationPresent(Validated.class)).isTrue();
+        assertThat(controllerType.getAnnotation(Tag.class)).isNotNull();
+        Method suspendClient = controllerType.getMethod("suspendClient",
+                ContactClientDispatchSuspendRequest.class);
+        Method listClients = controllerType.getMethod("clientGates");
+        Method resumeClient = controllerType.getMethod("resumeClient", String.class);
+        for (Method route : List.of(suspendClient, listClients, resumeClient)) {
+            assertThat(route.getAnnotation(Operation.class)).isNotNull();
+            assertThat(route.getAnnotation(ApiResponses.class).value()).isNotEmpty();
+        }
+        assertThat(suspendClient.getAnnotation(ApiResponses.class).value())
+                .extracting(io.swagger.v3.oas.annotations.responses.ApiResponse::responseCode)
+                .contains("200", "400", "404", "409");
+        for (String component : List.of("submissionId", "reason")) {
+            Field field = ContactClientDispatchSuspendRequest.class.getDeclaredField(component);
+            assertThat(field.getAnnotation(NotBlank.class)).isNotNull();
+            assertThat(field.getAnnotation(Size.class)).isNotNull();
+            assertThat(field.getAnnotation(Pattern.class)).isNotNull();
+        }
+
+        // The gate moves are in-memory only: one delivered attempt, one journal entry, nothing else.
+        assertThat(journal.size()).isEqualTo(1);
+        assertThat(service.clientDispatchGates()).isEmpty();
+    }
+
+    /**
+     * DOD-05 / REQ-01 / REQ-02 / REQ-05: the per-client envelopes answer 200 and 409 as
+     * documented, reject a malformed {@code submissionId}, {@code reason} or {@code suspensionId}
+     * with 400 {@code VALIDATION_ERROR} before any gate state is touched, and answer 404
+     * {@code CONTACT_SUBMISSION_NOT_FOUND} for a selector submission that is missing or purged.
+     */
+    @Test
+    @DisplayName("REQ-01/DOD-05: the per-client envelopes validate their input and answer 404 for a missing or purged selector")
+    void clientGateEnvelopesValidationAndSelectorNotFound() throws Exception {
+        // -- 404: an unknown selector submission opens nothing.
+        mockMvc.perform(post(BASE + "/clients").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"submissionId\":\"no-such-submission\","
+                                + "\"reason\":\"noisy client\"}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_SUBMISSION_NOT_FOUND"));
+        assertThat(service.clientDispatchGates()).isEmpty();
+
+        // -- 400 VALIDATION_ERROR: malformed selector and reason bodies, refused before the
+        //    registry or the gate map is read.
+        for (String invalid : List.of(
+                "{}",
+                "{\"reason\":\"no selector\"}",
+                "{\"submissionId\":\"   \",\"reason\":\"blank selector\"}",
+                "{\"submissionId\":\"" + "x".repeat(65) + "\",\"reason\":\"oversized selector\"}",
+                "{\"submissionId\":\"id-a\"}",
+                "{\"submissionId\":\"id-a\",\"reason\":\"   \"}",
+                "{\"submissionId\":\"id-a\",\"reason\":\"" + "r".repeat(201) + "\"}",
+                "{\"submissionId\":\"id-a\",\"reason\":\"line\\nbreak\"}")) {
+            mockMvc.perform(post(BASE + "/clients").contentType(MediaType.APPLICATION_JSON)
+                            .content(invalid))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details").isArray());
+        }
+        assertThat(service.clientDispatchGates()).isEmpty();
+
+        // The selector row used by the 200 and 409 envelopes below.
+        String idA = jsonText(submitFrom("10.7.0.2", "k-selectable", "selectable row"), "id");
+        assertThat(awaitStatus(idA, ContactStatus.DELIVERED).attempt()).isEqualTo(1);
+
+        // -- 409 PROCESS_WIDE_GATE_ACTIVE: the process-wide gate takes precedence, and the 409
+        //    carries the already-published process-wide instant only.
+        MvcResult global = mockMvc.perform(post(BASE + "/suspend")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"delivery seam failing\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String globalToken = jsonText(global, "suspensionId");
+        String globalSuspendedAt = jsonText(global, "suspendedAt");
+        MvcResult refused = mockMvc.perform(post(BASE + "/clients")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"submissionId\":\"" + idA + "\",\"reason\":\"noisy client\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_DISPATCH_GATE_CONFLICT"))
+                .andExpect(jsonPath("$.details.kind").value("PROCESS_WIDE_GATE_ACTIVE"))
+                .andExpect(jsonPath("$.details.suspendedAt").value(globalSuspendedAt))
+                .andReturn();
+        assertThat(jsonDetails(refused).keySet())
+                .containsExactlyInAnyOrder("kind", "suspendedAt");
+        assertThat(refused.getResponse().getContentAsString()).doesNotContain("10.7.0.2");
+        assertThat(service.clientDispatchGates()).isEmpty();
+        mockMvc.perform(post(BASE + "/resume").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"suspensionId\":\"" + globalToken + "\"}"))
+                .andExpect(status().isOk());
+
+        // -- 200: with the process-wide gate released the per-client suspend succeeds.
+        MvcResult opened = mockMvc.perform(post(BASE + "/clients")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"submissionId\":\"" + idA + "\",\"reason\":\"noisy client\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.suspended").value(true))
+                .andReturn();
+        String token = jsonText(opened, "suspensionId");
+        assertThat(token).isNotBlank();
+
+        // -- 409 NOT_SUSPENDED is unreachable while a gate is live: a foreign token answers
+        //    TOKEN_MISMATCH, so the malformed-token 400 path is only about the path variable.
+        MvcResult mismatch = mockMvc.perform(post(BASE + "/clients/wrong-token/resume"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONTACT_DISPATCH_GATE_CONFLICT"))
+                .andExpect(jsonPath("$.details.kind").value("TOKEN_MISMATCH"))
+                .andReturn();
+        assertThat(jsonDetails(mismatch).keySet())
+                .containsExactlyInAnyOrder("kind", "suspendedAt");
+
+        // -- 400: an oversized suspensionId path variable never reaches the gate map.
+        mockMvc.perform(post(BASE + "/clients/" + "t".repeat(65) + "/resume"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details").isArray());
+        assertThat(service.clientDispatchGates()).hasSize(1);
+        assertThat(service.clientDispatchGates().get(0).suspensionId()).isEqualTo(token);
+
+        // -- 409 NOT_SUSPENDED, then a purged selector: both leave the gate map as it was.
+        mockMvc.perform(post(BASE + "/clients/" + token + "/resume"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.suspended").value(false));
+        mockMvc.perform(post(BASE + "/clients/" + token + "/resume"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.details.kind").value("NOT_SUSPENDED"));
+        // Purge the selector row, exactly as the retention sweep would: the id now answers 404.
+        assertThat(submissionRegistry().remove(idA)).isNotNull();
+        mockMvc.perform(post(BASE + "/clients").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"submissionId\":\"" + idA + "\",\"reason\":\"noisy client\"}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("CONTACT_SUBMISSION_NOT_FOUND"));
+        assertThat(service.clientDispatchGates()).isEmpty();
+    }
+
     // ---------------------------------------------------------------------
     //  Harness
     // ---------------------------------------------------------------------
@@ -404,6 +669,18 @@ class ContactDispatchGateControllerTest {
 
     private MvcResult submit(String key, String message) throws Exception {
         return mockMvc.perform(post(SUBMISSIONS).contentType(MediaType.APPLICATION_JSON)
+                        .content(body(key, message)))
+                .andExpect(status().isAccepted())
+                .andReturn();
+    }
+
+    /** A submit from an explicit caller address, so per-client gates can address two clients. */
+    private MvcResult submitFrom(String remoteAddr, String key, String message) throws Exception {
+        return mockMvc.perform(post(SUBMISSIONS).contentType(MediaType.APPLICATION_JSON)
+                        .with(request -> {
+                            request.setRemoteAddr(remoteAddr);
+                            return request;
+                        })
                         .content(body(key, message)))
                 .andExpect(status().isAccepted())
                 .andReturn();
@@ -464,6 +741,17 @@ class ContactDispatchGateControllerTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> details = (Map<String, Object>) node;
         return details;
+    }
+
+    /** The {@code data} object of a successful JSON response body. */
+    private Map<String, Object> jsonData(MvcResult result) throws Exception {
+        Map<String, Object> body = objectMapper
+                .readValue(result.getResponse().getContentAsString(), Map.class);
+        Object node = body.get("data");
+        assertThat(node).isInstanceOf(Map.class);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> data = (Map<String, Object>) node;
+        return data;
     }
 
     private int activeRows() {

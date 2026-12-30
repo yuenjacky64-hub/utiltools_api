@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1632%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1638%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1632 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1638 unit and integration tests)
 
 ---
 
@@ -243,6 +243,9 @@ utiltools_api/
 | `GET` | `/api/v1/utils/contact/dispatch` | Read-only snapshot of the process-wide admission suspension gate: `suspended`, plus `suspensionId`, `suspendedAt` and `reason` while it is active (`suspended=false` and the gate fields omitted after a resume); never suspends, resumes, retries or mutates a submission row and writes no journal entry |
 | `POST` | `/api/v1/utils/contact/dispatch/suspend` | Fence the gate with a caller-supplied `reason` of `1..200` printable characters: `200` with the active gate snapshot and a fresh `suspensionId`; `400` `VALIDATION_ERROR` for a missing, blank, oversize or control-character reason; `409` `CONTACT_DISPATCH_GATE_CONFLICT` (`details.kind` `ALREADY_SUSPENDED`) while a gate is already active, leaving the gate snapshot unchanged. Already-admitted `QUEUED`/`DISPATCHING` attempts keep dispatching, heartbeating, cancelling and being reaped; only new admissions are refused, and no row is rewritten |
 | `POST` | `/api/v1/utils/contact/dispatch/resume` | Release the gate with the exact active `suspensionId`: `200` with `suspended=false` and the gate fields omitted; `400` `VALIDATION_ERROR` for a missing or blank token; `409` `CONTACT_DISPATCH_GATE_CONFLICT` with `details.kind` `TOKEN_MISMATCH` (a stale token) or `NOT_SUSPENDED` (no gate active), leaving the gate snapshot unchanged; after resume a due retry resumes at its `nextRetryAt` slot and no submission row is rewritten |
+| `POST` | `/api/v1/utils/contact/dispatch/clients` | Suspend admissions for **one** client: body `{ "submissionId": "<selector>", "reason": "<1..200 printable chars>" }` resolves the selector submission to its normalized client key and answers `200` with `suspended=true`, the opaque `suspensionId`, the selector `submissionId`, `suspendedAt` and `reason` — never the client key; `400` `VALIDATION_ERROR` for a blank or oversize `submissionId` or a missing, blank, oversize or control-character `reason`; `404` `CONTACT_SUBMISSION_NOT_FOUND` for a missing or purged selector; `409` `CONTACT_DISPATCH_GATE_CONFLICT` with `details.kind` `PROCESS_WIDE_GATE_ACTIVE` (the process-wide gate is active), `ALREADY_SUSPENDED` (that client already has a gate) or `CLIENT_GATE_CAPACITY_EXCEEDED` (the bounded gate map is full — nothing is evicted). Drain-not-drop: already-admitted `QUEUED`/`DISPATCHING` attempts keep dispatching, heartbeating, cancelling and being reaped, other clients are unaffected, and no submission row or journal entry is written |
+| `GET` | `/api/v1/utils/contact/dispatch/clients` | Read-only list of the active per-client gates, oldest first, bounded by `utiltools.contact.max-client-dispatch-gates` (default `100`): each element carries `suspensionId`, the selector `submissionId`, `suspendedAt` and `reason` and **never** the normalized client key; never suspends, resumes or rewrites a submission row |
+| `POST` | `/api/v1/utils/contact/dispatch/clients/{suspensionId}/resume` | Release one client's gate with the exact live `suspensionId`: `200` with `suspended=false` and the retired gate echoed; `400` `VALIDATION_ERROR` for a blank token; `409` `CONTACT_DISPATCH_GATE_CONFLICT` with `details.kind` `TOKEN_MISMATCH` (a stale or retired token — a retired token can never release another client's gate) or `NOT_SUSPENDED` (no gate for that selector), leaving the gate map unchanged; a due retry for that client is admitted again at its `nextRetryAt` slot and no submission row is rewritten |
 | `GET` | `/api/v1/utils/maintenance/scheduler` | Read-only scheduler status: configured `poolSize`, `threadNamePrefix`, `awaitTerminationSeconds`, plus live `activeThreadCount`, `completedTaskCount`, `queueDepth`; never schedules, cancels, or mutates a maintenance pass |
 | `GET` | `/api/v1/utils/maintenance/passes` | Read-only per-pass quarantine status: one row per maintenance pass with `state` (`CLOSED` / `OPEN` / `HALF_OPEN`), `consecutiveFailures`, `lastOutcome`, `lastFailureAt`, `lastSuccessAt`, `nextProbeAt`, `succeeded`, `failed`, `skipped`, `suspended`, `lastSuspendedAt`, `abandonedAttemptId` (the wedged attempt, when one is alive), `detaches`, `lastDetachAt`, the per-pass gate view `passSuspended`, `passSuspensionId`, `passSuspendedAt`, `passSuspensionReason`, `passSuspendedTicks`, `lastPassSuspendedAt` (the pass's *own* gate, independent of the process-wide one), plus `auditSize`, `auditCapacity`, a bounded (`<= 20`) `recentTransitions` list of `at`, `pass`, `from`, `to`, `trigger`, and the process-wide `suspension` gate (`suspended`, `suspensionId`, `suspendedAt`, `reason`); never schedules, cancels, resets, suspends or mutates a maintenance pass |
 | `POST` | `/api/v1/utils/maintenance/passes/{pass}/reset` | The only exit from a quarantined pass that has no probe in flight: one audited `OPEN` -> `CLOSED` transition (`200` with the updated pass row) gated on the operator's observed `expectedState` (`OPEN`) and `expectedConsecutiveFailures` (positive int); `400` `VALIDATION_ERROR` for a malformed body, `400` `BAD_REQUEST` for an unknown pass, `409` `PASS_RESET_CONFLICT` for a stale expectation, a live `HALF_OPEN` probe lease or a still-alive timed-out attempt |
@@ -4196,6 +4199,24 @@ retry only defers itself to the next backoff slot). The gate **drains, it never 
 already-admitted `QUEUED` / `DISPATCHING` attempts keep dispatching, heartbeating, cancelling and
 being reaped, deadline expiry and lease reaping continue, and neither suspend nor resume rewrites a
 submission row. It is process-wide in-memory state, so a process restart releases the gate.
+
+**Per-client dispatch gates** (`POST` / `GET /api/v1/utils/contact/dispatch/clients` and
+`POST /api/v1/utils/contact/dispatch/clients/{suspensionId}/resume`) narrow that refusal to a single
+client without changing the admission path. A suspend names an existing submission as its selector,
+which is resolved to the normalized client key under `registryLock`, and answers with an opaque
+`suspensionId` plus the selector — the client key itself is never returned in a response or in a
+conflict detail, so operators can identify a gate without being handed raw client identifiers. The
+gate map is bounded by `utiltools.contact.max-client-dispatch-gates` (default `100`, must be
+positive at startup): when it is full a suspend is refused `409`
+`CONTACT_DISPATCH_GATE_CONFLICT` (`details.kind` `CLIENT_GATE_CAPACITY_EXCEEDED`) and nothing is
+evicted. Precedence is explicit: while the **process-wide** gate is active a per-client suspend is
+refused `409` `PROCESS_WIDE_GATE_ACTIVE`, whereas a process-wide suspend may overlay existing
+per-client gates and its resume leaves them intact. Once a per-client suspend returns, no later
+admission for that client can reserve capacity — submit, retry, redrive and the automatic retry scan
+all answer `409` `CONTACT_DISPATCH_SUSPENDED` (a due automatic retry defers itself) with no quota,
+attempt, redrive, idempotency or journal mutation — while a different client, and every
+already-admitted `QUEUED` / `DISPATCHING` attempt of the suspended client, keeps running. These gates
+are also in-memory state, so a process restart releases them.
 
 Lease expiry reclaims the **worker**, not just the registry row. `ContactDispatcher.dispatch` is
 allowed to block, and the attempt's execution lease (`utiltools.contact.execution-lease-seconds`)

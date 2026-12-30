@@ -21,7 +21,11 @@ public class ContactDispatchGateConflictException extends RuntimeException {
     public enum Kind {
         ALREADY_SUSPENDED,
         TOKEN_MISMATCH,
-        NOT_SUSPENDED
+        NOT_SUSPENDED,
+        /** REQ-05: a per-client gate cannot be opened while the process-wide gate is active. */
+        PROCESS_WIDE_GATE_ACTIVE,
+        /** REQ-05: the bounded per-client gate map is full; nothing is evicted. */
+        CLIENT_GATE_CAPACITY_EXCEEDED
     }
 
     private final Kind kind;
@@ -50,6 +54,29 @@ public class ContactDispatchGateConflictException extends RuntimeException {
     public static ContactDispatchGateConflictException notSuspended() {
         return new ContactDispatchGateConflictException(
                 "contact dispatch is not suspended", Kind.NOT_SUSPENDED, null);
+    }
+
+    /**
+     * REQ-05: the process-wide gate is live, so no per-client gate may be opened under it. The
+     * carried instant is the process-wide gate's own opening instant, which the
+     * {@code GET /api/v1/utils/contact/dispatch} route already publishes.
+     */
+    public static ContactDispatchGateConflictException processWideGateActive(Instant suspendedAt) {
+        return new ContactDispatchGateConflictException(
+                "a per-client gate cannot be opened while the process-wide gate is suspended",
+                Kind.PROCESS_WIDE_GATE_ACTIVE, suspendedAt);
+    }
+
+    /**
+     * REQ-05: the per-client gate map is at its bounded capacity, so the request is refused
+     * instead of evicting a live gate. No instant is carried: the refusal belongs to no gate.
+     */
+    public static ContactDispatchGateConflictException clientGateCapacityExceeded(
+            int maxClientDispatchGates) {
+        return new ContactDispatchGateConflictException(
+                "the per-client dispatch gate capacity is exhausted: "
+                        + "utiltools.contact.max-client-dispatch-gates=" + maxClientDispatchGates,
+                Kind.CLIENT_GATE_CAPACITY_EXCEEDED, null);
     }
 
     public Kind kind() {
