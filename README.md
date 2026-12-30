@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1660%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1663%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1660 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1663 unit and integration tests)
 
 ---
 
@@ -193,7 +193,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |
 | `POST` | `/api/v1/utils/json/unescape` | Decode exactly one JSON string token back into the original text, rejecting non-string values, malformed escapes and trailing tokens with 400 `BAD_REQUEST`, journalled as `JSON_UNESCAPE` |
 | `POST` | `/api/v1/utils/json/summary` | Report the structural shape of one document: `rootType`, `maxDepth` (root = 1), `totalNodes`, per-node-type counts, `leafCount` and `distinctKeys`; malformed JSON, depth above 64 or more than 100,000 nodes are rejected with 400 `BAD_REQUEST`, journalled as `JSON_SUMMARY` |
-| `POST` | `/api/v1/utils/text/transform` | Apply a deterministic case/format operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`) to a string |
+| `POST` | `/api/v1/utils/text/transform` | Apply a deterministic case/format operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`) to a string; results over the 1,000,000-character bound (UTF-16 units) are rejected with `400 BAD_REQUEST`, message `transformed result exceeds 1000000 characters`; journalled as `TEXT_TRANSFORM` |
 | `POST` | `/api/v1/utils/text/normalize` | Compose or decompose Unicode text with `java.text.Normalizer` in form `NFC`, `NFD`, `NFKC` or `NFKD` (matched case-insensitively), echoing the form, the result, `changed` and the code-point `length`; a result that would exceed the 1,000,000-character bound is rejected with `400 BAD_REQUEST`; journalled as `TEXT_NORMALIZE` |
 | `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware); `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it); journalled as `TEXT_STATS` |
 | `POST` | `/api/v1/utils/text/truncate` | Bound text to maxLength code points, appending an ellipsis without splitting surrogate pairs; wordBoundary is required |
@@ -2998,6 +2998,12 @@ curl -X POST http://localhost:8080/api/v1/utils/text/transform \
 
 `length` is the **Unicode code-point count of `result`** (an emoji counts once), and `changed` is
 `true` when `result` differs from the supplied `text`.
+
+A result of up to `1000000` UTF-16 units is accepted. A longer result is rejected with `400`
+`BAD_REQUEST` and message `transformed result exceeds 1000000 characters`, journalled as
+`TEXT_TRANSFORM` with state `FAILED`. The bound applies to the *result*, not only to the input,
+because case mapping can expand text: `UPPER` on 500,001 U+00DF characters (`ß`) yields 1,000,002
+UTF-16 units and is rejected, while 500,000 of them yield exactly 1,000,000 and are accepted.
 
 #### Normalize
 

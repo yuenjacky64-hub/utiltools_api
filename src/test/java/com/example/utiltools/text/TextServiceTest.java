@@ -198,6 +198,34 @@ class TextServiceTest {
     }
 
     @Test
+    @DisplayName("a transform result of exactly 1,000,000 UTF-16 units is accepted")
+    void shouldAcceptTransformResultAtExactBound() {
+        // Each U+00DF (sharp s) upper-cases to two ASCII characters, so 500_000 of them
+        // produce exactly 1_000_000 UTF-16 units - the bound is inclusive.
+        String text = "\u00df".repeat(500_000);
+
+        TextTransformResponse response = service.transform(new TextTransformRequest(text, "UPPER"));
+
+        assertThat(response.result()).hasSize(1_000_000);
+        assertThat(response.result()).isEqualTo("SS".repeat(500_000));
+        assertThat(response.changed()).isTrue();
+        assertThat(response.length()).isEqualTo(1_000_000);
+        assertThat(response.operation()).isEqualTo("UPPER");
+    }
+
+    @Test
+    @DisplayName("a transform result past the bound is rejected and echoes no input text")
+    void shouldRejectOversizedTransformResult() {
+        // 500_001 U+00DF upper-case to 1_000_002 UTF-16 units, two past the bound.
+        String text = "\u00df".repeat(500_001);
+
+        assertThatThrownBy(() -> service.transform(new TextTransformRequest(text, "UPPER")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("transformed result exceeds 1000000 characters")
+                .hasMessageNotContaining("\u00df");
+    }
+
+    @Test
     @DisplayName("blank text and an unknown form are rejected by the request contract")
     void shouldRejectBlankTextAndUnknownForm() {
         try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
