@@ -7194,4 +7194,353 @@ class BatchHashJobServiceTest {
         assertThat(service.listJobs(null, 20)).extracting(BatchHashJobResponse::deadlineAt)
                 .containsExactly(accepted.deadlineAt());
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Operator-fenced force-cancel of stuck CANCELLING jobs (UTILTOOLS-229): REQ-01 … REQ-05.
+    // ---------------------------------------------------------------------------------------------
+
+    /** Force-cancel fixture: explicit lease, mutable clock, journal and per-client floor. */
+    private BatchHashJobService forceCancelService(CryptoService crypto, int workerCount, int queueCapacity,
+            int maxAttempts, int maxActiveJobsPerClient, MutableJobClock clock,
+            AuditJournalService journal) {
+        return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, maxAttempts, LEASE_SECONDS,
+                5000, maxActiveJobsPerClient, clock, journal);
+    }
+
+    /**
+     * Everything a refused force-cancel must leave byte-identical: every registry row, the three
+     * counters, the attempt's journal rows, the bounded operator log and the listing projection.
+     */
+    private List<Object> forceCancelState(String clientKey, String jobId, AuditJournalService journal) {
+        return List.of(jobRowSnapshot(), service.activeJobsForClient(clientKey),
+                service.reservedCapacityForTests(), service.runningJobsForClient(clientKey),
+                batchHashEntries(journal, jobId).size(), service.forceCancelLog(100),
+                service.listJobs(null, BatchHashJobService.MAX_LIST_LIMIT));
+    }
+
+    /**
+     * DOD-01 / REQ-01, REQ-02: a {@code CANCELLING} job whose worker is wedged behind a live lease is
+     * finalized {@code CANCELLED} by the operator fence, releases the quota, the reserved capacity unit
+     * and the running slot exactly once, closes the attempt's {@code BATCH_HASH} entry once, records
+     * exactly one payload-free force-cancel row - and the wedged worker's late completion publishes
+     * nothing and releases nothing again.
+     */
+    @Test
+    @DisplayName("force-cancel - a stuck CANCELLING job is finalized once and the wedged worker's late result is fenced")
+    void shouldForceCancelCancellingJobWithLiveLeaseAndBlockLateWorker() throws Exception {
+        AuditJournalService journal = newJournal();
+        MutableJobClock clock = new MutableJobClock(LEASE_START);
+        LeaseCryptoService crypto = new LeaseCryptoService("stalled");
+        String client = "198.51.100.61";
+        service = forceCancelService(crypto, 1, 10, 3, 1, clock, journal);
+
+        BatchHashJobResponse accepted = service.submit(
+                new BatchHashRequest("SHA-256", List.of("stalled", "tail"), null, null), client);
+        assertThat(crypto.awaitEntered("stalled")).isTrue();
+        assertThat(awaitRunningAttempt(accepted.jobId(), 1).status()).isEqualTo(JobStatus.RUNNING);
+
+        // DELETE only moves RUNNING -> CANCELLING: the wedged worker never reaches a checkpoint, so
+        // the job keeps its quota charge, its reserved-capacity unit and its running slot.
+        BatchHashJobResponse cancelling = service.cancel(accepted.jobId());
+        assertThat(cancelling.status()).isEqualTo(JobStatus.CANCELLING);
+        assertThat(service.activeJobsForClient(client)).isEqualTo(1);
+        assertThat(service.reservedCapacityForTests()).isEqualTo(1);
+        assertThat(service.runningJobsForClient(client)).isEqualTo(1);
+
+        BatchHashJobResponse cancelled = service.forceCancel(accepted.jobId(), 1,
+                "worker wedged behind a stalled hash");
+        assertThat(cancelled.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(cancelled.error()).isNull();
+        assertThat(cancelled.results()).isNull(); // a withdrawal never publishes partial digests
+        assertThat(cancelled.completedItems()).isZero();
+        assertThat(cancelled.completedAt()).isEqualTo(clock.instant());
+        assertThat(cancelled.executionLeaseExpiresAt()).isNull(); // the lease is cleared
+        assertThat(cancelled.lastHeartbeatAt()).isNull();
+        assertThat(cancelled.attempts()).hasSize(1);
+        assertThat(cancelled.attempts().get(0).status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(cancelled.attempts().get(0).completedAt()).isEqualTo(clock.instant());
+        // Each counter was released exactly once by the single writer that won.
+        assertThat(service.activeJobsForClient(client)).isZero();
+        assertThat(service.reservedCapacityForTests()).isZero();
+        assertThat(service.runningJobsForClient(client)).isZero();
+        // The pending attempt's BATCH_HASH entry is closed exactly once, as the cancelled outcome.
+        List<AuditEntry> entries = batchHashEntries(journal, accepted.jobId());
+        assertThat(entries).hasSize(1);
+        assertThat(entries.get(0).state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entries.get(0).result().path("outcome").asText()).isEqualTo("CANCELLED");
+        // REQ-03: one payload-free record carrying the observed and written statuses and the reason.
+        assertThat(service.forceCancelLog(20)).containsExactly(new JobForceCancelRecord(accepted.jobId(), 1,
+                JobStatus.CANCELLING, JobStatus.CANCELLED, 0, 0, "worker wedged behind a stalled hash",
+                clock.instant()));
+        assertThat(service.getJob(accepted.jobId())).isEqualTo(cancelled);
+
+        // The wedged worker now returns: its late completion must publish nothing and release nothing.
+        crypto.unblock("stalled");
+        // A sentinel job on the same single worker proves the wedged attempt has fully returned.
+        BatchHashJobResponse sentinel = awaitStatus(service.submit(
+                new BatchHashRequest("SHA-256", List.of("sentinel"), null, null), client).jobId(),
+                JobStatus.COMPLETED);
+        assertThat(sentinel.status()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(crypto.count("tail")).isZero(); // the withdrawn batch never hashed its next item
+        assertThat(service.getJob(accepted.jobId())).isEqualTo(cancelled); // no results, no second write
+        assertThat(batchHashEntries(journal, accepted.jobId())).hasSize(1); // no second audit close
+        assertThat(service.forceCancelLog(20)).hasSize(1); // no duplicate row from the late worker
+        awaitActiveJobs(client, 0);
+        assertThat(service.reservedCapacityForTests()).isZero();
+        assertThat(service.runningJobsForClient(client)).isZero();
+    }
+
+    /**
+     * DOD-02 / REQ-01, REQ-05: every failed transition is refused by the service - unknown id, a
+     * {@code QUEUED}, {@code RUNNING}, {@code COMPLETED} or {@code FAILED} target, a stale
+     * {@code expectedAttempt} and an invalid body - while a repeat call at the winning attempt stays
+     * idempotent and neither releases nor logs a second time.
+     */
+    @Test
+    @DisplayName("force-cancel - stale attempt, wrong status and an invalid body are all refused")
+    void shouldRefuseForceCancelOnStaleAttemptWrongStatusAndInvalidReason() throws Exception {
+        AuditJournalService journal = newJournal();
+        MutableJobClock clock = new MutableJobClock(LEASE_START);
+        LeaseCryptoService crypto = new LeaseCryptoService("stall-a", "stall-b");
+        crypto.failAfterRelease("boom");
+        crypto.unblock("boom"); // pre-released: "boom" fails on its first hash, exhausting the attempt
+        String client = "198.51.100.62";
+        service = forceCancelService(crypto, 2, 1, 1, 10, clock, journal);
+
+        // Unknown id is a 404 JOB_NOT_FOUND, not a silent success.
+        assertThatThrownBy(() -> service.forceCancel("no-such-job", 1, "unknown id"))
+                .isInstanceOf(JobNotFoundException.class);
+
+        // RUNNING: DELETE has not been called, so the route has nothing to finalize.
+        BatchHashJobResponse running = service.submit(
+                new BatchHashRequest("SHA-256", List.of("stall-a"), null, null), client);
+        assertThat(crypto.awaitEntered("stall-a")).isTrue();
+        awaitRunningAttempt(running.jobId(), 1);
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 1, "still running"))
+                .isInstanceOf(JobCancellationConflictException.class);
+
+        // QUEUED: both workers are wedged, so the third job waits in the lane.
+        BatchHashJobResponse second = service.submit(
+                new BatchHashRequest("SHA-256", List.of("stall-b"), null, null), client);
+        assertThat(crypto.awaitEntered("stall-b")).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("waiting"), null, null), client);
+        assertThat(queued.status()).isEqualTo(JobStatus.QUEUED);
+        assertThatThrownBy(() -> service.forceCancel(queued.jobId(), 1, "still queued"))
+                .isInstanceOf(JobCancellationConflictException.class);
+
+        // Stale generation fence, and the body guard behind @Valid, both on a CANCELLING job.
+        assertThat(service.cancel(running.jobId()).status()).isEqualTo(JobStatus.CANCELLING);
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 2, "stale fence"))
+                .isInstanceOf(JobCancellationConflictException.class);
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 0, "zero fence"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 1, "   "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 1, "a".repeat(201)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 1, "line\nbreak"))
+                .isInstanceOf(IllegalArgumentException.class);
+        // Nothing was written by any refusal: still CANCELLING at attempt 1, and the log is empty.
+        BatchHashJobResponse stillCancelling = service.getJob(running.jobId());
+        assertThat(stillCancelling.status()).isEqualTo(JobStatus.CANCELLING);
+        assertThat(stillCancelling.attempt()).isEqualTo(1);
+        assertThat(service.forceCancelLog(100)).isEmpty();
+
+        // COMPLETED is terminal: /retry and /redrive are its operator paths, not this one.
+        crypto.unblock("stall-b");
+        BatchHashJobResponse completed = awaitStatus(second.jobId(), JobStatus.COMPLETED);
+        assertThatThrownBy(() -> service.forceCancel(completed.jobId(), 1, "already completed"))
+                .isInstanceOf(JobCancellationConflictException.class);
+
+        // FAILED is terminal too, and is not turned into a CANCELLED withdrawal.
+        BatchHashJobResponse failed = awaitStatus(service.submit(
+                new BatchHashRequest("SHA-256", List.of("boom"), null, null), client).jobId(), JobStatus.FAILED);
+        assertThatThrownBy(() -> service.forceCancel(failed.jobId(), 1, "already failed"))
+                .isInstanceOf(JobCancellationConflictException.class);
+        assertThat(service.forceCancelLog(100)).isEmpty();
+
+        // The one winning call finalizes; every repeat at the same attempt is a pure idempotent read.
+        BatchHashJobResponse cancelled = service.forceCancel(running.jobId(), 1, "worker wedged");
+        assertThat(cancelled.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(service.forceCancel(running.jobId(), 1, "worker wedged")).isEqualTo(cancelled);
+        assertThat(service.forceCancel(running.jobId(), 1, "worker wedged")).isEqualTo(cancelled);
+        assertThat(service.forceCancelLog(100)).hasSize(1); // one winning transition, one record
+
+        // Release the wedged worker so the queued job drains and the drain at teardown stays instant.
+        crypto.unblock("stall-a");
+        assertThat(awaitStatus(queued.jobId(), JobStatus.COMPLETED).status())
+                .isEqualTo(JobStatus.COMPLETED);
+    }
+
+    /**
+     * DOD-03 / REQ-05: every refusal leaves the snapshot, the registry rows, the three counters, the
+     * audit journal and the operator log byte-identical, and the idempotent retry after a win writes
+     * no duplicate row and releases nothing a second time.
+     */
+    @Test
+    @DisplayName("force-cancel - every refusal leaves the snapshot, counters, journal and log untouched")
+    void shouldLeaveSnapshotCountersAndLogUnchangedOnEveryForceCancelRefusal() throws Exception {
+        AuditJournalService journal = newJournal();
+        MutableJobClock clock = new MutableJobClock(LEASE_START);
+        LeaseCryptoService crypto = new LeaseCryptoService("stall");
+        String client = "198.51.100.63";
+        service = forceCancelService(crypto, 1, 1, 1, 4, clock, journal);
+
+        BatchHashJobResponse running = service.submit(
+                new BatchHashRequest("SHA-256", List.of("stall"), null, null), client);
+        assertThat(crypto.awaitEntered("stall")).isTrue();
+        awaitRunningAttempt(running.jobId(), 1);
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("waiting"), null, null), client);
+        assertThat(queued.status()).isEqualTo(JobStatus.QUEUED);
+
+        List<Object> before = forceCancelState(client, running.jobId(), journal);
+
+        assertThatThrownBy(() -> service.forceCancel("no-such-job", 1, "unknown id"))
+                .isInstanceOf(JobNotFoundException.class);
+        assertThat(forceCancelState(client, running.jobId(), journal)).isEqualTo(before);
+
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 1, "still running"))
+                .isInstanceOf(JobCancellationConflictException.class);
+        assertThat(forceCancelState(client, running.jobId(), journal)).isEqualTo(before);
+
+        assertThatThrownBy(() -> service.forceCancel(queued.jobId(), 1, "still queued"))
+                .isInstanceOf(JobCancellationConflictException.class);
+        assertThat(forceCancelState(client, running.jobId(), journal)).isEqualTo(before);
+
+        assertThat(service.cancel(running.jobId()).status()).isEqualTo(JobStatus.CANCELLING);
+        List<Object> cancelling = forceCancelState(client, running.jobId(), journal);
+
+        assertThatThrownBy(() -> service.forceCancel(running.jobId(), 2, "stale fence"))
+                .isInstanceOf(JobCancellationConflictException.class);
+        assertThat(forceCancelState(client, running.jobId(), journal)).isEqualTo(cancelling);
+
+        for (String invalid : List.of("   ", "a".repeat(201), "line\nbreak", "tab\tseparated")) {
+            assertThatThrownBy(() -> service.forceCancel(running.jobId(), 1, invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(forceCancelState(client, running.jobId(), journal)).isEqualTo(cancelling);
+        }
+        assertThat(service.forceCancelLog(100)).isEmpty();
+
+        // The single winning call: one row, one release of each counter, one audit close.
+        BatchHashJobResponse cancelled = service.forceCancel(running.jobId(), 1, "worker wedged");
+        assertThat(cancelled.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(service.forceCancelLog(100)).hasSize(1);
+        assertThat(service.activeJobsForClient(client)).isEqualTo(1); // the queued job keeps its charge
+        assertThat(service.reservedCapacityForTests()).isEqualTo(1);
+        assertThat(batchHashEntries(journal, running.jobId())).hasSize(1);
+
+        // The idempotent retry (even with a different reason) writes no second row and no second close.
+        List<Object> afterWin = forceCancelState(client, running.jobId(), journal);
+        assertThat(service.forceCancel(running.jobId(), 1, "worker wedged, again")).isEqualTo(cancelled);
+        assertThat(forceCancelState(client, running.jobId(), journal)).isEqualTo(afterWin);
+        assertThat(service.forceCancelLog(100)).hasSize(1);
+        assertThat(service.forceCancelLog(100).get(0).reason()).isEqualTo("worker wedged");
+
+        // Release the wedged worker so the queued job drains and the drain at teardown stays instant.
+        crypto.unblock("stall");
+        assertThat(awaitStatus(queued.jobId(), JobStatus.COMPLETED).status())
+                .isEqualTo(JobStatus.COMPLETED);
+        awaitActiveJobs(client, 0);
+        assertThat(service.reservedCapacityForTests()).isZero();
+        assertThat(service.runningJobsForClient(client)).isZero();
+    }
+
+    /**
+     * DOD-04 / REQ-03, REQ-04: the bounded log is empty until something is force-cancelled, reads
+     * newest first, clamps {@code limit} to 1..100 and holds at most 100 rows - the 101st winning
+     * transition drops the oldest record.
+     */
+    @Test
+    @DisplayName("force-cancel log - empty by default, newest first, clamped to 1..100 and capped at 100 rows")
+    void shouldReturnForceCancelLogNewestFirstClampedAndBounded() throws Exception {
+        MutableJobClock clock = new MutableJobClock(LEASE_START);
+        RepeatingGateCryptoService crypto = new RepeatingGateCryptoService("stall");
+        String client = "198.51.100.64";
+        service = forceCancelService(crypto, 1, 1, 3, 1, clock, null);
+
+        // An unpopulated log answers an empty list for every window, never a null and never an error.
+        assertThat(service.forceCancelLog(20)).isEmpty();
+        assertThat(service.forceCancelLog(0)).isEmpty();
+        assertThat(service.forceCancelLog(-7)).isEmpty();
+        assertThat(service.forceCancelLog(500)).isEmpty();
+
+        for (int i = 1; i <= 101; i++) {
+            BatchHashJobResponse accepted = service.submit(
+                    new BatchHashRequest("SHA-256", List.of("stall"), null, null), client);
+            assertThat(crypto.awaitEntered()).isTrue();
+            assertThat(service.cancel(accepted.jobId()).status()).isEqualTo(JobStatus.CANCELLING);
+            assertThat(service.forceCancel(accepted.jobId(), 1, "reason-" + i).status())
+                    .isEqualTo(JobStatus.CANCELLED);
+            crypto.releaseAndRearm(); // free the single worker for the next record
+        }
+
+        List<JobForceCancelRecord> window = service.forceCancelLog(100);
+        assertThat(window).hasSize(100);
+        assertThat(window.get(0).reason()).isEqualTo("reason-101"); // newest first
+        assertThat(window.get(1).reason()).isEqualTo("reason-100");
+        assertThat(window.get(99).reason()).isEqualTo("reason-2"); // the 101st dropped the oldest
+        assertThat(window).extracting(JobForceCancelRecord::reason).doesNotContain("reason-1");
+        assertThat(window).extracting(JobForceCancelRecord::jobId).doesNotHaveDuplicates();
+        assertThat((Collection<?>) readField(service, "forceCancelLog")).hasSize(100); // bounded storage
+
+        // The clamp is applied by the service: out-of-range windows are answered, never rejected.
+        assertThat(service.forceCancelLog(1)).extracting(JobForceCancelRecord::reason)
+                .containsExactly("reason-101");
+        assertThat(service.forceCancelLog(0)).extracting(JobForceCancelRecord::reason)
+                .containsExactly("reason-101");
+        assertThat(service.forceCancelLog(-7)).extracting(JobForceCancelRecord::reason)
+                .containsExactly("reason-101");
+        assertThat(service.forceCancelLog(500)).hasSize(100);
+        assertThat(service.forceCancelLog(20)).hasSize(20);
+        // The read is a pure projection: clamping and windowing never mutate the stored log.
+        assertThat(service.forceCancelLog(100)).isEqualTo(window);
+        assertThat((Collection<?>) readField(service, "forceCancelLog")).hasSize(100);
+    }
+
+    /**
+     * Hashing stub for the bounded force-cancel log: blocks the single worker inside {@code hash()}
+     * for one designated item on a re-armable gate, so the same worker can be wedged, force-cancelled
+     * and released once per record - the only way to produce 101 winning transitions in a unit test.
+     * Every item delegates to real hashing, so digests stay comparable with {@link CryptoService}.
+     */
+    private static final class RepeatingGateCryptoService extends CryptoService {
+
+        private final String gatedItem;
+        private volatile CountDownLatch entered = new CountDownLatch(1);
+        private volatile CountDownLatch released = new CountDownLatch(1);
+
+        private RepeatingGateCryptoService(String gatedItem) {
+            this.gatedItem = gatedItem;
+        }
+
+        private boolean awaitEntered() throws InterruptedException {
+            return entered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        }
+
+        /** Releases the current stall and re-arms both latches for the next job. */
+        private void releaseAndRearm() {
+            released.countDown();
+            entered = new CountDownLatch(1);
+            released = new CountDownLatch(1);
+        }
+
+        @Override
+        public HashResponse hash(HashRequest request) {
+            if (gatedItem.equals(request.content())) {
+                // The latches are read before the entry signal, so the re-arm cannot be observed by
+                // this worker: it waits on the pair it was given and the next job waits on the new one.
+                CountDownLatch enteredNow = entered;
+                CountDownLatch releasedNow = released;
+                enteredNow.countDown();
+                try {
+                    releasedNow.await(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return super.hash(request);
+        }
+    }
 }

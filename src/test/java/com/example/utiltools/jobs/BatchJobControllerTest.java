@@ -1437,6 +1437,205 @@ class BatchJobControllerTest {
                 .andExpect(jsonPath("$.data[0].results").doesNotExist());
     }
 
+    /**
+     * DOD-05 / REQ-01, REQ-05: the force-cancel route answers 400 for every invalid body, 404
+     * {@code JOB_NOT_FOUND} for an unknown id, 409 {@code JOB_CANCELLATION_CONFLICT} for a stale fence
+     * or a non-{@code CANCELLING} row, and 200 with the persisted {@code CANCELLED} snapshot for the
+     * stuck job - plus 200 on the idempotent retry, which writes no second record.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/force-cancel - should map the winning finalization and every refusal")
+    void shouldForceCancelAndMapEveryRefusal() throws Exception {
+        // 400: the fence is required and 1-based, the reason is 1..200 printable characters.
+        for (String body : List.of("{}", "{\"reason\": \"no fence\"}",
+                "{\"expectedAttempt\": 0, \"reason\": \"zero fence\"}",
+                "{\"expectedAttempt\": null, \"reason\": \"null fence\"}",
+                "{\"expectedAttempt\": 1}",
+                "{\"expectedAttempt\": 1, \"reason\": \"   \"}",
+                "{\"expectedAttempt\": 1, \"reason\": \"" + "a".repeat(201) + "\"}",
+                "{\"expectedAttempt\": 1, \"reason\": \"line\\nbreak\"}",
+                "{\"expectedAttempt\": 1, \"reason\": \"tab\\tseparated\"}")) {
+            mockMvc.perform(post("/api/v1/utils/jobs/job-force-cancel-1/force-cancel")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+
+        // 404: an unknown id is the pre-existing JOB_NOT_FOUND, raised by the real service.
+        mockMvc.perform(post("/api/v1/utils/jobs/does-not-exist/force-cancel")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1, "reason": "unknown job"}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_NOT_FOUND"));
+
+        // 409: a real COMPLETED row cannot be force-cancelled - only CANCELLING is this route's edge.
+        String jobId = com.jayway.jsonpath.JsonPath.read(mockMvc.perform(post("/api/v1/utils/jobs/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"algorithm": "SHA-256", "items": ["force-cancel-me"]}
+                                """))
+                .andExpect(status().isAccepted())
+                .andReturn().getResponse().getContentAsString(), "$.data.jobId");
+        awaitStatus(jobService, jobId, JobStatus.COMPLETED);
+        String snapshotBefore = com.jayway.jsonpath.JsonPath.read(
+                mockMvc.perform(get("/api/v1/utils/jobs/{jobId}", jobId))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(), "$.data").toString();
+
+        mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/force-cancel", jobId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1, "reason": "already completed"}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_CANCELLATION_CONFLICT"));
+        assertThat(com.jayway.jsonpath.JsonPath.read(
+                mockMvc.perform(get("/api/v1/utils/jobs/{jobId}", jobId))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(), "$.data").toString())
+                .isEqualTo(snapshotBefore);
+        mockMvc.perform(get("/api/v1/utils/jobs/force-cancels"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // 200 against the real service: a worker wedged inside a gated hash keeps the job CANCELLING
+        // with its lease live, so only the operator fence can finalize it.
+        RedriveCryptoService crypto = new RedriveCryptoService().gated("wedge");
+        BatchHashJobService local = forceCancelService(crypto, 1, 1, 10);
+        MockMvc http = standaloneMockMvc(local);
+        try {
+            BatchHashJobResponse accepted = local.submit(new BatchHashRequest(
+                    "SHA-256", List.of("wedge", "tail"), null, null), "controller-force-cancel");
+            assertThat(crypto.awaitEntered("wedge")).isTrue();
+            awaitStatus(local, accepted.jobId(), JobStatus.RUNNING);
+            http.perform(delete("/api/v1/utils/jobs/{jobId}", accepted.jobId()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CANCELLING"));
+
+            // 409 for a stale generation fence on the CANCELLING row, and nothing is written.
+            http.perform(post("/api/v1/utils/jobs/{jobId}/force-cancel", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 2, "reason": "stale operator view"}
+                                    """))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("JOB_CANCELLATION_CONFLICT"));
+            assertThat(local.getJob(accepted.jobId()).status()).isEqualTo(JobStatus.CANCELLING);
+            assertThat(local.forceCancelLog(100)).isEmpty();
+
+            // 200 with the persisted CANCELLED snapshot.
+            String forced = http.perform(post("/api/v1/utils/jobs/{jobId}/force-cancel", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1, "reason": "worker wedged behind a stalled hash"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message").value("Job force-cancelled"))
+                    .andExpect(jsonPath("$.data.jobId").value(accepted.jobId()))
+                    .andExpect(jsonPath("$.data.status").value("CANCELLED"))
+                    .andExpect(jsonPath("$.data.attempt").value(1))
+                    .andExpect(jsonPath("$.data.completedAt").isNotEmpty())
+                    // the withdrawal publishes no digest list and leaves no live lease behind
+                    .andExpect(jsonPath("$.data.results").doesNotExist())
+                    .andExpect(jsonPath("$.data.executionLeaseExpiresAt").doesNotExist())
+                    .andReturn().getResponse().getContentAsString();
+            String forcedData = com.jayway.jsonpath.JsonPath.read(forced, "$.data").toString();
+            assertThat(local.getJob(accepted.jobId()).status()).isEqualTo(JobStatus.CANCELLED);
+
+            // 200 idempotent retry: the same snapshot, and still exactly one operator record.
+            String retried = http.perform(post("/api/v1/utils/jobs/{jobId}/force-cancel", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1, "reason": "operator retried the same fence"}
+                                    """))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CANCELLED"))
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(com.jayway.jsonpath.JsonPath.read(retried, "$.data").toString())
+                    .isEqualTo(forcedData);
+            http.perform(get("/api/v1/utils/jobs/force-cancels"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.length()").value(1))
+                    .andExpect(jsonPath("$.data[0].jobId").value(accepted.jobId()))
+                    .andExpect(jsonPath("$.data[0].previousStatus").value("CANCELLING"))
+                    .andExpect(jsonPath("$.data[0].status").value("CANCELLED"))
+                    .andExpect(jsonPath("$.data[0].attempt").value(1))
+                    // the winning reason is kept: the retry appended no second record
+                    .andExpect(jsonPath("$.data[0].reason")
+                            .value("worker wedged behind a stalled hash"));
+
+            crypto.release("wedge");
+            Thread.sleep(20L); // let the fenced worker return before teardown
+        } finally {
+            crypto.release("wedge");
+            local.shutdown();
+        }
+    }
+
+    /**
+     * DOD-06 / REQ-04: the listing literal wins over {@code GET /{jobId}}, reads newest-first, clamps
+     * {@code limit} to 1..100 through the service, answers an empty list when unpopulated and carries
+     * no job-snapshot key.
+     */
+    @Test
+    @DisplayName("GET /api/v1/utils/jobs/force-cancels - should list records without being shadowed by the {jobId} route")
+    void shouldListForceCancelRecordsWithoutBeingShadowedByJobIdRoute() throws Exception {
+        // GET /{jobId} for the unknown id "force-cancels" would answer 404; the listing route answers 200.
+        mockMvc.perform(get("/api/v1/utils/jobs/force-cancels"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Job force-cancels retrieved"))
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data").isEmpty())
+                .andExpect(jsonPath("$.data.jobId").doesNotExist())
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+
+        // The 1..100 clamp is applied by the service, so out-of-range windows are answered, never rejected.
+        for (String limit : List.of("0", "1", "100", "500")) {
+            mockMvc.perform(get("/api/v1/utils/jobs/force-cancels").param("limit", limit))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").isArray());
+        }
+        verify(jobService).forceCancelLog(500); // the raw window is handed to the clamping read
+
+        // Newest first: the service's order is the response's order, field for field.
+        Instant newest = Instant.parse("2026-12-08T10:00:05Z");
+        Instant older = Instant.parse("2026-12-08T10:00:00Z");
+        doReturn(List.of(
+                new JobForceCancelRecord("job-forced-2", 2, JobStatus.CANCELLING, JobStatus.CANCELLED, 1, 0,
+                        "newer", newest),
+                new JobForceCancelRecord("job-forced-1", 1, JobStatus.CANCELLING, JobStatus.CANCELLED, 0, 1,
+                        "older", older)))
+                .when(jobService).forceCancelLog(20);
+        mockMvc.perform(get("/api/v1/utils/jobs/force-cancels"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].jobId").value("job-forced-2"))
+                .andExpect(jsonPath("$.data[0].attempt").value(2))
+                .andExpect(jsonPath("$.data[0].previousStatus").value("CANCELLING"))
+                .andExpect(jsonPath("$.data[0].status").value("CANCELLED"))
+                .andExpect(jsonPath("$.data[0].redrives").value(1))
+                .andExpect(jsonPath("$.data[0].autoFailovers").value(0))
+                .andExpect(jsonPath("$.data[0].reason").value("newer"))
+                .andExpect(jsonPath("$.data[0].forcedAt").exists())
+                .andExpect(jsonPath("$.data[1].jobId").value("job-forced-1"))
+                // payload-free: eight scalars only, no item, digest, dedup key, algorithm or identity
+                .andExpect(jsonPath("$.data[0].items").doesNotExist())
+                .andExpect(jsonPath("$.data[0].results").doesNotExist())
+                .andExpect(jsonPath("$.data[0].idempotencyKey").doesNotExist())
+                .andExpect(jsonPath("$.data[0].algorithm").doesNotExist())
+                .andExpect(jsonPath("$.data[0].secretKey").doesNotExist())
+                .andExpect(jsonPath("$.data[0].clientKey").doesNotExist())
+                .andExpect(jsonPath("$.data[0].fingerprint").doesNotExist());
+    }
+
     private static void awaitStatus(BatchHashJobService service, String jobId, JobStatus expected)
             throws InterruptedException {
         Instant deadline = Instant.now().plusSeconds(AUTO_FAILOVER_AWAIT_SECONDS);
@@ -1536,6 +1735,13 @@ class BatchJobControllerTest {
             int maxRedrives, int workerCount, int queueCapacity) {
         return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, maxAttempts, 30, 5000, 10,
                 1000, 0L, 1000, 0, maxRedrives, Clock.systemUTC());
+    }
+
+    /** Force-cancel fixture: explicit lease and client floor, no journal, no clock games. */
+    private static BatchHashJobService forceCancelService(CryptoService crypto, int workerCount,
+            int queueCapacity, int maxActiveJobsPerClient) {
+        return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, 3, 30, 5000,
+                maxActiveJobsPerClient, Clock.systemUTC(), null);
     }
 
     /**

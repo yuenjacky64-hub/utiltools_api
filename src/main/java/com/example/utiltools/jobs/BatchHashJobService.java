@@ -196,6 +196,12 @@ public class BatchHashJobService {
      */
     private static final int MAX_REDRIVE_RECORDS = MAX_LIST_LIMIT;
 
+    /**
+     * Hard cap on the in-memory force-cancel log (REQ-03): the oldest record is dropped before the
+     * newest is appended, so the log cannot grow without bound between restarts.
+     */
+    private static final int MAX_FORCE_CANCEL_RECORDS = MAX_LIST_LIMIT;
+
     /** Newest first: createdAt descending, jobId ascending as the deterministic tie-breaker. */
     private static final Comparator<MutableJob> LIST_ORDER =
             Comparator.comparing((MutableJob job) -> job.createdAt).reversed()
@@ -276,6 +282,19 @@ public class BatchHashJobService {
      * {@code registryLock}, so an append cannot invert the order.
      */
     private final Object redriveLogLock = new Object();
+
+    /**
+     * Bounded, payload-free log of winning operator force-cancels, oldest first so the tail is the
+     * newest (REQ-03). In-memory only: it dies with the process.
+     */
+    private final Deque<JobForceCancelRecord> forceCancelLog = new ArrayDeque<>();
+
+    /**
+     * Guard of {@link #forceCancelLog} alone. A leaf in the {@code registryLock -> job monitor ->
+     * dispatchLock | redriveLogLock | forceCancelLogLock} order: never held while acquiring a job
+     * monitor, {@code registryLock} or {@code dispatchLock}, so an append cannot invert the order.
+     */
+    private final Object forceCancelLogLock = new Object();
 
     /**
      * Live (QUEUED or RUNNING) job count per client key. Guarded by {@link #registryLock}; an entry
@@ -1859,6 +1878,148 @@ public class BatchHashJobService {
             }
             redriveLog.addLast(record);
         }
+    }
+
+    /**
+     * Finalizes exactly one stuck {@code CANCELLING} job as {@code CANCELLED} under an operator fence
+     * (REQ-01, REQ-02).
+     *
+     * <p>The transition itself is <em>not</em> re-implemented here: this method takes the job monitor
+     * and calls {@link #finalizeCancelledLocked(MutableJob, int)}, the single terminal writer the
+     * worker checkpoints, the lease reaper and the shutdown drain already share ({@code INV-FC-1}).
+     * Because that writer is guarded by {@code status == CANCELLING} inside the same monitor section,
+     * force-cancel and its three peers can never both win: the loser writes nothing, appends no record
+     * and claims no counter. The winning call clears the lease, the digests and the checkpoint,
+     * records the {@code CANCELLED} attempt, closes the attempt's {@code BATCH_HASH} journal entry
+     * once and releases the per-client quota, the global reserved capacity unit and the per-client
+     * running slot - each exactly once, the first two by the claim-once CAS inside the writer and the
+     * slot by {@link #claimRunningSlotLocked(MutableJob, int)}.</p>
+     *
+     * <p>{@code expectedAttempt} is the generation the operator observed. Every guard runs before the
+     * first assignment ({@code INV-FC-2}), in this precedence: unknown or evicted id (404), defensive
+     * body check ({@code INV-FC-7}), stale attempt fence (409), already {@code CANCELLED} at that
+     * attempt (idempotent 200, nothing written), any other non-{@code CANCELLING} status (409). A
+     * refused call therefore leaves the job snapshot, the idempotency index, the lane entries, the
+     * quota / capacity / running counters, the audit journal and the force-cancel log untouched.</p>
+     *
+     * <p>Only the call that actually performed the transition appends a {@link JobForceCancelRecord}
+     * (REQ-03), and it appends it inside the same monitor section, so the evidence and the transition
+     * cannot be split by a concurrent writer. {@code forcedAt} reuses {@code completedAt} so the
+     * record and the snapshot report the same instant.</p>
+     *
+     * @param jobId           the job to force-cancel
+     * @param expectedAttempt the attempt generation the caller observed (1-based)
+     * @param reason          the operator's reason, 1..200 printable characters
+     * @return the {@code CANCELLED} snapshot (also on an idempotent retry at the same attempt)
+     * @throws JobNotFoundException             when the id is unknown or already evicted
+     * @throws JobCancellationConflictException when the fence is stale or the job is not
+     *                                          {@code CANCELLING}
+     */
+    public BatchHashJobResponse forceCancel(String jobId, int expectedAttempt, String reason) {
+        MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404 JOB_NOT_FOUND)
+        boolean released;
+        boolean runningReleased;
+        BatchHashJobResponse forced;
+        synchronized (job) {
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId); // evicted while waiting for the monitor
+            }
+            // Fail-closed body guard (INV-FC-7): unreachable through HTTP because @Valid rejects the
+            // body first, but a service-direct caller can never write an unbounded or control-bearing
+            // reason into the log. Nothing is mutated before this check.
+            if (!forceCancelBodyValid(expectedAttempt, reason)) {
+                throw new IllegalArgumentException(
+                        "expectedAttempt must be >= 1 and reason must be 1..200 printable characters");
+            }
+            // The fence runs before every other status consideration, exactly as in redrive: a stale
+            // operator view answers 409 even when the status would otherwise be acceptable.
+            if (job.attempt != expectedAttempt) {
+                throw new JobCancellationConflictException(job.jobId, job.status);
+            }
+            // Idempotent retry at the same attempt: nothing is written, claimed, released or logged.
+            if (job.status == JobStatus.CANCELLED) {
+                return snapshot(job);
+            }
+            if (job.status != JobStatus.CANCELLING) {
+                // QUEUED/RUNNING exit through DELETE, COMPLETED is terminal, FAILED through /retry or
+                // /redrive; none of them is this route's business.
+                throw new JobCancellationConflictException(job.jobId, job.status);
+            }
+            JobStatus previousStatus = job.status; // read from the job, never hard-coded (REQ-03)
+            // The shared single-winner terminal write (INV-CAN-2 / INV-FC-1): clears the lease, the
+            // digests and the checkpoint, records the CANCELLED attempt, closes the pending
+            // BATCH_HASH entry once and claims the quota reservation.
+            released = finalizeCancelledLocked(job, expectedAttempt);
+            // REQ-02: CANCELLING kept its counted RUNNING slot, so the terminal write's own claim-once
+            // CAS releases it - once, by the single writer that got here.
+            runningReleased = claimRunningSlotLocked(job, expectedAttempt);
+            // REQ-03: only the writer that actually performed the transition appends the record, and
+            // the append lives in the same monitor section, so evidence and transition cannot split.
+            appendForceCancelRecord(new JobForceCancelRecord(job.jobId, expectedAttempt, previousStatus,
+                    job.status, job.redrives, job.autoFailovers, reason, job.completedAt));
+            forced = snapshot(job);
+        }
+        if (released) {
+            releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+            enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor, never reverse
+        }
+        if (runningReleased) {
+            releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
+        }
+        return forced;
+    }
+
+    /**
+     * The bounded operator force-cancel log (REQ-04): winning force-cancels only, newest first,
+     * clamped to {@code [1, MAX_LIST_LIMIT]} exactly like the other listing routes.
+     *
+     * <p>Pure read ({@code INV-FC-8}): no clock is read, no job row is touched and no record is
+     * appended or dropped. The log is independent of the job registry, so evicting a job does not
+     * drop its record. Every element is a {@link JobForceCancelRecord}, i.e. eight scalars - the
+     * response can therefore carry no hashed content, digest list, dedup key, secret or client key.</p>
+     *
+     * @param limit requested window size, clamped to {@code [1, 100]} (never rejected)
+     * @return the newest {@code limit} records, newest first; empty when nothing was force-cancelled
+     */
+    public List<JobForceCancelRecord> forceCancelLog(int limit) {
+        int bounded = Math.max(1, Math.min(MAX_LIST_LIMIT, limit));
+        synchronized (forceCancelLogLock) {
+            List<JobForceCancelRecord> out = new ArrayList<>(Math.min(bounded, forceCancelLog.size()));
+            Iterator<JobForceCancelRecord> it = forceCancelLog.descendingIterator(); // newest first
+            while (out.size() < bounded && it.hasNext()) {
+                out.add(it.next());
+            }
+            return List.copyOf(out);
+        }
+    }
+
+    /**
+     * Appends one winning force-cancel to the bounded log (REQ-03): the oldest record is dropped
+     * before the newest is added, so the deque never exceeds {@link #MAX_FORCE_CANCEL_RECORDS}. Called
+     * only while holding a job monitor, but the only lock taken here is the log's own leaf lock, so
+     * the {@code registryLock -> job monitor -> forceCancelLogLock} order cannot be inverted.
+     */
+    private void appendForceCancelRecord(JobForceCancelRecord record) {
+        synchronized (forceCancelLogLock) {
+            if (forceCancelLog.size() >= MAX_FORCE_CANCEL_RECORDS) {
+                forceCancelLog.removeFirst(); // hard cap: the oldest evidence goes first
+            }
+            forceCancelLog.addLast(record);
+        }
+    }
+
+    /**
+     * The body predicate behind the bean-validation annotations of {@code JobForceCancelRequest}
+     * ({@code INV-FC-7}): the same {@code expectedAttempt >= 1} and 1..200 printable-character reason
+     * contract, re-checked by the service so a direct caller bypassing {@code @Valid} is refused
+     * before anything is mutated.
+     */
+    private static boolean forceCancelBodyValid(int expectedAttempt, String reason) {
+        return expectedAttempt >= 1
+                && reason != null
+                && !reason.isBlank()
+                && reason.length() <= MAX_AUDIT_TEXT
+                && reason.chars().noneMatch(Character::isISOControl);
     }
 
     /**
