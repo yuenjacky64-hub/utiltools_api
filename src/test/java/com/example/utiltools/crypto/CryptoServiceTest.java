@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtSignRequest;
+import com.example.utiltools.crypto.dto.JwtSignResponse;
 import com.example.utiltools.crypto.dto.JwtVerifyRequest;
 import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
@@ -2236,6 +2238,300 @@ class CryptoServiceTest {
         JwtVerifyResponse atCapSecret = cryptoService.jwtVerify(
                 new JwtVerifyRequest(JWT_KNOWN_TOKEN, "k".repeat(8192)));
         assertThat(atCapSecret.valid()).isFalse();
+    }
+
+    // --- JWT sign (UTILTOOLS-235) -------------------------------------------------------------
+
+    private static final String JWT_SIGN_SECRET = "sign-secret-key-value";
+    private static final String JWT_SIGN_PAYLOAD =
+            "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}";
+
+    private static String jwtSignSegment(String token, int index) {
+        return token.split("\\.", -1)[index];
+    }
+
+    private static String jwtSignHeaderText(String token) {
+        return new String(Base64.getUrlDecoder().decode(jwtSignSegment(token, 0)),
+                StandardCharsets.UTF_8);
+    }
+
+    private static String jwtSignPayloadText(String token) {
+        return new String(Base64.getUrlDecoder().decode(jwtSignSegment(token, 1)),
+                StandardCharsets.UTF_8);
+    }
+
+    @Test
+    @DisplayName("jwtSign - should reproduce the known HS256 example token byte-for-byte")
+    void jwtSignShouldReproduceTheKnownHs256Vector() {
+        // Same payload and secret as the jwt.io HS256 example, so the minted token must equal the
+        // token jwtDecode/jwtVerify already accept.
+        JwtSignResponse signed = cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_VERIFY_SECRET, null, null));
+
+        assertThat(signed.token()).isEqualTo(JWT_KNOWN_TOKEN);
+        assertThat(signed.token()).endsWith("." + JWT_SIGNATURE_SEGMENT);
+        assertThat(signed.token()).doesNotContain("=");
+        assertThat(signed.token().split("\\.", -1)).hasSize(3);
+        assertThat(jwtSignHeaderText(signed.token())).isEqualTo("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+        assertThat(jwtSignPayloadText(signed.token())).isEqualTo(JWT_SIGN_PAYLOAD);
+        assertThat(signed.algorithm()).isEqualTo("HS256");
+        assertThat(signed.type()).isEqualTo("JWT");
+        assertThat(signed.signatureBytes()).isEqualTo(32);
+        assertThat(signed.payload().path("sub").asText()).isEqualTo("1234567890");
+        assertThat(signed.payload().path("name").asText()).isEqualTo("John Doe");
+        assertThat(signed.payload().path("iat").asInt()).isEqualTo(1516239022);
+
+        List<String> headerNames = new ArrayList<>();
+        signed.header().fieldNames().forEachRemaining(headerNames::add);
+        assertThat(headerNames).containsExactly("alg", "typ");
+    }
+
+    @Test
+    @DisplayName("jwtSign - should sign HS384 and HS512 with full-length MACs")
+    void jwtSignShouldSignHs384AndHs512WithFullLengthMacs() {
+        for (String sent : List.of("hs384", "HS384", "Hs384")) {
+            JwtSignResponse signed = cryptoService.jwtSign(
+                    new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, sent, null));
+
+            assertThat(signed.algorithm()).isEqualTo("HS384");
+            assertThat(signed.type()).isEqualTo("JWT");
+            assertThat(signed.signatureBytes()).isEqualTo(48);
+            assertThat(jwtSignHeaderText(signed.token()))
+                    .isEqualTo("{\"alg\":\"HS384\",\"typ\":\"JWT\"}");
+            assertThat(Base64.getUrlDecoder().decode(jwtSignSegment(signed.token(), 2)))
+                    .hasSize(48);
+
+            JwtVerifyResponse verified = cryptoService.jwtVerify(
+                    new JwtVerifyRequest(signed.token(), JWT_SIGN_SECRET));
+            assertThat(verified.valid()).isTrue();
+            assertThat(verified.algorithm()).isEqualTo("HS384");
+            assertThat(verified.signatureBytes()).isEqualTo(48);
+        }
+
+        for (String sent : List.of("hs512", "HS512")) {
+            JwtSignResponse signed = cryptoService.jwtSign(
+                    new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, sent, null));
+
+            assertThat(signed.algorithm()).isEqualTo("HS512");
+            assertThat(signed.signatureBytes()).isEqualTo(64);
+            assertThat(jwtSignHeaderText(signed.token()))
+                    .isEqualTo("{\"alg\":\"HS512\",\"typ\":\"JWT\"}");
+            assertThat(Base64.getUrlDecoder().decode(jwtSignSegment(signed.token(), 2)))
+                    .hasSize(64);
+
+            JwtVerifyResponse verified = cryptoService.jwtVerify(
+                    new JwtVerifyRequest(signed.token(), JWT_SIGN_SECRET));
+            assertThat(verified.valid()).isTrue();
+            assertThat(verified.algorithm()).isEqualTo("HS512");
+            assertThat(verified.signatureBytes()).isEqualTo(64);
+        }
+    }
+
+    @Test
+    @DisplayName("jwtSign - should apply the default algorithm and type")
+    void jwtSignShouldApplyDefaultAlgorithmAndType() {
+        JwtSignResponse signed = cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, null));
+
+        assertThat(signed.algorithm()).isEqualTo("HS256");
+        assertThat(signed.type()).isEqualTo("JWT");
+        assertThat(signed.header().path("alg").asText()).isEqualTo("HS256");
+        assertThat(signed.header().path("typ").asText()).isEqualTo("JWT");
+        assertThat(jwtSignHeaderText(signed.token())).isEqualTo("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+
+        // A supplied typ is resolved verbatim, echoed in the response and echoed in the header.
+        JwtSignResponse customTyp = cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, "hs256", "at+jwt"));
+        assertThat(customTyp.algorithm()).isEqualTo("HS256");
+        assertThat(customTyp.type()).isEqualTo("at+jwt");
+        assertThat(jwtSignHeaderText(customTyp.token()))
+                .isEqualTo("{\"alg\":\"HS256\",\"typ\":\"at+jwt\"}");
+    }
+
+    @Test
+    @DisplayName("jwtSign - should be deterministic for repeated calls")
+    void jwtSignShouldBeDeterministicForRepeatedCalls() {
+        JwtSignRequest request = new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, "HS512", null);
+
+        String first = cryptoService.jwtSign(request).token();
+        for (int i = 0; i < 4; i++) {
+            // No clock and no randomness enter the answer: the token is byte-identical every time.
+            assertThat(cryptoService.jwtSign(
+                    new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, "HS512", null)).token())
+                    .isEqualTo(first);
+        }
+        assertThat(cryptoService.jwtSign(request).token()).isEqualTo(first);
+    }
+
+    @Test
+    @DisplayName("jwtSign - should round-trip through jwtVerify and jwtDecode")
+    void jwtSignShouldRoundTripThroughJwtVerifyAndJwtDecode() {
+        JwtSignResponse signed = cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, null));
+
+        JwtVerifyResponse verified = cryptoService.jwtVerify(
+                new JwtVerifyRequest(signed.token(), JWT_SIGN_SECRET));
+        assertThat(verified.valid()).isTrue();
+        assertThat(verified.algorithm()).isEqualTo("HS256");
+        assertThat(verified.type()).isEqualTo("JWT");
+        assertThat(verified.signatureBytes()).isEqualTo(signed.signatureBytes());
+        assertThat(verified.payload().path("iat").asInt()).isEqualTo(1516239022);
+
+        JwtDecodeResponse decoded = cryptoService.jwtDecode(new JwtDecodeRequest(signed.token()));
+        assertThat(decoded.algorithm()).isEqualTo("HS256");
+        assertThat(decoded.type()).isEqualTo("JWT");
+        assertThat(decoded.payload()).isEqualTo(signed.payload());
+        assertThat(decoded.signaturePresent()).isTrue();
+        assertThat(decoded.signatureBytes()).isEqualTo(32);
+        assertThat(decoded.verified()).isFalse();
+    }
+
+    @Test
+    @DisplayName("jwtSign - should fail verification when tampered or signed with another secret")
+    void jwtSignShouldFailVerificationWhenTamperedOrWrongSecret() {
+        JwtSignResponse signed = cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, null));
+        String[] segments = signed.token().split("\\.", -1);
+
+        // Tampered payload: re-encoded with one claim changed, so it is still valid JSON and the
+        // MAC mismatch answers valid=false instead of a parse error.
+        String tamperedPayload = compact(segments[0],
+                base64Url("{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239023}"),
+                segments[2]);
+        assertThat(tamperedPayload).isNotEqualTo(signed.token());
+        assertThat(cryptoService.jwtVerify(
+                new JwtVerifyRequest(tamperedPayload, JWT_SIGN_SECRET)).valid()).isFalse();
+
+        // Tampered signature: one flipped character inside the base64url alphabet keeps the segment
+        // decodable to the same 32 bytes, so only the MAC comparison fails.
+        char flipped = segments[2].charAt(0) == 'S' ? 'T' : 'S';
+        String tamperedSignature = compact(segments[0], segments[1],
+                flipped + segments[2].substring(1));
+        assertThat(tamperedSignature).isNotEqualTo(signed.token());
+        assertThat(cryptoService.jwtVerify(
+                new JwtVerifyRequest(tamperedSignature, JWT_SIGN_SECRET)).valid()).isFalse();
+
+        // A wrong secret, and the right secret with surrounding whitespace (never trimmed), both fail.
+        assertThat(cryptoService.jwtVerify(
+                new JwtVerifyRequest(signed.token(), "wrong-secret-value")).valid()).isFalse();
+        assertThat(cryptoService.jwtVerify(new JwtVerifyRequest(signed.token(),
+                " " + JWT_SIGN_SECRET + " ")).valid()).isFalse();
+    }
+
+    @Test
+    @DisplayName("jwtSign - should preserve payload member order in the signed segment")
+    void jwtSignShouldPreservePayloadMemberOrder() {
+        String ordered = "{\"b\":1,\"a\":2,\"z\":{\"y\":3,\"x\":4}}";
+        JwtSignResponse signed = cryptoService.jwtSign(
+                new JwtSignRequest(ordered, JWT_SIGN_SECRET, null, null));
+
+        // The signed bytes are the compact re-serialisation in the caller's order, not a sorted form.
+        assertThat(jwtSignPayloadText(signed.token())).isEqualTo(ordered);
+        List<String> topLevel = new ArrayList<>();
+        signed.payload().fieldNames().forEachRemaining(topLevel::add);
+        assertThat(topLevel).containsExactly("b", "a", "z");
+        List<String> nested = new ArrayList<>();
+        signed.payload().path("z").fieldNames().forEachRemaining(nested::add);
+        assertThat(nested).containsExactly("y", "x");
+
+        JwtDecodeResponse decoded = cryptoService.jwtDecode(new JwtDecodeRequest(signed.token()));
+        List<String> decodedTopLevel = new ArrayList<>();
+        decoded.payload().fieldNames().forEachRemaining(decodedTopLevel::add);
+        assertThat(decodedTopLevel).containsExactly("b", "a", "z");
+        assertThat(cryptoService.jwtVerify(
+                new JwtVerifyRequest(signed.token(), JWT_SIGN_SECRET)).valid()).isTrue();
+    }
+
+    @Test
+    @DisplayName("jwtSign - should reject malformed, non-object, unsupported-algorithm and over-bound input")
+    void jwtSignShouldRejectMalformedNonObjectUnsupportedAlgorithmAndBounds() {
+        // G1 request present, G2 payload present, G3 payload bound.
+        assertThatThrownBy(() -> cryptoService.jwtSign(null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("request is required");
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(null, JWT_SIGN_SECRET, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload is required");
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest("   ", JWT_SIGN_SECRET, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload is required");
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest("a".repeat(10001), JWT_SIGN_SECRET, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("payload must not exceed 10000 characters");
+
+        // G4 secretKey present, G5 secretKey bound.
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, null, null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey is required");
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, "  ", null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey is required");
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, "k".repeat(8193), null, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("secretKey must be at most 8192 characters");
+
+        // G6 malformed JSON (including trailing content), G7 non-object JSON.
+        for (String malformed : List.of("{\"a\":", "{\"a\":1} {\"b\":2}", "{,}")) {
+            assertThatThrownBy(() -> cryptoService.jwtSign(
+                    new JwtSignRequest(malformed, JWT_SIGN_SECRET, null, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("payload must be valid JSON");
+        }
+        for (String nonObject : List.of("[1,2]", "\"text\"", "123", "null", "true")) {
+            assertThatThrownBy(() -> cryptoService.jwtSign(
+                    new JwtSignRequest(nonObject, JWT_SIGN_SECRET, null, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("payload must be a JSON object");
+        }
+
+        // G8 blank and non-allowlisted algorithms.
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, "  ", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("algorithm must not be blank");
+        for (String disallowed : List.of("RS256", "none", "HS128", "HS256X")) {
+            assertThatThrownBy(() -> cryptoService.jwtSign(
+                    new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, disallowed, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unsupported JWT algorithm: " + disallowed
+                            + ". Supported: HS256, HS384, HS512");
+        }
+
+        // G9 blank, non-printable and over-bound types.
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, "  ")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("type must not be blank");
+        for (String nonPrintable : List.of("J\nT", "JWT ", "JWT\u0001")) {
+            assertThatThrownBy(() -> cryptoService.jwtSign(
+                    new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, nonPrintable)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("type must contain only printable ASCII characters");
+        }
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, "t".repeat(257))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("type must not exceed 256 characters");
+        // The length bound wins over the printable gate when a type is both over-bound and non-printable.
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, "t".repeat(257) + "\n")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("type must not exceed 256 characters");
+
+        // The payload bound is inclusive: 10000 characters of JSON still signs.
+        String atCap = "{\"a\":\"" + "a".repeat(9992) + "\"}";
+        assertThat(atCap).hasSize(10000);
+        JwtSignResponse signedAtCap = cryptoService.jwtSign(
+                new JwtSignRequest(atCap, JWT_SIGN_SECRET, null, null));
+        assertThat(signedAtCap.signatureBytes()).isEqualTo(32);
+        assertThat(cryptoService.jwtVerify(
+                new JwtVerifyRequest(signedAtCap.token(), JWT_SIGN_SECRET)).valid()).isTrue();
     }
 
     // --- hex (UTILTOOLS-152) ------------------------------------------------------------------

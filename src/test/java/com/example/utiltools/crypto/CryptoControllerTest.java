@@ -23,6 +23,7 @@ import com.example.utiltools.crypto.dto.UuidV3Response;
 import com.example.utiltools.crypto.service.CryptoService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -2271,6 +2272,201 @@ class CryptoControllerTest {
                 .getContentAsString();
         assertThat(listing).doesNotContain(JWT_KNOWN_TOKEN);
         assertThat(listing).doesNotContain(JWT_KNOWN_SIGNATURE);
+        assertThat(listing).doesNotContain(JWT_VERIFY_SECRET);
+    }
+
+    // --- POST /api/v1/utils/crypto/jwt/sign (UTILTOOLS-235) -----------------------------------
+
+    private static final String JWT_SIGN_SECRET = "sign-secret-key-value";
+    private static final String JWT_SIGN_PAYLOAD =
+            "{\"sub\":\"1234567890\",\"name\":\"John Doe\",\"iat\":1516239022}";
+
+    private String jwtSignRequestJson(String payload, String secretKey, String algorithm, String type)
+            throws Exception {
+        ObjectNode body = objectMapper.createObjectNode();
+        if (payload != null) {
+            body.put("payload", payload);
+        }
+        if (secretKey != null) {
+            body.put("secretKey", secretKey);
+        }
+        if (algorithm != null) {
+            body.put("algorithm", algorithm);
+        }
+        if (type != null) {
+            body.put("type", type);
+        }
+        return objectMapper.writeValueAsString(body);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/sign - returns a compact token that verifies and decodes")
+    void shouldSignJwtAndReturnCompactTokenWithNoSecret() throws Exception {
+        String body = mockMvc.perform(post("/api/v1/utils/crypto/jwt/sign")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtSignRequestJson(JWT_SIGN_PAYLOAD, JWT_VERIFY_SECRET, null, null)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("JWT signed successfully"))
+                .andExpect(jsonPath("$.data.algorithm").value("HS256"))
+                .andExpect(jsonPath("$.data.type").value("JWT"))
+                .andExpect(jsonPath("$.data.header.alg").value("HS256"))
+                .andExpect(jsonPath("$.data.header.typ").value("JWT"))
+                .andExpect(jsonPath("$.data.payload.sub").value("1234567890"))
+                .andExpect(jsonPath("$.data.payload.name").value("John Doe"))
+                .andExpect(jsonPath("$.data.payload.iat").value(1516239022))
+                .andExpect(jsonPath("$.data.signatureBytes").value(32))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        String token = objectMapper.readTree(body).path("data").path("token").asText();
+        // The known HS256 vector, so the minted token is compact, unpadded base64url in three segments.
+        assertThat(token).isEqualTo(JWT_KNOWN_TOKEN);
+        assertThat(token.split("\\.", -1)).hasSize(3);
+        assertThat(token).doesNotContain("=");
+        // The response never echoes the secret: the field is absent and the value unknown to it.
+        assertThat(body).doesNotContain("secretKey");
+        assertThat(body).doesNotContain(JWT_VERIFY_SECRET);
+
+        // The token round-trips through the two existing HTTP routes.
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtVerifyBody(token, JWT_VERIFY_SECRET)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.algorithm").value("HS256"))
+                .andExpect(jsonPath("$.data.type").value("JWT"))
+                .andExpect(jsonPath("$.data.signatureBytes").value(32));
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/decode")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"token\":\"" + token + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.algorithm").value("HS256"))
+                .andExpect(jsonPath("$.data.type").value("JWT"))
+                .andExpect(jsonPath("$.data.payload.name").value("John Doe"))
+                .andExpect(jsonPath("$.data.signaturePresent").value(true));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/sign - malformed payloads and algorithms are 400 BAD_REQUEST")
+    void shouldRejectMalformedJwtSignPayloadsWithBadRequest() throws Exception {
+        // Malformed JSON, non-object JSON, unsupported algorithm and non-printable type are all
+        // request-shape errors (BAD_REQUEST), never Bean Validation failures.
+        List<String> bodies = List.of(
+                jwtSignRequestJson("{", "s", null, null),
+                jwtSignRequestJson("[1,2]", "s", null, null),
+                jwtSignRequestJson("\"text\"", "s", null, null),
+                jwtSignRequestJson("{\"a\":1}", "s", "RS256", null),
+                jwtSignRequestJson("{\"a\":1}", "s", "none", null),
+                jwtSignRequestJson("{\"a\":1}", "s", null, "J\nT"));
+        for (String body : bodies) {
+            mockMvc.perform(post("/api/v1/utils/crypto/jwt/sign")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+        }
+
+        // The distinction is observable: the same route answers VALIDATION_ERROR when a field is blank.
+        mockMvc.perform(post("/api/v1/utils/crypto/jwt/sign")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtSignRequestJson("{\"a\":1}", "   ", null, null)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/sign - blank or oversized fields are VALIDATION_ERROR with no journal entry")
+    void shouldRejectBlankAndOversizedJwtSignFieldsWithoutJournalEntry() throws Exception {
+        long before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_SIGN)
+                .count();
+
+        List<String> bodies = List.of(
+                jwtSignRequestJson(null, JWT_SIGN_SECRET, null, null),
+                jwtSignRequestJson(JWT_SIGN_PAYLOAD, null, null, null),
+                jwtSignRequestJson("   ", JWT_SIGN_SECRET, null, null),
+                jwtSignRequestJson(JWT_SIGN_PAYLOAD, "   ", null, null),
+                jwtSignRequestJson("{\"a\":\"" + "a".repeat(9996) + "\"}", JWT_SIGN_SECRET, null, null),
+                jwtSignRequestJson(JWT_SIGN_PAYLOAD, "k".repeat(8193), null, null),
+                jwtSignRequestJson(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, "t".repeat(257)),
+                jwtSignRequestJson(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, "H".repeat(17), null));
+        for (String body : bodies) {
+            mockMvc.perform(post("/api/v1/utils/crypto/jwt/sign")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+
+        // Bean Validation rejects before the operation runs, so nothing is journalled.
+        assertThat(journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_SIGN)
+                .count()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/jwt/sign - journals CRYPTO_JWT_SIGN with a redacted secret and replays as VERIFIED")
+    void shouldJournalJwtSignOperationWithRedactedSecretAndVerifiedReplay() throws Exception {
+        Set<String> before = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_SIGN)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+
+        String signBody = mockMvc.perform(post("/api/v1/utils/crypto/jwt/sign")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jwtSignRequestJson(JWT_SIGN_PAYLOAD, JWT_VERIFY_SECRET, null, null)))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String token = objectMapper.readTree(signBody).path("data").path("token").asText();
+        assertThat(token).isEqualTo(JWT_KNOWN_TOKEN);
+
+        List<AuditEntry> entries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_SIGN)
+                .filter(e -> !before.contains(e.id()))
+                .toList();
+        assertThat(entries).hasSize(1);
+        AuditEntry entry = entries.get(0);
+        assertThat(entry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(entry.replayable()).isTrue();
+        // secretKey is masked while the payload stays available for the replay to re-sign.
+        assertThat(entry.request().path("secretKey").asText()).isEqualTo("***");
+        assertThat(entry.request().path("payload").asText()).isEqualTo(JWT_SIGN_PAYLOAD);
+        assertThat(entry.request().has("secretKey")).isTrue();
+        assertThat(entry.request().toString()).doesNotContain(JWT_VERIFY_SECRET);
+        assertThat(entry.result().path("token").asText()).isEqualTo(token);
+        assertThat(entry.result().has("secretKey")).isFalse();
+        long signEntriesAfterSign = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_SIGN)
+                .count();
+
+        String replayBody = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value(ReplayState.VERIFIED.name()))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        JsonNode replayed = objectMapper.readTree(replayBody).path("data");
+        assertThat(replayed.path("replay").path("state").asText()).isEqualTo(ReplayState.VERIFIED.name());
+        assertThat(replayed.path("result").path("token").asText()).isEqualTo(token);
+        // Replay re-signs the retained request, so no second entry is appended.
+        assertThat(journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_JWT_SIGN)
+                .count()).isEqualTo(signEntriesAfterSign);
+
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).contains("CRYPTO_JWT_SIGN");
+        assertThat(listing).contains("\"secretKey\":\"***\"");
         assertThat(listing).doesNotContain(JWT_VERIFY_SECRET);
     }
 

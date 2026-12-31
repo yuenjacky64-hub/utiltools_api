@@ -24,6 +24,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtSignRequest;
+import com.example.utiltools.crypto.dto.JwtSignResponse;
 import com.example.utiltools.crypto.dto.JwtVerifyRequest;
 import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
@@ -220,6 +222,27 @@ public class CryptoController {
     public ApiResponse<JwtVerifyResponse> jwtVerify(@Valid @RequestBody JwtVerifyRequest request) {
         JwtVerifyResponse result = auditedOperations.jwtVerify(request);
         return ApiResponse.success(result, "JWT signature verification complete");
+    }
+
+    @PostMapping("/jwt/sign")
+    @Operation(summary = "Sign a JSON payload into an HS256/HS384/HS512 compact JWT",
+            description = "Deterministic HMAC JWT minting: payload is the JSON text of the claims object "
+                    + "(required, non-blank, at most 10000 characters), parsed and re-serialised compactly "
+                    + "with member order preserved, and secretKey is the raw UTF-8 HMAC key (required, "
+                    + "non-blank, at most 8192 characters, never trimmed). algorithm is optional and "
+                    + "defaults to HS256, accepting HS256/HS384/HS512 case-insensitively; type is optional "
+                    + "and defaults to JWT, restricted to printable ASCII. The header is built as "
+                    + "{\"alg\":\"<alg>\",\"typ\":\"<type>\"}, header and payload are unpadded base64url, "
+                    + "and HmacSHA256/HmacSHA384/HmacSHA512 runs over the exact ASCII header.payload "
+                    + "signing input. No clock and no randomness enter the answer, so the same request "
+                    + "returns the byte-identical token. Malformed or non-object payload, a blank or "
+                    + "unsupported algorithm and a blank or non-printable type are 400 BAD_REQUEST; blank "
+                    + "or oversized request fields are 400 VALIDATION_ERROR before any journal entry. "
+                    + "Returns token, algorithm, type, header, payload and signatureBytes; secretKey is "
+                    + "never echoed. Journalled as CRYPTO_JWT_SIGN with secretKey redacted.")
+    public ApiResponse<JwtSignResponse> jwtSign(@Valid @RequestBody JwtSignRequest request) {
+        JwtSignResponse result = auditedOperations.jwtSign(request);
+        return ApiResponse.success(result, "JWT signed successfully");
     }
 
     @PostMapping("/totp")

@@ -27,6 +27,8 @@ import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.HashResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtSignRequest;
+import com.example.utiltools.crypto.dto.JwtSignResponse;
 import com.example.utiltools.crypto.dto.JwtVerifyRequest;
 import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
@@ -342,6 +344,16 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         return record(OperationType.CRYPTO_JWT_VERIFY, request, () -> cryptoService.jwtVerify(request));
     }
 
+    /**
+     * Journals deterministic HMAC JWT signing as {@link OperationType#CRYPTO_JWT_SIGN}.
+     * The whole request record is journalled so {@code payload}, {@code algorithm} and {@code type}
+     * stay available for replay, while {@code AuditJournalService.SENSITIVE_FIELDS} already redacts
+     * {@code secretKey} in the served request tree; the recorded response carries no secret.
+     */
+    public JwtSignResponse jwtSign(JwtSignRequest request) {
+        return record(OperationType.CRYPTO_JWT_SIGN, request, () -> cryptoService.jwtSign(request));
+    }
+
     public JsonFormatResponse format(JsonFormatRequest request) {
         return record(OperationType.JSON_FORMAT, request, () -> jsonService.format(request));
     }
@@ -549,6 +561,9 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             // Re-verifies the retained token instead of trusting the stored verdict, so a stored
             // valid=true cannot survive a request that no longer verifies.
             case CRYPTO_JWT_VERIFY -> cryptoService.jwtVerify((JwtVerifyRequest) request);
+            // Re-signs the retained request instead of trusting the stored token, so a stored
+            // token cannot survive a request that no longer re-derives it byte-for-byte.
+            case CRYPTO_JWT_SIGN -> cryptoService.jwtSign((JwtSignRequest) request);
             // A TOTP step is wall-clock dependent: claimReplay already refuses the non-deterministic
             // operation, and this arm is the defence-in-depth refusal behind it.
             case CRYPTO_TOTP -> throw new ReplayConflictException(null,
