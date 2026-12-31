@@ -107,8 +107,7 @@ class JobAdmissionGateConcurrencyTest {
             for (int i = 0; i < 6; i++) {
                 assertThat(service.activeJobsForClient("client-race-" + i)).isZero();
             }
-            assertThat(service.reservedCapacityForTests()).isZero();
-            assertThat(service.runningJobsTotalForTests()).isZero();
+            awaitCapacityReleased();
 
             // After the suspend returned, a caller hammering every admission path never gets in.
             Future<Integer> hammered = callers.submit(() -> {
@@ -126,8 +125,7 @@ class JobAdmissionGateConcurrencyTest {
             assertThat(hammered.get(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isEqualTo(50);
             assertThat(service.listJobs(null, 100)).isEqualTo(jobsBefore);
             assertThat(journal.list(500, null)).isEqualTo(journalBefore);
-            assertThat(service.reservedCapacityForTests()).isZero();
-            assertThat(service.runningJobsTotalForTests()).isZero();
+            awaitCapacityReleased();
 
             // The gate is not sticky: after resume a new submit is admitted and completes.
             assertThat(service.resumeAdmission(suspended.suspensionId()).suspended()).isFalse();
@@ -348,5 +346,23 @@ class JobAdmissionGateConcurrencyTest {
         }
         throw new AssertionError("job " + jobId + " did not reach " + expected + "; last="
                 + service.getJob(jobId));
+    }
+
+    /**
+     * Polls until no capacity unit and no running slot is still held. The worker hands both back
+     * just after it publishes the terminal snapshot, so a completed job's release is not visible to
+     * the test thread the instant the status becomes terminal; the refusal assertions that follow
+     * are against the settled baseline, and a genuine leak still fails by timing out.
+     */
+    private void awaitCapacityReleased() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+        while (System.nanoTime() < deadline) {
+            if (service.reservedCapacityForTests() == 0 && service.runningJobsTotalForTests() == 0) {
+                return;
+            }
+            Thread.sleep(5);
+        }
+        assertThat(service.reservedCapacityForTests()).isZero();
+        assertThat(service.runningJobsTotalForTests()).isZero();
     }
 }

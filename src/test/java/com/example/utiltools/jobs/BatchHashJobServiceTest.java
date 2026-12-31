@@ -6424,6 +6424,29 @@ class BatchHashJobServiceTest {
                 + "; last observed " + service.activeJobsForClient(clientKey));
     }
 
+    /**
+     * Polls the global capacity counter down to {@code slots}. Like the per-client quota, the
+     * capacity unit of a finished attempt is handed back just after its terminal snapshot is
+     * published, so a submit that needs the freed unit must wait for the release rather than race
+     * it and be refused with {@code JobQueueFullException}.
+     */
+    private void awaitReservedCapacityAtMost(int slots) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+        while (System.nanoTime() < deadline) {
+            if (service.reservedCapacityForTests() <= slots) {
+                return;
+            }
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while awaiting reserved capacity", e);
+            }
+        }
+        throw new AssertionError("Reserved capacity did not fall to " + slots
+                + "; last observed " + service.reservedCapacityForTests());
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Total-life deadlines: queue wait and execution (REQ-01..REQ-05, DOD-01..DOD-12)
     // ---------------------------------------------------------------------------------------------
@@ -7352,6 +7375,11 @@ class BatchHashJobServiceTest {
         BatchHashJobResponse completed = awaitStatus(second.jobId(), JobStatus.COMPLETED);
         assertThatThrownBy(() -> service.forceCancel(completed.jobId(), 1, "already completed"))
                 .isInstanceOf(JobCancellationConflictException.class);
+
+        // The completed attempt returns its capacity unit asynchronously: wait for it before
+        // submitting again, since the wedged CANCELLING job and the queued one still hold two of
+        // the three slots (worker-count 2 + queue-capacity 1).
+        awaitReservedCapacityAtMost(2);
 
         // FAILED is terminal too, and is not turned into a CANCELLED withdrawal.
         BatchHashJobResponse failed = awaitStatus(service.submit(
