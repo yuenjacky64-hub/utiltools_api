@@ -5030,6 +5030,11 @@ class BatchHashJobServiceTest {
             assertThat(failed.error()).isEqualTo("BATCH_ITEM_HASH_FAILED");
             assertThat(failed.deadlineAt()).isNotNull();
 
+            // The FAILED snapshot is published before the worker hands its quota slot, capacity unit
+            // and running slot back, so wait for the release before charging the same client again.
+            awaitActiveJobs(client, 0);
+            awaitReservedCapacityAtMost(0);
+
             BatchHashJobResponse blocker = quota.submit(
                     new BatchHashRequest("SHA-256", List.of("blocker"), null, null), client);
             assertThat(quotaCrypto.awaitEntered("blocker")).isTrue();
@@ -5076,6 +5081,10 @@ class BatchHashJobServiceTest {
         try {
             BatchHashJobResponse failed = awaitStatus(lane.submit(
                     new BatchHashRequest("SHA-256", PARTIAL_ITEMS, null, null)).jobId(), JobStatus.FAILED);
+            // Same race as above: the lane has exactly one worker plus one queue slot, so the release
+            // of the refused job's capacity unit must be observed before the next submit.
+            awaitActiveJobs(ClientKeyResolver.UNKNOWN_CLIENT, 0);
+            awaitReservedCapacityAtMost(0);
             BatchHashJobResponse gateJob = lane.submit(
                     new BatchHashRequest("SHA-256", List.of("gate"), null, null));
             assertThat(laneCrypto.awaitEntered("gate")).isTrue();
@@ -5128,6 +5137,10 @@ class BatchHashJobServiceTest {
         service = drained;
         BatchHashJobResponse failed = awaitStatus(drained.submit(
                 new BatchHashRequest("SHA-256", PARTIAL_ITEMS, null, null)).jobId(), JobStatus.FAILED);
+        // Baseline captured after the release so the equality assertions below compare against the
+        // settled counters rather than a mid-release snapshot.
+        awaitActiveJobs(ClientKeyResolver.UNKNOWN_CLIENT, 0);
+        awaitReservedCapacityAtMost(0);
         BatchHashJobResponse before = drained.getJob(failed.jobId());
         Map<Integer, String> itemErrorsBefore = itemErrors(failed.jobId());
         int capacityBefore = drained.reservedCapacityForTests();
