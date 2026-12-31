@@ -1747,6 +1747,15 @@ class JsonServiceTest {
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("json content must be at most 1000000 characters");
             assertThat(validator.validate(new JsonToCsvRequest("[{\"a\":1}]", null))).isEmpty();
+            assertThat(validator.validate(new JsonToCsvRequest("[{\"a\":1}]", "xx")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("delimiter must be a single character");
+            assertThat(validator.validate(new JsonToCsvRequest("[{\"a\":1}]", ",,")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("delimiter must be a single character");
+            assertThat(validator.validate(new JsonToCsvRequest("[{\"a\":1}]", ""))).isEmpty();
+            assertThat(validator.validate(new JsonToCsvRequest("[{\"a\":1}]", ";"))).isEmpty();
+            assertThat(validator.validate(new JsonToCsvRequest("[{\"a\":1}]", "\\t"))).isEmpty();
 
             assertThat(validator.validate(new JsonFromCsvRequest("", null, true)))
                     .extracting(ConstraintViolation::getMessage)
@@ -1755,6 +1764,15 @@ class JsonServiceTest {
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("csv content must be at most 1000000 characters");
             assertThat(validator.validate(new JsonFromCsvRequest("a\r\n1", null, null))).isEmpty();
+            assertThat(validator.validate(new JsonFromCsvRequest("a,b\r\n1,2", "xx", true)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("delimiter must be a single character");
+            assertThat(validator.validate(new JsonFromCsvRequest("a,b\r\n1,2", ",,", true)))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("delimiter must be a single character");
+            assertThat(validator.validate(new JsonFromCsvRequest("a,b\r\n1,2", "", true))).isEmpty();
+            assertThat(validator.validate(new JsonFromCsvRequest("a,b\r\n1,2", ";", true))).isEmpty();
+            assertThat(validator.validate(new JsonFromCsvRequest("a,b\r\n1,2", "\\t", true))).isEmpty();
         }
     }
 

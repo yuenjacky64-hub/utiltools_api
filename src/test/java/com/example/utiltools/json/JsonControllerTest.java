@@ -1112,8 +1112,9 @@ class JsonControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(requestBody("json", "[{\"a\":1}]", "delimiter", "xx")))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
-                .andExpect(jsonPath("$.message").value("delimiter must be a single character"));
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("delimiter must be a single character")));
 
         mockMvc.perform(post("/api/v1/utils/json/from-csv")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -1227,6 +1228,123 @@ class JsonControllerTest {
         mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", newFromCsvIds.get(0)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/to-csv - should reject a multi-character delimiter without journalling")
+    void shouldRejectMultiCharacterDelimiterOnToCsvWithoutJournalling() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        Set<String> idsBefore = entryIds(mapper.readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data"));
+
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", "[{\"a\":1}]", "delimiter", "xx")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("delimiter must be a single character")));
+
+        Set<String> idsAfter = entryIds(mapper.readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data"));
+        assertThat(idsAfter).isEqualTo(idsBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/from-csv - should reject a multi-character delimiter without journalling")
+    void shouldRejectMultiCharacterDelimiterOnFromCsvWithoutJournalling() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        Set<String> idsBefore = entryIds(mapper.readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data"));
+
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a,b\r\n1,2", "delimiter", "xx")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("delimiter must be a single character")));
+
+        Set<String> idsAfter = entryIds(mapper.readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data"));
+        assertThat(idsAfter).isEqualTo(idsBefore);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/to-csv|from-csv - should keep accepting valid delimiters")
+    void shouldAcceptValidDelimitersOnCsvRoutes() throws Exception {
+        String payload = "[{\"a\":\"1\",\"b\":\"2\"}]";
+
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", payload)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.csv").value("a,b\r\n1,2"));
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", payload, "delimiter", "")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.csv").value("a,b\r\n1,2"));
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", payload, "delimiter", ";")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.csv").value("a;b\r\n1;2"));
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", payload, "delimiter", "\t")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.csv").value("a\tb\r\n1\t2"));
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", payload, "delimiter", "\\t")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.csv").value("a\tb\r\n1\t2"));
+
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a,b\r\n1,2")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.resultJson[0].b").value("2"));
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a,b\r\n1,2", "delimiter", "")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.resultJson[0].b").value("2"));
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a;b\r\n1;2", "delimiter", ";")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.resultJson[0].b").value("2"));
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a\tb\r\n1\t2", "delimiter", "\t")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.resultJson[0].b").value("2"));
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a\tb\r\n1\t2", "delimiter", "\\t")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.resultJson[0].b").value("2"));
+
+        // A single-character quote or line break passes bean validation; the service keeps owning that rule.
+        // A quote is refused with BAD_REQUEST, while a line break keeps the pre-existing blank->comma mapping.
+        mockMvc.perform(post("/api/v1/utils/json/from-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("csv", "a,b\r\n1,2", "delimiter", "\"")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value("delimiter must not be a quote or a line break"));
+        mockMvc.perform(post("/api/v1/utils/json/to-csv")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(requestBody("json", payload, "delimiter", "\n")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.csv").value("a,b\r\n1,2"));
     }
 
     private static Set<String> entryIds(JsonNode entries) {
