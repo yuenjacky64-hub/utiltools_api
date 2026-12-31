@@ -32,6 +32,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/datetime/timezones` → `TimeZoneListResponse`, no journalled operation.
    - `GET /api/v1/utils/datetime/week` → `DateTimeWeekResponse`, no journalled operation.
    - `GET /api/v1/utils/datetime/week-date` → `DateTimeWeekResponse`, no journalled operation.
+   - `GET /api/v1/utils/datetime/leap-year` → `DateTimeLeapYearResponse`, no journalled operation.
 
 2. **Crypto & Encoding Engine (`/api/v1/utils/crypto`)**:
    - Essential for security operations, signature checks, token debugging, and data transmission.
@@ -292,6 +293,7 @@ com.example.utiltools/
 │   │   ├── DateTimeDiffResponse.java
 │   │   ├── DateTimeDurationRequest.java
 │   │   ├── DateTimeDurationResponse.java
+│   │   ├── DateTimeLeapYearResponse.java
 │   │   ├── DateTimeOverlapRequest.java
 │   │   ├── DateTimeOverlapResponse.java
 │   │   ├── DateTimeParseRequest.java
@@ -1021,6 +1023,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 129 | `POST /api/v1/utils/contact/submissions/{id}/abort` | `ContactController.abort` | `@PostMapping("/{id}/abort")` | `ContactAbortRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
 | 130 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
 | 131 | `GET /api/v1/utils/contact/submissions/aborts` | `ContactController.abortLog` | `@GetMapping("/aborts")` | `—` | `ContactAbortLogResponse` | `—` |
+| 132 | `GET /api/v1/utils/datetime/leap-year` | `DateTimeController.leapYear` | `@GetMapping("/leap-year")` | `—` | `DateTimeLeapYearResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it

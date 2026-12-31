@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1735%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1740%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1735 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1740 unit and integration tests)
 
 ---
 
@@ -162,6 +162,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/datetime/timezones` | List IANA timezones with current UTC offsets, optionally filtered by `prefix` |
 | `GET` | `/api/v1/utils/datetime/week` | Resolve a yyyy-MM-dd date to ISO week-year, week, day of week, day of year and weekend flag (2024-12-30 is 2025-W01); read-only, not journalled |
 | `GET` | `/api/v1/utils/datetime/week-date` | Resolve an ISO week (`year`, `week`, optional `day` = MONDAY..SUNDAY case-insensitive or 1..7, default MONDAY) back to its calendar date via `WeekFields.ISO`; rejects weeks that do not exist in that ISO week-year (e.g. 2021-W53). Read-only: not journalled |
+| `GET` | `/api/v1/utils/datetime/leap-year` | Resolve a year (1..9999) to `leapYear`, `daysInYear` and `daysInFebruary` using `java.time.Year`, so Gregorian century rules apply (2000 is leap, 1900 is not); a missing or out-of-range `year` is a `400 BAD_REQUEST`. Read-only: not journalled |
 | `POST` | `/api/v1/utils/crypto/hash` | Compute cryptographic digest (SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1) or HMAC (content and secretKey capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base64` | Encode or decode standard / URL-safe Base64 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
@@ -2533,7 +2534,8 @@ All fifty-six journalled utility operations — `datetime/convert`, `datetime/di
 in-memory journal** so a failed
 hash, JSON query, datetime conversion or text operation leaves a trace of what actually executed, and a retry
 can be verified against the original outcome without ever mutating the original entry.
-`GET /api/v1/utils/datetime/timezones` and `GET /api/v1/utils/datetime/week-date` are read-only
+`GET /api/v1/utils/datetime/timezones`, `GET /api/v1/utils/datetime/week-date` and
+`GET /api/v1/utils/datetime/leap-year` are read-only
 catalogue/calendar metadata and are not journalled.
 An opt-in JSON query (`allowStaleFallback: true`) is journalled as `JSON_QUERY_FALLBACK` rather than
 `JSON_QUERY`: that type is non-deterministic, because the stored answer may be a cached last-known-good

@@ -17,6 +17,7 @@ import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
+import com.example.utiltools.datetime.dto.DateTimeLeapYearResponse;
 import com.example.utiltools.datetime.dto.DateTimeRangeRequest;
 import com.example.utiltools.datetime.dto.DateTimeRangeResponse;
 import com.example.utiltools.datetime.dto.DateTimeShiftRequest;
@@ -34,7 +35,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.Month;
 import java.time.OffsetDateTime;
+import java.time.Year;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -102,6 +105,9 @@ public class DateTimeService {
 
     /** Expected input form named in every {@code week} validation message. */
     private static final String EXPECTED_WEEK_DATE = "ISO-8601 local date (yyyy-MM-dd)";
+
+    /** Single source for the pinned 400 message of the {@code year} range guard. */
+    public static final String YEAR_RANGE_ERROR = "year must be between 1 and 9999";
 
     /** Hard bound on generated dates: the 1001st in-range point is a 400. */
     public static final int MAX_RANGE_POINTS = 1000;
@@ -634,7 +640,7 @@ public class DateTimeService {
      */
     public DateTimeWeekResponse weekDate(int year, int week, String day) {
         if (year < 1 || year > 9999) {
-            throw new IllegalArgumentException("year must be between 1 and 9999");
+            throw new IllegalArgumentException(YEAR_RANGE_ERROR);
         }
         if (week < 1 || week > 53) {
             throw new IllegalArgumentException("week must be between 1 and 53");
@@ -654,6 +660,23 @@ public class DateTimeService {
                 dayOfWeek.name(),
                 date.getDayOfYear(),
                 dayOfWeek == DayOfWeek.SATURDAY || dayOfWeek == DayOfWeek.SUNDAY);
+    }
+
+    /**
+     * Resolves the Gregorian leap-year status and length of a calendar year.
+     *
+     * <p>Pure function: it reads no clock, default timezone or locale and delegates the century rule to
+     * {@link Year#isLeap()} / {@link Year#length()} so 2000 is leap while 1900 and 2100 are not.
+     * Throws {@link IllegalArgumentException} for a year outside 1..9999 before {@link Year#of(int)}
+     * is even consulted, so year 0 (1 BC in proleptic counting) is a 400 and never a payload.</p>
+     */
+    public DateTimeLeapYearResponse leapYear(int year) {
+        if (year < 1 || year > 9999) {
+            throw new IllegalArgumentException(YEAR_RANGE_ERROR);
+        }
+        Year resolved = Year.of(year);
+        boolean leap = resolved.isLeap();
+        return new DateTimeLeapYearResponse(year, leap, resolved.length(), Month.FEBRUARY.length(leap));
     }
 
     /**

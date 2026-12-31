@@ -2197,4 +2197,82 @@ class DateTimeControllerTest {
         assertThat(after.completedAt()).isEqualTo(completedAt);
         assertThat(after.result()).isEqualTo(before.result());
     }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/datetime/leap-year - reports leap-year details without journaling")
+    void shouldReturnLeapYearDetails() throws Exception {
+        int before = auditJournal.size();
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "2024"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Leap year retrieved successfully"))
+                .andExpect(jsonPath("$.data.year").value(2024))
+                .andExpect(jsonPath("$.data.leapYear").value(true))
+                .andExpect(jsonPath("$.data.daysInYear").value(366))
+                .andExpect(jsonPath("$.data.daysInFebruary").value(29));
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "2023"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.year").value(2023))
+                .andExpect(jsonPath("$.data.leapYear").value(false))
+                .andExpect(jsonPath("$.data.daysInYear").value(365))
+                .andExpect(jsonPath("$.data.daysInFebruary").value(28));
+
+        // Gregorian century rule: 2000 is leap, 1900 is not.
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "2000"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.leapYear").value(true))
+                .andExpect(jsonPath("$.data.daysInYear").value(366))
+                .andExpect(jsonPath("$.data.daysInFebruary").value(29));
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "1900"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.leapYear").value(false))
+                .andExpect(jsonPath("$.data.daysInYear").value(365))
+                .andExpect(jsonPath("$.data.daysInFebruary").value(28));
+
+        // Read-only route: the journal is untouched by successful calls.
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/datetime/leap-year - rejects a missing or out-of-range year with 400 without journaling")
+    void shouldRejectMissingAndOutOfRangeYearWith400AndNoJournalEntry() throws Exception {
+        int before = auditJournal.size();
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(
+                        org.hamcrest.Matchers.containsString("year must be between 1 and 9999")));
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "0"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(
+                        org.hamcrest.Matchers.containsString("year must be between 1 and 9999")));
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "10000"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(
+                        org.hamcrest.Matchers.containsString("year must be between 1 and 9999")));
+
+        mockMvc.perform(get("/api/v1/utils/datetime/leap-year")
+                        .param("year", "abc"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
 }

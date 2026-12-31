@@ -17,6 +17,7 @@ import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
+import com.example.utiltools.datetime.dto.DateTimeLeapYearResponse;
 import com.example.utiltools.datetime.dto.DateTimeRangeRequest;
 import com.example.utiltools.datetime.dto.DateTimeRangeResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapRequest;
@@ -1642,5 +1643,73 @@ class DateTimeServiceTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unable to parse input datetime")
                 .satisfies(e -> assertThat(e.getMessage().length()).isLessThan(256));
+    }
+
+    @Test
+    @DisplayName("Should report leap-year status and days in year and February for leap and common years")
+    void shouldReportLeapYearAndDaysForLeapAndCommonYears() {
+        DateTimeLeapYearResponse leap = dateTimeService.leapYear(2024);
+
+        assertThat(leap.year()).isEqualTo(2024);
+        assertThat(leap.leapYear()).isTrue();
+        assertThat(leap.daysInYear()).isEqualTo(366);
+        assertThat(leap.daysInFebruary()).isEqualTo(29);
+
+        DateTimeLeapYearResponse common = dateTimeService.leapYear(2023);
+
+        assertThat(common.year()).isEqualTo(2023);
+        assertThat(common.leapYear()).isFalse();
+        assertThat(common.daysInYear()).isEqualTo(365);
+        assertThat(common.daysInFebruary()).isEqualTo(28);
+    }
+
+    @Test
+    @DisplayName("Should apply the Gregorian century rule: 2000 and 1600 leap, 1900 and 2100 not leap")
+    void shouldApplyGregorianCenturyRules() {
+        DateTimeLeapYearResponse y2000 = dateTimeService.leapYear(2000);
+        assertThat(y2000.leapYear()).isTrue();
+        assertThat(y2000.daysInYear()).isEqualTo(366);
+        assertThat(y2000.daysInFebruary()).isEqualTo(29);
+
+        DateTimeLeapYearResponse y1600 = dateTimeService.leapYear(1600);
+        assertThat(y1600.leapYear()).isTrue();
+        assertThat(y1600.daysInYear()).isEqualTo(366);
+        assertThat(y1600.daysInFebruary()).isEqualTo(29);
+
+        DateTimeLeapYearResponse y1900 = dateTimeService.leapYear(1900);
+        assertThat(y1900.leapYear()).isFalse();
+        assertThat(y1900.daysInYear()).isEqualTo(365);
+        assertThat(y1900.daysInFebruary()).isEqualTo(28);
+
+        DateTimeLeapYearResponse y2100 = dateTimeService.leapYear(2100);
+        assertThat(y2100.leapYear()).isFalse();
+        assertThat(y2100.daysInYear()).isEqualTo(365);
+        assertThat(y2100.daysInFebruary()).isEqualTo(28);
+    }
+
+    @Test
+    @DisplayName("Should accept year boundaries 1 and 9999 and reject out-of-range years")
+    void shouldAcceptYearBoundariesAndRejectOutOfRangeYears() {
+        DateTimeLeapYearResponse first = dateTimeService.leapYear(1);
+        assertThat(first.year()).isEqualTo(1);
+        assertThat(first.leapYear()).isFalse();
+        assertThat(first.daysInYear()).isEqualTo(365);
+        assertThat(first.daysInFebruary()).isEqualTo(28);
+
+        DateTimeLeapYearResponse last = dateTimeService.leapYear(9999);
+        assertThat(last.year()).isEqualTo(9999);
+        assertThat(last.leapYear()).isFalse();
+        assertThat(last.daysInYear()).isEqualTo(365);
+        assertThat(last.daysInFebruary()).isEqualTo(28);
+
+        assertThatThrownBy(() -> dateTimeService.leapYear(0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("year must be between 1 and 9999");
+        assertThatThrownBy(() -> dateTimeService.leapYear(10000))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("year must be between 1 and 9999");
+        assertThatThrownBy(() -> dateTimeService.leapYear(-4))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("year must be between 1 and 9999");
     }
 }

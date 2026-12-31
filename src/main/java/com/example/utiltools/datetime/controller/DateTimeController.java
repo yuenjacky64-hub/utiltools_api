@@ -19,6 +19,7 @@ import com.example.utiltools.datetime.dto.DateTimeParseResponse;
 import com.example.utiltools.datetime.dto.DateTimeOverlapResponse;
 import com.example.utiltools.datetime.dto.DateTimeDurationRequest;
 import com.example.utiltools.datetime.dto.DateTimeDurationResponse;
+import com.example.utiltools.datetime.dto.DateTimeLeapYearResponse;
 import com.example.utiltools.datetime.dto.DateTimeRangeRequest;
 import com.example.utiltools.datetime.dto.DateTimeRangeResponse;
 import com.example.utiltools.datetime.dto.DateTimeShiftRequest;
@@ -194,5 +195,20 @@ public class DateTimeController {
             @RequestParam(value = "day", required = false, defaultValue = "") String day) {
         DateTimeWeekResponse result = dateTimeService.weekDate(year, week, day);
         return ApiResponse.success(result, "ISO week date retrieved successfully");
+    }
+
+    @GetMapping("/leap-year")
+    @Operation(summary = "Resolve the Gregorian leap-year status and length of a calendar year",
+            description = "Reports leapYear, daysInYear and daysInFebruary for an integer year in 1..9999 "
+                    + "using java.time.Year.isLeap and Year.length, so Gregorian century rules apply "
+                    + "(2000 is leap, 1900 is not). A missing or out-of-range year is a 400 BAD_REQUEST. "
+                    + "Read-only: not journalled.")
+    public ApiResponse<DateTimeLeapYearResponse> leapYear(
+            @RequestParam(value = "year", required = false) Integer year) {
+        if (year == null) {
+            throw new IllegalArgumentException(DateTimeService.YEAR_RANGE_ERROR);
+        }
+        DateTimeLeapYearResponse result = dateTimeService.leapYear(year);
+        return ApiResponse.success(result, "Leap year retrieved successfully");
     }
 }
