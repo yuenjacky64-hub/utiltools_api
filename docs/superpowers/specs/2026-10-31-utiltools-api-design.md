@@ -357,6 +357,12 @@ com.example.utiltools/
 │   ├── BatchHashRequest.java
 │   ├── BatchJobController.java
 │   ├── IdempotencyConflictException.java
+│   ├── JobAdmissionGateConflictException.java
+│   ├── JobAdmissionGateController.java
+│   ├── JobAdmissionGateResponse.java
+│   ├── JobAdmissionResumeRequest.java
+│   ├── JobAdmissionSuspendRequest.java
+│   ├── JobAdmissionSuspendedException.java
 │   ├── JobAttempt.java
 │   ├── JobCancellationConflictException.java
 │   ├── JobForceCancelRecord.java
@@ -945,6 +951,9 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 120 | `POST /api/v1/utils/contact/dispatch/clients/{suspensionId}/resume` | `ContactDispatchGateController.resumeClient` | `@PostMapping("/clients/{suspensionId}/resume")` | `—` | `ContactClientDispatchGateResponse` | `—` |
 | 121 | `GET /api/v1/utils/jobs/force-cancels` | `BatchJobController.forceCancels` | `@GetMapping("/force-cancels")` | `—` | `List<JobForceCancelRecord>` | `—` |
 | 122 | `POST /api/v1/utils/jobs/{jobId}/force-cancel` | `BatchJobController.forceCancel` | `@PostMapping("/{jobId}/force-cancel")` | `JobForceCancelRequest` | `BatchHashJobResponse` | `—` |
+| 123 | `GET /api/v1/utils/jobs/admission-gate` | `JobAdmissionGateController.admissionGate` | `@GetMapping` | `—` | `JobAdmissionGateResponse` | `—` |
+| 124 | `POST /api/v1/utils/jobs/admission-gate/suspend` | `JobAdmissionGateController.suspendAdmissionGate` | `@PostMapping("/suspend")` | `JobAdmissionSuspendRequest` | `JobAdmissionGateResponse` | `—` |
+| 125 | `POST /api/v1/utils/jobs/admission-gate/resume` | `JobAdmissionGateController.resumeAdmissionGate` | `@PostMapping("/resume")` | `JobAdmissionResumeRequest` | `JobAdmissionGateResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it

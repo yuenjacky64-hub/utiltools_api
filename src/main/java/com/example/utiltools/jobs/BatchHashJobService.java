@@ -191,6 +191,18 @@ public class BatchHashJobService {
     public static final int MAX_LIST_LIMIT = 100;
 
     /**
+     * Bound on the operator-supplied suspension reason (REQ-01): 1..200 printable characters, the
+     * same envelope the force-cancel and redrive reasons accept.
+     */
+    public static final int MAX_ADMISSION_SUSPENSION_REASON_LENGTH = 200;
+
+    /**
+     * Bound on the operator-supplied release token of an admission suspension (REQ-01): the token
+     * is a UUID string, so 64 characters leaves room for any future opaque token.
+     */
+    public static final int MAX_ADMISSION_SUSPENSION_ID_LENGTH = 64;
+
+    /**
      * Hard cap on the in-memory redrive log (REQ-04): the oldest accepted record is dropped before
      * the newest is appended, so the log cannot grow without bound between restarts.
      */
@@ -269,6 +281,16 @@ public class BatchHashJobService {
     private final ConcurrentHashMap<String, MutableJob> jobs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> idempotencyIndex = new ConcurrentHashMap<>();
     private final Object registryLock = new Object();
+
+    /**
+     * The process-wide admission suspension gate (REQ-01, REQ-02): {@code null} while new admissions
+     * are open. A plain field, mutated and read only inside {@link #registryLock} sections — never a
+     * volatile or atomic flag — so suspend/resume and every admission decision (submit, retry,
+     * retry-failed, redrive and the reaper's failover predicate) are serialized by the lock that
+     * already serializes registration, quota and capacity accounting (INV-AG-1). Written only by
+     * {@link #suspendAdmission(String)} and {@link #resumeAdmission(String)}.
+     */
+    private AdmissionSuspension admissionSuspension;
 
     /**
      * Bounded, payload-free log of accepted operator redrives, oldest first so the tail is the newest
@@ -715,6 +737,117 @@ public class BatchHashJobService {
     }
 
     /**
+     * The gate state itself: one process-wide admission suspension. Written only under
+     * {@code registryLock} and replaced wholesale on resume, so a reader can never observe a
+     * half-migrated gate.
+     */
+    private record AdmissionSuspension(String suspensionId, Instant suspendedAt, String reason) {
+    }
+
+    /**
+     * REQ-01: the live snapshot of the process-wide admission suspension gate. Read under
+     * {@link #registryLock} so it can never observe a half-applied suspend or resume; the read
+     * mutates nothing, gates nothing and opens and closes no journal entry (INV-AG-3).
+     *
+     * @return {@code suspended = false} with all detail components {@code null} while released, or
+     *         the active {@code suspensionId}, {@code suspendedAt} and reason while closed
+     */
+    public JobAdmissionGateResponse admissionGate() {
+        synchronized (registryLock) {
+            return admissionGateSnapshotLocked();
+        }
+    }
+
+    /**
+     * REQ-01 / REQ-05: closes the process-wide admission gate under {@link #registryLock}. Every
+     * admission that takes the same lock afterwards — a submit, a retry, a retry-failed, a redrive
+     * and the reaper's automatic lease-expiry failover — is refused with
+     * {@code 409 JOB_ADMISSION_SUSPENDED}, so once this returns no racing caller can enrol work.
+     * Already-admitted {@code QUEUED} / {@code RUNNING} jobs keep dispatching, hashing, heartbeating,
+     * completing, cancelling and being reaped or evicted, and no job row field is rewritten here
+     * (INV-AG-3).
+     *
+     * @param reason the operator's bounded reason (1..200 printable characters)
+     * @return the newly closed gate snapshot, including the release token
+     * @throws IllegalArgumentException        when the reason is missing, blank, oversized or carries
+     *                                         a control character (nothing is mutated)
+     * @throws JobAdmissionGateConflictException when the gate is already closed; the active
+     *                                         suspension is left untouched
+     */
+    public JobAdmissionGateResponse suspendAdmission(String reason) {
+        synchronized (registryLock) {
+            // REQ-01: the controller's bean validation already answered 400 for a malformed reason;
+            // the service re-checks the bound so a direct caller cannot publish an unbounded reason
+            // into a response or a log line.
+            if (reason == null || reason.isBlank()
+                    || reason.length() > MAX_ADMISSION_SUSPENSION_REASON_LENGTH
+                    || reason.chars().anyMatch(Character::isISOControl)) {
+                throw new IllegalArgumentException("reason must be 1..200 printable characters");
+            }
+            if (admissionSuspension != null) {
+                // REQ-01: single-winner transition — the live gate is left exactly as it is.
+                throw JobAdmissionGateConflictException
+                        .alreadySuspended(admissionSuspension.suspendedAt());
+            }
+            admissionSuspension = new AdmissionSuspension(UUID.randomUUID().toString(),
+                    Instant.now(clock), reason);
+            return admissionGateSnapshotLocked();
+        }
+    }
+
+    /**
+     * REQ-01 / REQ-03: reopens the gate only for the exact active {@code suspensionId}. A stale or
+     * unknown token and a resume with no gate active are both a
+     * {@link JobAdmissionGateConflictException} that changes nothing; the release token is dropped
+     * on the successful resume, so it can never be replayed. No job row is rewritten, no reaper
+     * decision is undone and no journal entry is opened or closed (INV-AG-3).
+     *
+     * @param suspensionId the release token handed out by {@link #suspendAdmission(String)}
+     * @return the released gate snapshot ({@code suspended = false}, no token retained by the gate)
+     */
+    public JobAdmissionGateResponse resumeAdmission(String suspensionId) {
+        synchronized (registryLock) {
+            if (admissionSuspension == null) {
+                throw JobAdmissionGateConflictException.notSuspended();
+            }
+            if (suspensionId == null || !admissionSuspension.suspensionId().equals(suspensionId)) {
+                throw JobAdmissionGateConflictException
+                        .tokenMismatch(admissionSuspension.suspendedAt());
+            }
+            // REQ-01: the released interval is echoed once, then dropped, so the token can never be
+            // replayed and the next GET reports suspended=false with no components.
+            AdmissionSuspension released = admissionSuspension;
+            admissionSuspension = null;
+            return new JobAdmissionGateResponse(false, released.suspensionId(),
+                    released.suspendedAt(), released.reason());
+        }
+    }
+
+    /** REQ-01: the gate snapshot projection, always read under {@link #registryLock}. */
+    private JobAdmissionGateResponse admissionGateSnapshotLocked() {
+        AdmissionSuspension gate = admissionSuspension;
+        return gate == null
+                ? new JobAdmissionGateResponse(false, null, null, null)
+                : new JobAdmissionGateResponse(true, gate.suspensionId(), gate.suspendedAt(),
+                        gate.reason());
+    }
+
+    /**
+     * REQ-02: the one admission predicate. Throws {@link JobAdmissionSuspendedException} while the
+     * gate is closed and returns normally otherwise. <b>The caller must hold
+     * {@link #registryLock}</b>, which is what makes "once suspend has returned, no racing caller can
+     * enrol" literally true (REQ-05). Called before the first mutation of every admission path, so a
+     * refusal leaves the job snapshot, the idempotency index, the quota count,
+     * {@code reservedCapacity}, the running-slot count, the attempt/redrives/autoFailovers counters,
+     * the attempt correlation, the redrive log and the audit journal byte-identical (INV-AG-2).
+     */
+    private void requireAdmissionOpenLocked() {
+        if (admissionSuspension != null) {
+            throw JobAdmissionSuspendedException.suspended(admissionSuspension.suspendedAt());
+        }
+    }
+
+    /**
      * Registers the job, enqueues it, and returns its snapshot. Registration, {@code execute} and
      * the rejection rollback share one critical section, so "remove the job and its idempotency
      * mapping atomically" is literally true: no concurrent submitter can ever observe a job id
@@ -777,6 +910,14 @@ public class BatchHashJobService {
                     idempotencyIndex.remove(key, existingJobId);
                 }
             }
+
+            // REQ-02 site 1 (Plan §4.2): the admission gate is consulted after the idempotency
+            // duplicate fast path (which enrols nothing and returns the existing snapshot) and
+            // BEFORE the retained-row cap, quota and capacity checks — so a refused submit neither
+            // evicts a retained row nor reserves a quota slot or a capacity unit, and the 409
+            // JOB_ADMISSION_SUSPENDED verdict is taken under the same registryLock as the suspend
+            // that closed the gate.
+            requireAdmissionOpenLocked();
 
             // Count enforcement runs here, still holding registryLock and before the new row is
             // published (Plan §4.4 order: duplicate resolution, cap, quota, registration): the
@@ -2043,6 +2184,15 @@ public class BatchHashJobService {
                 }
                 throw new JobRetryConflictException(job.jobId, observed, observedAttempt, job.maxAttempts);
             }
+            // REQ-02 sites 2/3/4 (Plan §4.2): retry, retry-failed and redrive all reserve through
+            // this one registryLock section, so this single check refuses every one of them before a
+            // quota slot, a capacity unit or a single field of the FAILED snapshot is touched. The
+            // reservation claim is handed back exactly as the quota and capacity refusals below do.
+            if (admissionSuspension != null) {
+                job.quotaReserved.set(false); // nothing was reserved, so give the claim back
+                throw JobAdmissionSuspendedException
+                        .suspended(admissionSuspension.suspendedAt());
+            }
             int active = activeJobsByClient.getOrDefault(job.clientKey, 0);
             if (active >= maxActiveJobsPerClient) {
                 job.quotaReserved.set(false); // nothing was reserved, so give the claim back
@@ -2480,124 +2630,142 @@ public class BatchHashJobService {
     public int reapExpiredExecutions(Instant now) {
         int reaped = 0;
         for (MutableJob job : jobs.values()) {
-            boolean released = false;
-            boolean runningReleased = false;
-            // REQ-04: a successful auto-failover leaves a non-terminal row behind, so the retained-row
-            // cap pass below is skipped for that iteration only.
-            boolean terminalRowPublished = true;
-            synchronized (job) {
-                if (job.status == JobStatus.CANCELLING) {
-                    if (!deadlinePassed(job, now) && !leaseLapsed(job, now)) {
-                        continue; // neither bound reached: leave the pending withdrawal to its worker
-                    }
-                    // A pending cancellation whose worker stalled (or whose bound passed): honour the
-                    // request rather than overwriting it with FAILED, so the outcome stays CANCELLED.
-                    released = finalizeCancelledLocked(job, job.attempt);
-                    // REQ-04: CANCELLING kept its running slot; the terminal write releases it once.
-                    runningReleased = claimRunningSlotLocked(job, job.attempt);
-                    reaped++;
-                } else if (job.status == JobStatus.RUNNING) {
-                    if (deadlinePassed(job, now)) {
-                        // Total-execution bound reached: this wins over a still-live lease, because a
-                        // worker that renews forever would otherwise hash the batch indefinitely.
-                        released = failDeadlineLocked(job, job.attempt, now);
-                        // REQ-04/REQ-06: the attempt is over, so its client's running slot goes back
-                        // here and the next client becomes dispatchable on the same release wake-up.
+            synchronized (registryLock) {
+                // REQ-04/REQ-05: the gate predicate and the failover mutation run under registryLock, the
+                // outer lock of this section, so suspend/resume and the reaper are serialized rather than
+                // racing. The lock order is unchanged (registryLock -> job monitor) and the trailing
+                // releaseQuota / releaseRunningSlot / enforceRetainedJobCap calls below re-enter
+                // registryLock re-entrantly, so no release happens across an order boundary and nothing
+                // deadlocks. The latch is one job iteration of scalar writes, and a job can no longer be
+                // evicted between the registry sweep and its monitor section.
+                boolean released = false;
+                boolean runningReleased = false;
+                // REQ-04: a successful auto-failover leaves a non-terminal row behind, so the retained-row
+                // cap pass below is skipped for that iteration only.
+                boolean terminalRowPublished = true;
+                synchronized (job) {
+                    if (job.status == JobStatus.CANCELLING) {
+                        if (!deadlinePassed(job, now) && !leaseLapsed(job, now)) {
+                            continue; // neither bound reached: leave the pending withdrawal to its worker
+                        }
+                        // A pending cancellation whose worker stalled (or whose bound passed): honour the
+                        // request rather than overwriting it with FAILED, so the outcome stays CANCELLED.
+                        released = finalizeCancelledLocked(job, job.attempt);
+                        // REQ-04: CANCELLING kept its running slot; the terminal write releases it once.
                         runningReleased = claimRunningSlotLocked(job, job.attempt);
                         reaped++;
-                    } else if (leaseLapsed(job, now)) {
-                        // REQ-02: the predicate is evaluated before a single field is written, so it
-                        // still observes RUNNING, the live attempt number and the live deadline.
-                        boolean failover = autoFailoverEligible(job, now);
-                        int lapsedAttempt = job.attempt;
-                        // The lapsed attempt is settled exactly as before whether or not it is redriven:
-                        // FAILED / EXECUTION_LEASE_EXPIRED, one attempt row, its journal entry closed
-                        // once, and the status+attempt fence that keeps the stalled worker from writing
-                        // its own (late) outcome.
-                        job.status = JobStatus.FAILED;
-                        job.error = EXECUTION_LEASE_EXPIRED;
-                        job.completedAt = now;
-                        job.results = null;
-                        job.executionLeaseExpiresAt = null;
-                        job.lastHeartbeatAt = null;
-                        recordAttempt(job, lapsedAttempt, JobStatus.FAILED, job.startedAt, now,
-                                EXECUTION_LEASE_EXPIRED);
-                        // Close the audit entry the stalled worker opened: the fence keeps that worker
-                        // from writing its own (late) outcome, so this is the only terminal write for
-                        // the attempt (REQ-06).
-                        failQuietly(job, lapsedAttempt, EXECUTION_LEASE_EXPIRED);
-                        // REQ-04/REQ-05: the lapsed attempt's running slot is released once, by the
-                        // writer that terminalizes it; a requeued failover attempt holds no slot until
-                        // the dispatcher admits it, and a refused failover still keeps this release.
-                        runningReleased = claimRunningSlotLocked(job, lapsedAttempt);
-                        // Snapshot of the template FAILED row (REQ-04): a refused lane hand-off restores
-                        // exactly this, so the rollback keeps the error and the attempt number the
-                        // non-failover path would have published.
-                        FailedState before = failover ? FailedState.of(job) : null;
-                        if (failover) {
-                            // REQ-03: redrive in place under the same monitor, so no other writer can
-                            // observe a half-migrated job. checkpoint, failedItems, itemErrors and
-                            // deadlineAt are deliberately untouched: attempt+1 resumes at the first
-                            // unprocessed index inside the original total-life bound.
-                            job.attempt = lapsedAttempt + 1;
-                            job.status = JobStatus.QUEUED;
-                            job.startedAt = null;
-                            job.completedAt = null;
-                            job.error = null;
+                    } else if (job.status == JobStatus.RUNNING) {
+                        if (deadlinePassed(job, now)) {
+                            // Total-execution bound reached: this wins over a still-live lease, because a
+                            // worker that renews forever would otherwise hash the batch indefinitely.
+                            released = failDeadlineLocked(job, job.attempt, now);
+                            // REQ-04/REQ-06: the attempt is over, so its client's running slot goes back
+                            // here and the next client becomes dispatchable on the same release wake-up.
+                            runningReleased = claimRunningSlotLocked(job, job.attempt);
+                            reaped++;
+                        } else if (leaseLapsed(job, now)) {
+                            // REQ-02: the predicate is evaluated before a single field is written, so it
+                            // still observes RUNNING, the live attempt number and the live deadline.
+                            // REQ-04/REQ-05: the gate is read here with registryLock held (the reap
+                            // iteration is wrapped in it), so a lapsed lease can never be re-enqueued
+                            // behind a gate that suspendAdmission has already closed and returned from.
+                            // With the gate active the failover arm is skipped and the `else` branch
+                            // below runs unchanged: terminal FAILED / EXECUTION_LEASE_EXPIRED, one
+                            // attempt row, the journal entry closed once, and exactly one quota, one
+                            // capacity and one running-slot release — no attempt increment, no
+                            // autoFailovers increment and no requeue.
+                            boolean failover =
+                                    autoFailoverEligible(job, now) && admissionSuspension == null;
+                            int lapsedAttempt = job.attempt;
+                            // The lapsed attempt is settled exactly as before whether or not it is redriven:
+                            // FAILED / EXECUTION_LEASE_EXPIRED, one attempt row, its journal entry closed
+                            // once, and the status+attempt fence that keeps the stalled worker from writing
+                            // its own (late) outcome.
+                            job.status = JobStatus.FAILED;
+                            job.error = EXECUTION_LEASE_EXPIRED;
+                            job.completedAt = now;
                             job.results = null;
-                            job.lastHeartbeatAt = null;
                             job.executionLeaseExpiresAt = null;
-                            job.attemptRequestIds.put(job.attempt, AUTO_FAILOVER_REQUEST_ID);
-                            // REQ-04: the reservation this job already holds is carried over - no
-                            // second quota claim and no release - so the client's active-job count and
-                            // the global capacity unit are unchanged by a successful failover.
-                            if (enqueue(job, job.attempt)) {
-                                job.autoFailovers++; // the only increment site (REQ-02)
-                                terminalRowPublished = false;
+                            job.lastHeartbeatAt = null;
+                            recordAttempt(job, lapsedAttempt, JobStatus.FAILED, job.startedAt, now,
+                                    EXECUTION_LEASE_EXPIRED);
+                            // Close the audit entry the stalled worker opened: the fence keeps that worker
+                            // from writing its own (late) outcome, so this is the only terminal write for
+                            // the attempt (REQ-06).
+                            failQuietly(job, lapsedAttempt, EXECUTION_LEASE_EXPIRED);
+                            // REQ-04/REQ-05: the lapsed attempt's running slot is released once, by the
+                            // writer that terminalizes it; a requeued failover attempt holds no slot until
+                            // the dispatcher admits it, and a refused failover still keeps this release.
+                            runningReleased = claimRunningSlotLocked(job, lapsedAttempt);
+                            // Snapshot of the template FAILED row (REQ-04): a refused lane hand-off restores
+                            // exactly this, so the rollback keeps the error and the attempt number the
+                            // non-failover path would have published.
+                            FailedState before = failover ? FailedState.of(job) : null;
+                            if (failover) {
+                                // REQ-03: redrive in place under the same monitor, so no other writer can
+                                // observe a half-migrated job. checkpoint, failedItems, itemErrors and
+                                // deadlineAt are deliberately untouched: attempt+1 resumes at the first
+                                // unprocessed index inside the original total-life bound.
+                                job.attempt = lapsedAttempt + 1;
+                                job.status = JobStatus.QUEUED;
+                                job.startedAt = null;
+                                job.completedAt = null;
+                                job.error = null;
+                                job.results = null;
+                                job.lastHeartbeatAt = null;
+                                job.executionLeaseExpiresAt = null;
+                                job.attemptRequestIds.put(job.attempt, AUTO_FAILOVER_REQUEST_ID);
+                                // REQ-04: the reservation this job already holds is carried over - no
+                                // second quota claim and no release - so the client's active-job count and
+                                // the global capacity unit are unchanged by a successful failover.
+                                if (enqueue(job, job.attempt)) {
+                                    job.autoFailovers++; // the only increment site (REQ-02)
+                                    terminalRowPublished = false;
+                                } else {
+                                    // Drain/refused hand-off: put the template FAILED row back, drop the
+                                    // synthetic correlation id and leave the budget unconsumed.
+                                    job.attemptRequestIds.remove(job.attempt);
+                                    before.restore(job);
+                                    released = job.quotaReserved.compareAndSet(true, false);
+                                }
                             } else {
-                                // Drain/refused hand-off: put the template FAILED row back, drop the
-                                // synthetic correlation id and leave the budget unconsumed.
-                                job.attemptRequestIds.remove(job.attempt);
-                                before.restore(job);
+                                // Claimed in the same section as the terminal write; a late worker fenced by
+                                // this reap never reaches its own claim, so the slot is released exactly once.
                                 released = job.quotaReserved.compareAndSet(true, false);
                             }
-                        } else {
-                            // Claimed in the same section as the terminal write; a late worker fenced by
-                            // this reap never reaches its own claim, so the slot is released exactly once.
-                            released = job.quotaReserved.compareAndSet(true, false);
+                            reaped++;
                         }
+                    } else if (job.status == JobStatus.QUEUED) {
+                        if (!deadlinePassed(job, now)) {
+                            continue; // still waiting inside its bound
+                        }
+                        // Queue-wait bound reached on a job no worker ever admitted: it opened no audit
+                        // entry (failQuietly is then a no-op), yet the attempt row is recorded so a retry
+                        // is attempt 2 resuming from index 0.
+                        released = failDeadlineLocked(job, job.attempt, now);
+                        // REQ-04: an attempt that was handed off but never started still owns a running
+                        // slot; one that was purely queued holds none, so the claim is a no-op there.
+                        runningReleased = claimRunningSlotLocked(job, job.attempt);
                         reaped++;
+                    } else {
+                        continue; // terminal jobs are already settled
                     }
-                } else if (job.status == JobStatus.QUEUED) {
-                    if (!deadlinePassed(job, now)) {
-                        continue; // still waiting inside its bound
-                    }
-                    // Queue-wait bound reached on a job no worker ever admitted: it opened no audit
-                    // entry (failQuietly is then a no-op), yet the attempt row is recorded so a retry
-                    // is attempt 2 resuming from index 0.
-                    released = failDeadlineLocked(job, job.attempt, now);
-                    // REQ-04: an attempt that was handed off but never started still owns a running
-                    // slot; one that was purely queued holds none, so the claim is a no-op there.
-                    runningReleased = claimRunningSlotLocked(job, job.attempt);
-                    reaped++;
-                } else {
-                    continue; // terminal jobs are already settled
                 }
-            }
-            if (released) {
-                releaseQuota(job.clientKey); // after the monitor block (REQ-08)
-            }
-            if (runningReleased) {
-                releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
-            }
-            // REQ-02, enforcement site #4 (Plan §4.3): this pass just published a terminal row (reaped
-            // FAILED, or a finalised CANCELLED) — the two `continue` branches above and an admitted
-            // auto-failover (row is QUEUED again) are the only ways to skip this line. It runs after
-            // the monitor block, so the order stays
-            // registryLock -> job monitor, and it is not gated on `released`: a quota claim already
-            // spent by another writer must not leave the terminal row in place until the next pass.
-            if (terminalRowPublished) {
-                enforceRetainedJobCap();
+                if (released) {
+                    releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+                }
+                if (runningReleased) {
+                    releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
+                }
+                // REQ-02, enforcement site #4 (Plan §4.3): this pass just published a terminal row (reaped
+                // FAILED, or a finalised CANCELLED) — the two `continue` branches above and an admitted
+                // auto-failover (row is QUEUED again) are the only ways to skip this line. It runs after
+                // the monitor block, so the order stays
+                // registryLock -> job monitor, and it is not gated on `released`: a quota claim already
+                // spent by another writer must not leave the terminal row in place until the next pass.
+                if (terminalRowPublished) {
+                    enforceRetainedJobCap();
+                }
             }
         }
         return reaped;
