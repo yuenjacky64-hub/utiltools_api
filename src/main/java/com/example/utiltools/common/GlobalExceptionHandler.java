@@ -11,6 +11,8 @@ import com.example.utiltools.contact.ContactSubmissionNotFoundException;
 import com.example.utiltools.contact.ContactTransitionConflictException;
 import com.example.utiltools.json.exception.JsonPatchRollbackException;
 import com.example.utiltools.jobs.IdempotencyConflictException;
+import com.example.utiltools.jobs.JobAdmissionGateConflictException;
+import com.example.utiltools.jobs.JobAdmissionSuspendedException;
 import com.example.utiltools.jobs.JobCancellationConflictException;
 import com.example.utiltools.jobs.JobNotFoundException;
 import com.example.utiltools.jobs.JobQueueFullException;
@@ -179,6 +181,30 @@ public class GlobalExceptionHandler {
         details.put("attempt", ex.attempt());
         details.put("maxAttempts", ex.maxAttempts());
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "JOB_RETRY_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(JobAdmissionSuspendedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleJobAdmissionSuspended(
+            JobAdmissionSuspendedException ex) {
+        // Bounded detail only: the instant the active suspension was opened. Neither the operator
+        // reason nor the release token is surfaced by a refused admission.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("suspendedAt", ex.suspendedAt());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "JOB_ADMISSION_SUSPENDED", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(JobAdmissionGateConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleJobAdmissionGateConflict(
+            JobAdmissionGateConflictException ex) {
+        // Bounded details only: the refusal kind and the still-active gate instant, never request text.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("kind", ex.kind().name());
+        details.put("suspendedAt", ex.suspendedAt());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "JOB_ADMISSION_GATE_CONFLICT", details);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
