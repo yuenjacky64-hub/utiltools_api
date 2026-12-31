@@ -203,6 +203,24 @@ public class BatchHashJobService {
     public static final int MAX_ADMISSION_SUSPENSION_ID_LENGTH = 64;
 
     /**
+     * Bound on the operator-supplied selector {@code jobId} of a per-client admission gate
+     * (REQ-01): the id of an existing job row, so 1..64 printable characters.
+     */
+    public static final int MAX_CLIENT_GATE_SELECTOR_JOB_ID_LENGTH = 64;
+
+    /**
+     * Bound on the opaque release token of a per-client admission gate (REQ-01): the token is a
+     * UUID string, so 64 characters leaves room for any future opaque token.
+     */
+    public static final int MAX_CLIENT_ADMISSION_SUSPENSION_ID_LENGTH = 64;
+
+    /**
+     * Hard cap on the live per-client admission gates when the property is not configured (REQ-02).
+     * At the cap a suspend is refused instead of evicting a live gate.
+     */
+    static final int DEFAULT_MAX_CLIENT_ADMISSION_GATES = 100;
+
+    /**
      * Hard cap on the in-memory redrive log (REQ-04): the oldest accepted record is dropped before
      * the newest is appended, so the log cannot grow without bound between restarts.
      */
@@ -248,6 +266,11 @@ public class BatchHashJobService {
      * quota, the global capacity reservation or the retained-row count (INV-EXF-3).
      */
     private final int maxRunningJobsPerClient;
+    /**
+     * Bound on the live per-client admission gates (REQ-02); must be positive at startup. At the
+     * bound a per-client suspend is refused and no live gate is evicted.
+     */
+    private final int maxClientAdmissionGates;
     private final long executionLeaseSeconds;
     private final long executionReaperIntervalMs;
     private final long shutdownGraceSeconds;
@@ -291,6 +314,18 @@ public class BatchHashJobService {
      * {@link #suspendAdmission(String)} and {@link #resumeAdmission(String)}.
      */
     private AdmissionSuspension admissionSuspension;
+
+    /**
+     * The per-client admission suspension gates (REQ-01, REQ-02): keyed by the normalized client
+     * key {@code activeJobsByClient} already charges, insertion order = oldest first, bounded by
+     * {@code utiltools.jobs.max-client-admission-gates}. A plain map, mutated and read only inside
+     * {@link #registryLock} sections, so the suspend and every admission decision (submit, retry,
+     * retry-failed, redrive and the reaper's failover predicate) share one lock. The key never
+     * leaves this class: externally a gate is addressed only by its selector {@code jobId} and its
+     * opaque {@code suspensionId} (REQ-06).
+     */
+    private final Map<String, ClientAdmissionSuspension> clientAdmissionSuspensions =
+            new LinkedHashMap<>();
 
     /**
      * Bounded, payload-free log of accepted operator redrives, oldest first so the tail is the newest
@@ -455,6 +490,7 @@ public class BatchHashJobService {
             @Value("${utiltools.jobs.max-auto-failovers:0}") int maxAutoFailovers,
             @Value("${utiltools.jobs.max-redrives:3}") int maxRedrives,
             @Value("${utiltools.jobs.max-running-jobs-per-client:0}") int maxRunningJobsPerClient,
+            @Value("${utiltools.jobs.max-client-admission-gates:100}") int maxClientAdmissionGates,
             Clock clock) {
         this.cryptoService = cryptoService;
         this.workerCount = workerCount;
@@ -508,10 +544,19 @@ public class BatchHashJobService {
             throw new IllegalArgumentException(
                     "utiltools.jobs.max-redrives must not be negative, was " + maxRedrives);
         }
-        // A non-positive cap would either evict every terminal row or disable retention entirely.
+        // A non-positive retained-row cap would either evict every terminal row or disable retention
+        // entirely.
         if (maxRetainedJobs <= 0) {
             throw new IllegalArgumentException(
                     "utiltools.jobs.max-retained-jobs must be positive, was " + maxRetainedJobs);
+        }
+        // A non-positive bound on the per-client admission gates would refuse every per-client
+        // suspend, so it is rejected loudly at startup in the same style as the quota validation
+        // above (REQ-02).
+        if (maxClientAdmissionGates <= 0) {
+            throw new IllegalArgumentException(
+                    "utiltools.jobs.max-client-admission-gates must be positive, was "
+                            + maxClientAdmissionGates);
         }
         this.executionLeaseSeconds = executionLeaseSeconds;
         this.executionReaperIntervalMs = executionReaperIntervalMs;
@@ -522,6 +567,7 @@ public class BatchHashJobService {
         this.maxAutoFailovers = maxAutoFailovers;
         this.maxRedrives = maxRedrives;
         this.maxRunningJobsPerClient = maxRunningJobsPerClient;
+        this.maxClientAdmissionGates = maxClientAdmissionGates;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity), new ThreadPoolExecutor.AbortPolicy());
@@ -545,7 +591,8 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                DEFAULT_MAX_REDRIVES, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT, clock);
+                DEFAULT_MAX_REDRIVES, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
     }
 
     /**
@@ -688,7 +735,8 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT, clock);
+                maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
     }
 
     /**
@@ -704,8 +752,26 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT, clock);
+                maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
         this.journal = journal;
+    }
+
+    /**
+     * Compatibility overload for callers compiled before the per-client admission-gate bound
+     * existed: an explicit per-client RUNNING ceiling with auditing disabled, so the gate bound
+     * keeps its default ({@link #DEFAULT_MAX_CLIENT_ADMISSION_GATES}). Unannotated on purpose —
+     * Spring keeps selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            int maxRunningJobsPerClient, Clock clock) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
     }
 
     /**
@@ -721,7 +787,26 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, clock);
+                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
+        this.journal = journal;
+    }
+
+    /**
+     * Test convenience: an explicit per-client RUNNING ceiling, an explicit bound on the live
+     * per-client admission gates and a journal, so a test can exercise both the execution-fairness
+     * cap and the per-client gate capacity without a Spring context. Unannotated on purpose -
+     * Spring must keep selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            int maxRunningJobsPerClient, int maxClientAdmissionGates, Clock clock,
+            AuditJournalService journal) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, clock);
         this.journal = journal;
     }
 
@@ -742,6 +827,16 @@ public class BatchHashJobService {
      * half-migrated gate.
      */
     private record AdmissionSuspension(String suspensionId, Instant suspendedAt, String reason) {
+    }
+
+    /**
+     * One per-client gate: the opaque release token, the operator-supplied selector {@code jobId}
+     * it was opened through (kept in the gate so the gate outlives eviction of that job row), the
+     * opening instant and the bounded reason. Written only under {@code registryLock} and removed
+     * wholesale on resume. No component is the client key the map is keyed by (REQ-06).
+     */
+    private record ClientAdmissionSuspension(String suspensionId, String selectorJobId,
+            Instant suspendedAt, String reason) {
     }
 
     /**
@@ -834,17 +929,178 @@ public class BatchHashJobService {
 
     /**
      * REQ-02: the one admission predicate. Throws {@link JobAdmissionSuspendedException} while the
-     * gate is closed and returns normally otherwise. <b>The caller must hold
-     * {@link #registryLock}</b>, which is what makes "once suspend has returned, no racing caller can
-     * enrol" literally true (REQ-05). Called before the first mutation of every admission path, so a
-     * refusal leaves the job snapshot, the idempotency index, the quota count,
-     * {@code reservedCapacity}, the running-slot count, the attempt/redrives/autoFailovers counters,
-     * the attempt correlation, the redrive log and the audit journal byte-identical (INV-AG-2).
+     * process-wide gate is closed <em>or</em> the submitting client's own gate is closed, and
+     * returns normally otherwise. <b>The caller must hold {@link #registryLock}</b>, which is what
+     * makes "once suspend has returned, no racing caller can enrol" literally true (REQ-04).
+     * Called before the first mutation of every admission path, so a refusal leaves the job
+     * snapshot, the idempotency index, the quota count, {@code reservedCapacity}, the running-slot
+     * count, the attempt/redrives/autoFailovers counters, the attempt correlation, the redrive log
+     * and the audit journal byte-identical (REQ-03, REQ-04).
+     *
+     * <p>Precedence is explicit (REQ-02): the process-wide gate wins, because it overlays every
+     * client. The per-client gate is then looked up by the caller's own normalized client key, so
+     * one closed gate never refuses another client's admission. No refusal carries the client key
+     * (REQ-06).</p>
      */
-    private void requireAdmissionOpenLocked() {
-        if (admissionSuspension != null) {
-            throw JobAdmissionSuspendedException.suspended(admissionSuspension.suspendedAt());
+    private void requireAdmissionOpenLocked(String clientKey) {
+        Instant closedAt = closedAdmissionGateLocked(clientKey);
+        if (closedAt != null) {
+            throw JobAdmissionSuspendedException.suspended(closedAt);
         }
+    }
+
+    /**
+     * REQ-04: the closed gate that refuses this client's admission, or {@code null} when admission
+     * is open. The process-wide gate is consulted first, so it wins the precedence and reports its
+     * own instant (REQ-02); otherwise this client's own gate is looked up by its normalized key.
+     * The caller must hold {@link #registryLock}. No result carries the client key (REQ-06).
+     */
+    private Instant closedAdmissionGateLocked(String clientKey) {
+        if (admissionSuspension != null) {
+            return admissionSuspension.suspendedAt();
+        }
+        ClientAdmissionSuspension gate = clientAdmissionSuspensions.get(normalizeClientKey(clientKey));
+        return gate == null ? null : gate.suspendedAt();
+    }
+
+    /**
+     * REQ-04: whether this client's own admission gate is closed. The caller must hold
+     * {@link #registryLock}; the reaper reads it inside its existing {@code registryLock}
+     * iteration, so the gate decision and the failover it skips share one lock section.
+     */
+    private boolean clientAdmissionSuspendedLocked(String clientKey) {
+        return clientAdmissionSuspensions.containsKey(normalizeClientKey(clientKey));
+    }
+
+    /**
+     * REQ-01 / REQ-02 / REQ-06: opens one per-client admission gate. The operator-supplied
+     * selector {@code jobId} is resolved to its job's normalized client key under
+     * {@link #registryLock}, so no raw client key is an input, and the returned snapshot carries
+     * only the opaque {@code suspensionId}, the selector, the opening instant and the bounded
+     * reason — never the key.
+     *
+     * <p>Checks run in a fixed order so a refusal mutates nothing (REQ-03): unknown or evicted
+     * selector ({@code 404 JOB_NOT_FOUND}), a live process-wide gate ({@code 409} kind
+     * {@code PROCESS_WIDE_GATE_ACTIVE}), a client that is already gated ({@code 409} kind
+     * {@code ALREADY_SUSPENDED}), then the bounded gate map ({@code 409} kind
+     * {@code CLIENT_GATE_CAPACITY_EXCEEDED}, no eviction). Opening the gate rewrites no job row,
+     * stops none of that client's already-admitted jobs and writes no audit journal entry
+     * (REQ-05, REQ-06).</p>
+     *
+     * @param jobId  the operator-supplied selector job id (1..64 printable characters)
+     * @param reason the operator's bounded reason (1..200 printable characters)
+     * @return the newly opened per-client gate snapshot, including the release token
+     * @throws IllegalArgumentException        when the selector or the reason is missing, blank,
+     *                                         oversized or carries a control character (nothing is
+     *                                         mutated)
+     * @throws JobNotFoundException            when the selector names no live job row
+     * @throws JobAdmissionGateConflictException when the process-wide gate is active, the client
+     *                                         is already gated or the gate map is full
+     */
+    public JobClientAdmissionGateResponse suspendClientAdmission(String jobId, String reason) {
+        synchronized (registryLock) {
+            // The controller's bean validation already answered 400 for a malformed body; the
+            // service re-checks the bounds so a direct caller cannot publish unbounded text.
+            if (jobId == null || jobId.isBlank()
+                    || jobId.length() > MAX_CLIENT_GATE_SELECTOR_JOB_ID_LENGTH
+                    || jobId.chars().anyMatch(Character::isISOControl)) {
+                throw new IllegalArgumentException("jobId must be 1..64 printable characters");
+            }
+            if (reason == null || reason.isBlank()
+                    || reason.length() > MAX_ADMISSION_SUSPENSION_REASON_LENGTH
+                    || reason.chars().anyMatch(Character::isISOControl)) {
+                throw new IllegalArgumentException("reason must be 1..200 printable characters");
+            }
+            MutableJob selector = jobs.get(jobId);
+            if (selector == null) {
+                // REQ-03: an unknown or already-evicted selector resolves to nothing; the refusal
+                // opens no gate and leaves the gate map untouched.
+                throw new JobNotFoundException(jobId);
+            }
+            if (admissionSuspension != null) {
+                // REQ-02: the process-wide gate overlays every client, so a per-client gate cannot
+                // be opened while it is up (same precedence as the per-client contact gate).
+                throw JobAdmissionGateConflictException
+                        .processWideGateActive(admissionSuspension.suspendedAt());
+            }
+            String clientKey = normalizeClientKey(selector.clientKey);
+            ClientAdmissionSuspension live = clientAdmissionSuspensions.get(clientKey);
+            if (live != null) {
+                // REQ-02: single-winner transition — the live gate is left exactly as it is.
+                throw JobAdmissionGateConflictException.alreadySuspended(live.suspendedAt());
+            }
+            if (clientAdmissionSuspensions.size() >= maxClientAdmissionGates) {
+                // REQ-02: bounded state — refuse at the bound instead of evicting a live gate.
+                throw JobAdmissionGateConflictException.clientGateCapacityExceeded();
+            }
+            ClientAdmissionSuspension gate = new ClientAdmissionSuspension(
+                    UUID.randomUUID().toString(), jobId, Instant.now(clock), reason);
+            clientAdmissionSuspensions.put(clientKey, gate);
+            return clientGateSnapshot(gate);
+        }
+    }
+
+    /**
+     * REQ-01: the live per-client gates, oldest first (insertion order). Pure read under
+     * {@link #registryLock}: nothing is gated, no job row is rewritten and no journal entry is
+     * opened. The list is bounded by {@code utiltools.jobs.max-client-admission-gates} and carries
+     * no normalized client key (REQ-06).
+     *
+     * @return the live per-client gate snapshots in insertion order
+     */
+    public List<JobClientAdmissionGateResponse> clientAdmissionGates() {
+        synchronized (registryLock) {
+            List<JobClientAdmissionGateResponse> gates = new ArrayList<>();
+            for (ClientAdmissionSuspension gate : clientAdmissionSuspensions.values()) {
+                gates.add(clientGateSnapshot(gate));
+            }
+            return gates;
+        }
+    }
+
+    /**
+     * REQ-01 / REQ-02: retires one per-client gate only for the exact live {@code suspensionId}.
+     * No live per-client gate at all answers {@code 409} kind {@code NOT_SUSPENDED}; a stale or
+     * foreign token answers {@code 409} kind {@code TOKEN_MISMATCH} and leaves every live gate in
+     * place. The retired token is removed from the map, so a late replay can never release another
+     * client's gate. Both refusals pass {@code suspendedAt = null}: another client's gate instant
+     * is not disclosed (REQ-06). Neither rewrites a job row nor writes a journal entry.
+     *
+     * @param suspensionId the release token handed out by
+     *                     {@link #suspendClientAdmission(String, String)}
+     * @return the retired gate echoed once with {@code suspended = false}
+     */
+    public JobClientAdmissionGateResponse resumeClientAdmission(String suspensionId) {
+        synchronized (registryLock) {
+            if (suspensionId == null || suspensionId.isBlank()
+                    || suspensionId.length() > MAX_CLIENT_ADMISSION_SUSPENSION_ID_LENGTH
+                    || suspensionId.chars().anyMatch(Character::isISOControl)) {
+                throw new IllegalArgumentException("suspensionId must be 1..64 printable characters");
+            }
+            if (clientAdmissionSuspensions.isEmpty()) {
+                throw JobAdmissionGateConflictException.notSuspended();
+            }
+            String matchedKey = null;
+            for (Map.Entry<String, ClientAdmissionSuspension> entry
+                    : clientAdmissionSuspensions.entrySet()) {
+                if (entry.getValue().suspensionId().equals(suspensionId)) {
+                    matchedKey = entry.getKey();
+                    break;
+                }
+            }
+            if (matchedKey == null) {
+                throw JobAdmissionGateConflictException.tokenMismatch(null);
+            }
+            ClientAdmissionSuspension released = clientAdmissionSuspensions.remove(matchedKey);
+            return new JobClientAdmissionGateResponse(false, released.suspensionId(),
+                    released.selectorJobId(), released.suspendedAt(), released.reason());
+        }
+    }
+
+    /** REQ-01: the per-client gate projection, always read under {@link #registryLock}. */
+    private JobClientAdmissionGateResponse clientGateSnapshot(ClientAdmissionSuspension gate) {
+        return new JobClientAdmissionGateResponse(true, gate.suspensionId(), gate.selectorJobId(),
+                gate.suspendedAt(), gate.reason());
     }
 
     /**
@@ -917,7 +1173,7 @@ public class BatchHashJobService {
             // evicts a retained row nor reserves a quota slot or a capacity unit, and the 409
             // JOB_ADMISSION_SUSPENDED verdict is taken under the same registryLock as the suspend
             // that closed the gate.
-            requireAdmissionOpenLocked();
+            requireAdmissionOpenLocked(quotaKey);
 
             // Count enforcement runs here, still holding registryLock and before the new row is
             // published (Plan §4.4 order: duplicate resolution, cap, quota, registration): the
@@ -2188,10 +2444,12 @@ public class BatchHashJobService {
             // this one registryLock section, so this single check refuses every one of them before a
             // quota slot, a capacity unit or a single field of the FAILED snapshot is touched. The
             // reservation claim is handed back exactly as the quota and capacity refusals below do.
-            if (admissionSuspension != null) {
+            // REQ-04: the per-client gate shares the same section, so a retry of a gated client's
+            // job is refused while another client's retry still reserves normally.
+            Instant closedGateAt = closedAdmissionGateLocked(job.clientKey);
+            if (closedGateAt != null) {
                 job.quotaReserved.set(false); // nothing was reserved, so give the claim back
-                throw JobAdmissionSuspendedException
-                        .suspended(admissionSuspension.suspendedAt());
+                throw JobAdmissionSuspendedException.suspended(closedGateAt);
             }
             int active = activeJobsByClient.getOrDefault(job.clientKey, 0);
             if (active >= maxActiveJobsPerClient) {
@@ -2674,8 +2932,9 @@ public class BatchHashJobService {
                             // attempt row, the journal entry closed once, and exactly one quota, one
                             // capacity and one running-slot release — no attempt increment, no
                             // autoFailovers increment and no requeue.
-                            boolean failover =
-                                    autoFailoverEligible(job, now) && admissionSuspension == null;
+                            boolean failover = autoFailoverEligible(job, now)
+                                    && admissionSuspension == null
+                                    && !clientAdmissionSuspendedLocked(job.clientKey);
                             int lapsedAttempt = job.attempt;
                             // The lapsed attempt is settled exactly as before whether or not it is redriven:
                             // FAILED / EXECUTION_LEASE_EXPIRED, one attempt row, its journal entry closed

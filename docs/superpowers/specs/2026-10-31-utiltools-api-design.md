@@ -99,6 +99,21 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/jobs/{jobId}/redrive` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `GET /api/v1/utils/jobs/force-cancels` → `List<JobForceCancelRecord>`, no journalled operation.
    - `POST /api/v1/utils/jobs/{jobId}/force-cancel` → `BatchHashJobResponse`, no journalled operation.
+   - `POST /api/v1/utils/jobs/admission-gate/clients` → `JobClientAdmissionGateResponse`, no journalled operation.
+   - `GET /api/v1/utils/jobs/admission-gate/clients` → `List<JobClientAdmissionGateResponse>`, no journalled operation.
+   - `POST /api/v1/utils/jobs/admission-gate/clients/{suspensionId}/resume` → `JobClientAdmissionGateResponse`, no journalled operation.
+
+   Per-client admission gates isolate one noisy client without blocking the rest: the suspend body names only a
+   1..64 printable selector `jobId` plus a 1..200 printable `reason`, the matching job's normalized client key is
+   resolved under the job registry lock and is never echoed in a response, conflict detail or error message, and the
+   bounded map (`utiltools.jobs.max-client-admission-gates`, default `100`, non-positive fails startup) is addressed
+   externally by the selector and an opaque `suspensionId`. A closed gate refuses that client's `submit`, `retry`,
+   `retry-failed`, `redrive` and reaper failover with `409 JOB_ADMISSION_SUSPENDED` and changes nothing, while other
+   clients keep admitting; already-admitted `QUEUED`/`RUNNING` jobs drain normally and a lapsed lease inside a closed
+   client gate terminalizes `FAILED`/`EXECUTION_LEASE_EXPIRED` exactly once with no failover and one release. The
+   suspend conflicts are `409 JOB_ADMISSION_GATE_CONFLICT` with `details.kind` `PROCESS_WIDE_GATE_ACTIVE`,
+   `ALREADY_SUSPENDED` or `CLIENT_GATE_CAPACITY_EXCEEDED` (a live gate is never evicted), an unknown or evicted
+   selector is `404 JOB_NOT_FOUND`, and the resume is token-fenced (`TOKEN_MISMATCH`, `NOT_SUSPENDED`).
    - Execution share is bounded as well as admission order: `utiltools.jobs.max-running-jobs-per-client`
      (default `0`, disabled; accepts `0` or `1..utiltools.jobs.max-active-jobs-per-client`) caps how many
      worker lanes one client may occupy in the `RUNNING` state, while `utiltools.jobs.max-redrives` bounds
@@ -240,6 +255,8 @@ com.example.utiltools/
 │   │   ├── IdnResponse.java
 │   │   ├── JwtDecodeRequest.java
 │   │   ├── JwtDecodeResponse.java
+│   │   ├── JwtSignRequest.java
+│   │   ├── JwtSignResponse.java
 │   │   ├── JwtVerifyRequest.java
 │   │   ├── JwtVerifyResponse.java
 │   │   ├── Pbkdf2Request.java
@@ -379,6 +396,8 @@ com.example.utiltools/
 │   ├── JobAdmissionGateResponse.java
 │   ├── JobAdmissionResumeRequest.java
 │   ├── JobAdmissionSuspendRequest.java
+│   ├── JobClientAdmissionGateResponse.java
+│   ├── JobClientAdmissionSuspendRequest.java
 │   ├── JobAdmissionSuspendedException.java
 │   ├── JobAttempt.java
 │   ├── JobCancellationConflictException.java
@@ -973,18 +992,18 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 100 | `GET /api/v1/utils/audit/replay-resets` | `AuditController.replayResets` | `@GetMapping("/replay-resets")` | `—` | `List<Map<String, Object>>` | `—` |
 | 101 | `POST /api/v1/utils/audit/entries/{id}/replay/reset` | `AuditController.resetReplayQuarantine` | `@PostMapping("/entries/{id}/replay/reset")` | `AuditReplayQuarantineResetRequest` | `Map<String, Object>` | `—` |
 | 102 | `GET /api/v1/utils/contact/submissions/purges` | `ContactController.purges` | `@GetMapping("/purges")` | `—` | `ContactPurgeLogResponse` | `—` |
-| 103 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
-| 104 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
-| 105 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
-| 106 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
-| 107 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
-| 108 | `POST /api/v1/utils/crypto/base85` | `CryptoController.base85` | `@PostMapping("/base85")` | `Base85Request` | `Base85Response` | `CRYPTO_BASE85` |
-| 109 | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` | `AuditController.suspendReplay` | `@PostMapping("/entries/{id}/replay/suspend")` | `AuditReplaySuspendRequest` | `AuditEntry` | `AUDIT_REPLAY_SUSPEND` |
-| 110 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
-| 111 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
-| 112 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
-| 113 | `POST /api/v1/utils/crypto/base45` | `CryptoController.base45` | `@PostMapping("/base45")` | `Base45Request` | `Base45Response` | `CRYPTO_BASE45` |
-| 114 | `POST /api/v1/utils/crypto/jwt/verify` | `CryptoController.jwtVerify` | `@PostMapping("/jwt/verify")` | `JwtVerifyRequest` | `JwtVerifyResponse` | `CRYPTO_JWT_VERIFY` |
+| 103 | `POST /api/v1/utils/json/summary` | `JsonController.summary` | `@PostMapping("/summary")` | `JsonSummaryRequest` | `JsonSummaryResponse` | `JSON_SUMMARY` |
+| 104 | `POST /api/v1/utils/text/pad` | `TextController.pad` | `@PostMapping("/pad")` | `TextPadRequest` | `TextPadResponse` | `TEXT_PAD` |
+| 105 | `GET /api/v1/utils/bulkhead/quarantine` | `BulkheadStatusController.quarantine` | `@GetMapping("/bulkhead/quarantine")` | `—` | `BulkheadQuarantineListResponse` | `—` |
+| 106 | `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | `BulkheadStatusController.resetQuarantine` | `@PostMapping("/bulkhead/quarantine/{quarantineId}/reset")` | `BulkheadQuarantineResetRequest` | `BulkheadQuarantineResetResponse` | `—` |
+| 107 | `POST /api/v1/utils/crypto/base85` | `CryptoController.base85` | `@PostMapping("/base85")` | `Base85Request` | `Base85Response` | `CRYPTO_BASE85` |
+| 108 | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` | `AuditController.suspendReplay` | `@PostMapping("/entries/{id}/replay/suspend")` | `AuditReplaySuspendRequest` | `AuditEntry` | `AUDIT_REPLAY_SUSPEND` |
+| 109 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
+| 110 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
+| 111 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
+| 112 | `POST /api/v1/utils/crypto/base45` | `CryptoController.base45` | `@PostMapping("/base45")` | `Base45Request` | `Base45Response` | `CRYPTO_BASE45` |
+| 113 | `POST /api/v1/utils/crypto/jwt/verify` | `CryptoController.jwtVerify` | `@PostMapping("/jwt/verify")` | `JwtVerifyRequest` | `JwtVerifyResponse` | `CRYPTO_JWT_VERIFY` |
+| 114 | `POST /api/v1/utils/crypto/jwt/sign` | `CryptoController.jwtSign` | `@PostMapping("/jwt/sign")` | `JwtSignRequest` | `JwtSignResponse` | `CRYPTO_JWT_SIGN` |
 | 115 | `GET /api/v1/utils/contact/dispatch` | `ContactDispatchGateController.gate` | `@GetMapping` | `—` | `ContactDispatchGateResponse` | `—` |
 | 116 | `POST /api/v1/utils/contact/dispatch/suspend` | `ContactDispatchGateController.suspend` | `@PostMapping("/suspend")` | `ContactDispatchSuspendRequest` | `ContactDispatchGateResponse` | `—` |
 | 117 | `POST /api/v1/utils/contact/dispatch/resume` | `ContactDispatchGateController.resume` | `@PostMapping("/resume")` | `ContactDispatchResumeRequest` | `ContactDispatchGateResponse` | `—` |
@@ -996,8 +1015,12 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 123 | `GET /api/v1/utils/jobs/admission-gate` | `JobAdmissionGateController.admissionGate` | `@GetMapping` | `—` | `JobAdmissionGateResponse` | `—` |
 | 124 | `POST /api/v1/utils/jobs/admission-gate/suspend` | `JobAdmissionGateController.suspendAdmissionGate` | `@PostMapping("/suspend")` | `JobAdmissionSuspendRequest` | `JobAdmissionGateResponse` | `—` |
 | 125 | `POST /api/v1/utils/jobs/admission-gate/resume` | `JobAdmissionGateController.resumeAdmissionGate` | `@PostMapping("/resume")` | `JobAdmissionResumeRequest` | `JobAdmissionGateResponse` | `—` |
-| 126 | `POST /api/v1/utils/contact/submissions/{id}/abort` | `ContactController.abort` | `@PostMapping("/{id}/abort")` | `ContactAbortRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
-| 127 | `GET /api/v1/utils/contact/submissions/aborts` | `ContactController.abortLog` | `@GetMapping("/aborts")` | `—` | `ContactAbortLogResponse` | `—` |
+| 126 | `POST /api/v1/utils/jobs/admission-gate/clients` | `JobAdmissionGateController.suspendClientAdmissionGate` | `@PostMapping("/clients")` | `JobClientAdmissionSuspendRequest` | `JobClientAdmissionGateResponse` | `—` |
+| 127 | `GET /api/v1/utils/jobs/admission-gate/clients` | `JobAdmissionGateController.clientAdmissionGates` | `@GetMapping("/clients")` | `—` | `List<JobClientAdmissionGateResponse>` | `—` |
+| 128 | `POST /api/v1/utils/jobs/admission-gate/clients/{suspensionId}/resume` | `JobAdmissionGateController.resumeClientAdmissionGate` | `@PostMapping("/clients/{suspensionId}/resume")` | `—` | `JobClientAdmissionGateResponse` | `—` |
+| 129 | `POST /api/v1/utils/contact/submissions/{id}/abort` | `ContactController.abort` | `@PostMapping("/{id}/abort")` | `ContactAbortRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
+| 130 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
+| 131 | `GET /api/v1/utils/contact/submissions/aborts` | `ContactController.abortLog` | `@GetMapping("/aborts")` | `—` | `ContactAbortLogResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1059,6 +1082,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_URL_PARSE` | true | `POST /api/v1/utils/crypto/url/parse` |
 | `CRYPTO_JWT_DECODE` | true | `POST /api/v1/utils/crypto/jwt/decode` |
 | `CRYPTO_JWT_VERIFY` | true | `POST /api/v1/utils/crypto/jwt/verify` |
+| `CRYPTO_JWT_SIGN` | true | `POST /api/v1/utils/crypto/jwt/sign` |
 | `CRYPTO_UUID` | false | `GET /api/v1/utils/crypto/uuid` |
 | `CRYPTO_TOTP` | false | `POST /api/v1/utils/crypto/totp` |
 | `CRYPTO_PBKDF2` | true | `POST /api/v1/utils/crypto/pbkdf2` |
