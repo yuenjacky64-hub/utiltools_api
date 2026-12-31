@@ -143,6 +143,18 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
      `utiltools.bulkhead.max-concurrent-per-client` (`0`, `0` or `1..maxConcurrent`). Every numeric
      bound is validated at startup and fails the application with the offending property name in the
      message.
+   - `RequestBodyLimitFilter` is the sibling HTTP-boundary gate on the same `/api/v1/utils/*`
+     requests, registered once through a `FilterRegistrationBean` after `RequestBulkheadFilter` and
+     ahead of the `DispatcherServlet`: it bounds the raw request body bytes before any JSON
+     deserialization, replays an admitted body byte-for-byte (empty bodies, `Content-Length`,
+     `getInputStream()` and `getReader()` preserved), refuses a declared `Content-Length` over the
+     limit without reading a body byte and reads at most `limit + 1` bytes for chunked, missing or
+     under-declared lengths. An oversized body is rejected with `413 PAYLOAD_TOO_LARGE` (message
+     `Request body exceeds the configured limit`, `details` keys exactly `limitBytes` and
+     `observedBytes`), never reaches a controller, appends no journal entry and releases the held
+     bulkhead permit exactly once. It binds under `utiltools.http.max-request-body-bytes`
+     (`8388608`, range `1..67108864`), and a value outside the range fails startup with the
+     offending property name in the message.
 
 9. **Maintenance Scheduling (`/api/v1/utils/maintenance`)**:
    - Scheduler passes, their per-pass reset guards and the scheduler clock.
@@ -196,6 +208,9 @@ com.example.utiltools/
 │   ├── GlobalExceptionHandler.java
 │   ├── ReapConflictException.java
 │   ├── ReplayConflictException.java
+│   ├── RequestBodyLimitConfig.java
+│   ├── RequestBodyLimitFilter.java
+│   ├── RequestBodyLimitProperties.java
 │   ├── RequestContext.java
 │   └── RequestIdFilter.java
 ├── config/
@@ -1111,6 +1126,12 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 - `429` carries the rate-limit envelope (`RateLimitHeaders`, `ContactQuotaExceededException`,
   `JobQuotaExceededException`); `503` is returned by an open circuit (`CircuitBreakerOpenException`) and by a full
   jobs/contact queue (`JobQueueFullException`, `ContactQueueFullException`).
+- `413 PAYLOAD_TOO_LARGE` (`PAYLOAD_TOO_LARGE`) is written by `RequestBodyLimitFilter` — not by an
+  exception handler — for an `/api/v1/utils/*` request body above
+  `utiltools.http.max-request-body-bytes`: message `Request body exceeds the configured limit`,
+  `details` carries only `limitBytes` and `observedBytes` (`0` for a header-only rejection), the
+  response keeps the `X-Request-Id` assigned by `RequestIdFilter`, and no controller, journal entry,
+  job or contact submission is produced.
 
 ---
 

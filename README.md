@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1709%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1722%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1709 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1722 unit and integration tests)
 
 ---
 
@@ -91,7 +91,10 @@ utiltools_api/
     │   │   ├── common/                        # Shared infrastructure
     │   │   │   ├── ApiResponse.java           # Unified JSON envelope
     │   │   │   ├── ErrorResponse.java         # Standard error model
-    │   │   │   └── GlobalExceptionHandler.java# Centralized exception handling
+    │   │   │   ├── GlobalExceptionHandler.java# Centralized exception handling
+    │   │   │   ├── RequestBodyLimitProperties.java# utiltools.http.max-request-body-bytes
+    │   │   │   ├── RequestBodyLimitFilter.java# Servlet filter -> 413 PAYLOAD_TOO_LARGE
+    │   │   │   └── RequestBodyLimitConfig.java# FilterRegistrationBean (after bulkhead)
     │   │   ├── config/
     │   │   │   └── OpenApiConfig.java         # Swagger UI & OpenAPI 3 metadata
     │   │   ├── datetime/                      # Tool 1: DateTime & Timezone
@@ -118,7 +121,12 @@ utiltools_api/
     │       └── application.properties         # Server & Swagger configuration
     └── test/java/com/example/utiltools/
         ├── UtiltoolsApiApplicationTests.java
-        ├── common/GlobalExceptionHandlerTest.java
+        ├── common/
+        │   ├── GlobalExceptionHandlerTest.java
+        │   ├── RequestBodyLimitFilterTest.java
+        │   ├── RequestBodyLimitConfigTest.java
+        │   ├── RequestBodyLimitBulkheadChainTest.java
+        │   └── RequestBodyLimitSideEffectTest.java
         ├── datetime/
         │   ├── DateTimeControllerTest.java
         │   └── DateTimeServiceTest.java
@@ -4595,6 +4603,30 @@ bulkhead is saturated, and neither exposes a raw client key. Reset request bodie
 before any `quarantineId` lookup: a body that omits `expectedConsecutiveFailures` or names it as
 `null` is a `400` `VALIDATION_ERROR` and mutates nothing.
 
+### Request Body Limit Configuration (`application.properties`)
+
+`RequestBodyLimitFilter` is the last admission gate on the same `/api/v1/utils/*` requests, registered
+right after `RequestBulkheadFilter` and ahead of the `DispatcherServlet`, so it runs only for requests
+the rate limiter and the bulkhead already admitted. It bounds the raw request body bytes before any
+JSON deserialization, so one oversized payload can no longer consume unbounded JVM memory ahead of
+Bean Validation, a service guard or `AuditedOperations`.
+
+The boundary is exact: a body of at most the configured limit is replayed byte-for-byte downstream
+(empty bodies, `Content-Length`, `getInputStream()` and `getReader()` all preserved), while a larger
+body is answered with `413 PAYLOAD_TOO_LARGE` and the standard error envelope. A declared
+`Content-Length` above the limit is refused without reading a single body byte (`observedBytes` `0`);
+chunked, missing or lying `Content-Length` bodies are read at most `limit + 1` bytes. The refused
+request never reaches a controller, so it appends no journal entry and creates no job or contact
+submission, and the bulkhead permit it held is released exactly once before the next request.
+
+| Property | Default | Purpose |
+| :--- | :--- | :--- |
+| `utiltools.http.max-request-body-bytes` | `8388608` | Maximum accepted request body size in bytes for `/api/v1/utils/*`; range `1..67108864`, any value outside fails application startup with the offending property name in the message |
+
+The default 8 MiB limit is above every existing legal payload, including the 1,000,000-character
+text and JSON inputs. Inbound `Content-Encoding` decompression, `multipart/form-data` parsing bounds,
+streaming uploads, response-size limits and per-route or per-client body limits are out of scope.
+
 ---
 
 ## 🧵 Maintenance Scheduler
@@ -5150,6 +5182,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `409 CONFLICT` | `IDEMPOTENCY_CONFLICT` | Batch job idempotency key reused with a different request payload |
 | `409 CONFLICT` | `BULKHEAD_QUARANTINE_CONFLICT` | A fenced quarantine reset refuses because the entry moved since the operator read it: `details.reason` is `STATE_MISMATCH` (live state differs from `expectedState`), `COUNT_MISMATCH` (live `consecutiveFailures` differs from `expectedConsecutiveFailures`) or `LIVE_PROBE` (a `HALF_OPEN` probe is in flight); `details` also carries `quarantineId`, the live `state`/`consecutiveFailures` and the `expectedConsecutiveFailures`, and nothing is mutated |
 | `409 CONFLICT` | `JOB_CANCELLATION_CONFLICT` | Cancellation attempted on a batch job that is `COMPLETED` or `FAILED` (a `QUEUED` or `RUNNING` job is cancelled: `CANCELLED` or `CANCELLING`) |
+| `413 PAYLOAD_TOO_LARGE` | `PAYLOAD_TOO_LARGE` | `/api/v1/utils/*` request body larger than `utiltools.http.max-request-body-bytes` (see [Request Body Limit](#request-body-limit-configuration-applicationproperties)): message `Request body exceeds the configured limit`, `details` carries only `limitBytes` and `observedBytes` (`observedBytes` is `0` for a header-only rejection), the body is never deserialized, no journal entry is appended and no controller runs; `X-Request-Id` still identifies the request |
 | `429 TOO_MANY_REQUESTS` | `QUEUE_FULL` | Batch job queue is saturated; retry after capacity frees |
 | `429 TOO_MANY_REQUESTS` | `JOB_QUOTA_EXCEEDED` | Client holds `utiltools.jobs.max-active-jobs-per-client` non-terminal batch jobs; `details` carries `limit` and `activeJobs` |
 | `202`, then `FAILED` on poll (`data.error`) | `BATCH_ITEM_HASH_FAILED` | One or more items threw while hashing and not every item ended up durably hashed; the remaining items were still hashed, and `succeededItems` / `failedItems` carry the per-item outcome |
@@ -5240,6 +5273,7 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 - **`JsonQueryFallbackCacheTest`**: Clock-driven unit coverage of the last-known-good cache — key normalization and SHA-256 collision-free separation of `json`/`jsonPath` pairs, `remember`/`serve` round-trip, TTL expiry on a mutable `Clock`, oldest-first eviction under `max-entries`, the scheduled sweep, and the bounded hit/miss/expired/eviction counters.
 - **`JsonQueryStaleFallbackTest`**: Service-level fallback proof — a warmed cache plus an `OPEN` breaker returns the cached result with `staleFallback=true`, the original `cachedAt` and a correct `cacheAgeMillis` while breaker state, counters and `resetAt` stay byte-identical; a miss, an expired TTL entry, a different `jsonPath` and `allowStaleFallback=false` all still raise the original `CIRCUIT_OPEN`; a live failure keeps the previous cached value; a fallback is never re-inserted; and an opt-in call appends a non-deterministic `JSON_QUERY_FALLBACK` entry that is rejected for replay with `NON_DETERMINISTIC`.
 - **`JsonQueryFingerprintIsolationTest`**: MockMvc proof that `X-Client-Fingerprint` reaches the breaker — `fp-a` tripped `OPEN` returns `503` `CIRCUIT_OPEN` while the same body under `fp-b` still returns `200` and the `/resilience` snapshot shows `fp-a` quarantined with `fp-b` and `default` `CLOSED`; an operator reset of `fp-a` recovers only `fp-a` and leaves `fp-b` state, counters and probe lease byte-identical; the `JSON_QUERY` entry stores only the normalised fingerprint (`" fp-a "` -> `fp-a`, a malformed header -> `default`, at most 64 characters); `JsonQueryRequest` keeps exactly `json`/`jsonPath`/`allowStaleFallback`; the one-arg `JsonService.query(request)` still targets the default machine; and replaying a `SUCCEEDED` query returns `VERIFIED` while its fingerprint is `OPEN`, with no breaker counter and no fallback-cache entry touched.
+- **`RequestBodyLimitFilterTest` / `RequestBodyLimitConfigTest` / `RequestBodyLimitBulkheadChainTest` / `RequestBodyLimitSideEffectTest`**: The `413 PAYLOAD_TOO_LARGE` body bound. `RequestBodyLimitFilterTest` proves the exact boundary (a body equal to the limit reaches the controller, one byte more is `413`), byte-for-byte replay of empty bodies, truthful `Content-Length`, `getInputStream()` and `getReader()`, zero body reads for a declared `Content-Length` over the limit, at most `limit + 1` bytes read for chunked/unknown-length and under-declared `Content-Length` bodies, and the envelope (`success=false`, error `PAYLOAD_TOO_LARGE`, message `Request body exceeds the configured limit`, `details` keys exactly `limitBytes` and `observedBytes`, JSON content type, `requestId` equal to the `X-Request-Id` header). `RequestBodyLimitConfigTest` pins the `utiltools.http.max-request-body-bytes` binding (default `8388608`, `1` and `67108864` accepted, `0`, `-1` and `67108865` failing startup with the property named), the single `FilterRegistrationBean<RequestBodyLimitFilter>` and its order after `RequestBulkheadFilter`. `RequestBodyLimitBulkheadChainTest` shows a rate-limited request keeps `429 RATE_LIMITED` and a bulkhead refusal keeps `429 BULKHEAD_FULL` with no body byte read, and that an oversized admitted request returns `413` only after bulkhead admission with `snapshot().active()` back to `0` and the next request acquiring the previously held permit. `RequestBodyLimitSideEffectTest` runs the real context: after a `413` no audit entry, batch job or contact submission exists, and the default `8388608` limit still accepts the 1,000,000-character text and JSON payloads end to end.
 - **`UtiltoolsApiApplicationTests`**: Spring ApplicationContext loading verification.
 
 ---
