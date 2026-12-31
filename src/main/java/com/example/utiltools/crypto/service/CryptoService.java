@@ -22,6 +22,8 @@ import com.example.utiltools.crypto.dto.IdnRequest;
 import com.example.utiltools.crypto.dto.IdnResponse;
 import com.example.utiltools.crypto.dto.JwtDecodeRequest;
 import com.example.utiltools.crypto.dto.JwtDecodeResponse;
+import com.example.utiltools.crypto.dto.JwtSignRequest;
+import com.example.utiltools.crypto.dto.JwtSignResponse;
 import com.example.utiltools.crypto.dto.JwtVerifyRequest;
 import com.example.utiltools.crypto.dto.JwtVerifyResponse;
 import com.example.utiltools.crypto.dto.Pbkdf2Request;
@@ -45,6 +47,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.stereotype.Service;
 
 import javax.crypto.Mac;
@@ -243,6 +246,13 @@ public class CryptoService {
     private static final int JWT_MAX_TOKEN_LENGTH = 16384;
     private static final int JWT_SEGMENT_COUNT = 3;
     private static final String JWT_SEGMENT_SEPARATOR_REGEX = "\\.";
+    private static final int JWT_SIGN_MAX_PAYLOAD_LENGTH = 10000;
+    private static final String JWT_SIGN_DEFAULT_ALGORITHM = "HS256";
+    private static final String JWT_SIGN_DEFAULT_TYPE = "JWT";
+    private static final int JWT_SIGN_MAX_TYPE_LENGTH = 256;
+    private static final int JWT_SIGN_MIN_PRINTABLE = 0x21;
+    private static final int JWT_SIGN_MAX_PRINTABLE = 0x7E;
+    private static final String JWT_SIGN_SEPARATOR = ".";
 
     private static final ObjectMapper JWT_MAPPER = new ObjectMapper()
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
@@ -2223,6 +2233,138 @@ public class CryptoService {
                 header,
                 payload,
                 valid,
+                signatureBytes.length);
+    }
+
+    /**
+     * Signs a JSON-object payload into a compact HMAC JWT ({@code HS256}/{@code HS384}/{@code HS512}).
+     *
+     * <p>The operation is a pure function of the request: no clock and no randomness enter the response,
+     * so repeating the same request returns the byte-identical token. The payload text is parsed and
+     * re-serialised compactly with its member order preserved, the header is built as a JSON object with
+     * {@code alg} before {@code typ}, both segments are unpadded base64url, and the MAC is computed over
+     * the ASCII bytes of {@code headerSegment + "." + payloadSegment} with the UTF-8
+     * {@code secretKey} (used raw, never trimmed) — the exact counterpart of
+     * {@link #jwtVerify(JwtVerifyRequest)}, so every minted token verifies and decodes through the
+     * existing routes.
+     *
+     * <p>Guards run in a pinned order and each throws {@link IllegalArgumentException} (HTTP 400
+     * {@code BAD_REQUEST}): missing request, blank or oversized {@code payload}, blank or oversized
+     * {@code secretKey}, malformed JSON, a non-object payload, a blank or non-allowlisted
+     * {@code algorithm}, and a blank or non-printable {@code type}. The response never carries the
+     * secret.
+     */
+    public JwtSignResponse jwtSign(JwtSignRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        String payloadText = request.payload();
+        if (payloadText == null || payloadText.isBlank()) {
+            throw new IllegalArgumentException("payload is required");
+        }
+        if (payloadText.length() > JWT_SIGN_MAX_PAYLOAD_LENGTH) {
+            throw new IllegalArgumentException(
+                    "payload must not exceed " + JWT_SIGN_MAX_PAYLOAD_LENGTH + " characters");
+        }
+        String secretKey = request.secretKey();
+        if (secretKey == null || secretKey.isBlank()) {
+            throw new IllegalArgumentException("secretKey is required");
+        }
+        if (secretKey.length() > CRYPTO_MAX_CONTENT_LENGTH) {
+            throw new IllegalArgumentException(
+                    "secretKey must be at most " + CRYPTO_MAX_CONTENT_LENGTH + " characters");
+        }
+        JsonNode payload;
+        try {
+            payload = JWT_MAPPER.readTree(payloadText);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("payload must be valid JSON", e);
+        }
+        if (payload == null || !payload.isObject()) {
+            throw new IllegalArgumentException("payload must be a JSON object");
+        }
+        // The algorithm is a request selector, never a token value: it is allowlisted here, before any
+        // Mac is constructed, so alg=none and every non-HMAC family are refused rather than downgraded.
+        String rawAlgorithm = request.algorithm();
+        String alg;
+        if (rawAlgorithm == null) {
+            alg = JWT_SIGN_DEFAULT_ALGORITHM;
+        } else if (rawAlgorithm.isBlank()) {
+            throw new IllegalArgumentException("algorithm must not be blank");
+        } else {
+            alg = rawAlgorithm.trim().toUpperCase(Locale.ROOT);
+            if (!alg.equals("HS256") && !alg.equals("HS384") && !alg.equals("HS512")) {
+                throw new IllegalArgumentException(
+                        "Unsupported JWT algorithm: " + rawAlgorithm
+                                + ". Supported: HS256, HS384, HS512");
+            }
+        }
+        String rawType = request.type();
+        String type;
+        if (rawType == null) {
+            type = JWT_SIGN_DEFAULT_TYPE;
+        } else if (rawType.isBlank()) {
+            throw new IllegalArgumentException("type must not be blank");
+        } else {
+            for (int i = 0; i < rawType.length(); i++) {
+                char c = rawType.charAt(i);
+                if (c < JWT_SIGN_MIN_PRINTABLE || c > JWT_SIGN_MAX_PRINTABLE) {
+                    throw new IllegalArgumentException(
+                            "type must contain only printable ASCII characters");
+                }
+            }
+            if (rawType.length() > JWT_SIGN_MAX_TYPE_LENGTH) {
+                throw new IllegalArgumentException(
+                        "type must not exceed " + JWT_SIGN_MAX_TYPE_LENGTH + " characters");
+            }
+            // Used verbatim (no trim) so a caller-supplied typ is never silently rewritten.
+            type = rawType;
+        }
+        // Header built as a JSON object, never by string concatenation: alg always precedes typ and a
+        // quote or backslash in typ is JSON-escaped instead of breaking the object.
+        ObjectNode header = JWT_MAPPER.createObjectNode();
+        header.put("alg", alg);
+        header.put("typ", type);
+        String headerJson;
+        String payloadJson;
+        try {
+            headerJson = JWT_MAPPER.writeValueAsString(header);
+            // Compact re-serialisation: no spaces, ObjectNode insertion order preserved.
+            payloadJson = JWT_MAPPER.writeValueAsString(payload);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException(
+                    "Failed to serialise JWT header or payload: " + e.getMessage(), e);
+        }
+        // Unpadded base64url in both segments, so the strict jwtVerify/jwtDecode segment rules accept them.
+        String headerSegment = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(headerJson.getBytes(StandardCharsets.UTF_8));
+        String payloadSegment = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8));
+        String signingInput = headerSegment + JWT_SIGN_SEPARATOR + payloadSegment;
+        String hmacAlg = switch (alg) {
+            case "HS256" -> "HmacSHA256";
+            case "HS384" -> "HmacSHA384";
+            case "HS512" -> "HmacSHA512";
+            default -> throw new IllegalArgumentException(
+                    "Unsupported JWT algorithm: " + alg + ". Supported: HS256, HS384, HS512");
+        };
+        byte[] signatureBytes;
+        try {
+            Mac mac = Mac.getInstance(hmacAlg);
+            mac.init(new SecretKeySpec(secretKey.getBytes(StandardCharsets.UTF_8), hmacAlg));
+            signatureBytes = mac.doFinal(signingInput.getBytes(StandardCharsets.US_ASCII));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalArgumentException(
+                    "Failed to generate HMAC with algorithm " + hmacAlg + ": " + e.getMessage(), e);
+        }
+        String token = signingInput + JWT_SIGN_SEPARATOR
+                + Base64.getUrlEncoder().withoutPadding().encodeToString(signatureBytes);
+        return new JwtSignResponse(
+                token,
+                alg,
+                type,
+                header,
+                payload,
                 signatureBytes.length);
     }
 
