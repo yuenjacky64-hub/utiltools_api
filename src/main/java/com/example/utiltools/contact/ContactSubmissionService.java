@@ -113,6 +113,14 @@ public class ContactSubmissionService {
      *  once (INV-C2), distinct from the bounded row error the attempt already carries. */
     public static final String CONTACT_DEAD_LETTERED = "CONTACT_DEAD_LETTERED";
 
+    /** Bounded error code stamped when an operator aborts an in-flight {@code DISPATCHING}
+     *  attempt ({@code POST /{id}/abort}): the row is quarantined {@code DEAD_LETTERED} with this
+     *  code instead of the retryable {@code CONTACT_DISPATCH_FAILED} /
+     *  {@code CONTACT_DELIVERY_LEASE_EXPIRED}, so the quarantine origin stays distinguishable and
+     *  the row is still a normal {@code DEAD_LETTERED} row for {@code /redrive} and
+     *  {@code /purge}. */
+    public static final String CONTACT_OPERATOR_ABORTED = "CONTACT_OPERATOR_ABORTED";
+
     /**
      * REQ-03 (this task): the one fixed, bounded request id every scanner-admitted attempt and
      * every scanner-side rejection is journaled under. The automatic-retry scanner runs on a
@@ -123,6 +131,8 @@ public class ContactSubmissionService {
 
     /** REQ-01 (this task): longest operator suspend reason, mirrored by the request record. */
     public static final int MAX_DISPATCH_SUSPENSION_REASON_LENGTH = 200;
+    /** REQ-01 (this task): longest operator abort reason, mirrored by the request record. */
+    public static final int MAX_ABORT_REASON_LENGTH = 200;
     /** REQ-01 (this task): longest suspend/resume token, mirrored by the request record. */
     public static final int MAX_DISPATCH_SUSPENSION_ID_LENGTH = 64;
     /** REQ-01 (this task): longest operator-supplied selector submissionId (bounded like the tokens). */
@@ -150,6 +160,9 @@ public class ContactSubmissionService {
     public static final int DEFAULT_MAX_DISPATCHING_PER_CLIENT = 0;
     /** REQ-04 default capacity of the in-process purge tombstone log (newest first). */
     public static final int DEFAULT_PURGE_TOMBSTONE_CAPACITY = 100;
+    /** REQ-05 (this task): fixed capacity of the in-process abort log (newest first); the oldest
+     *  record is evicted past this bound, so the log cannot grow with a form flood. */
+    public static final int ABORT_LOG_CAPACITY = 100;
     private static final long DRAIN_AWAIT_SECONDS = 30;
 
     private final ContactDispatcher dispatcher;
@@ -266,6 +279,12 @@ public class ContactSubmissionService {
      * by {@link #registryLock}, like the registry it audits.
      */
     private final Deque<ContactPurgeRecord> purgeLog = new ArrayDeque<>();
+    /**
+     * REQ-05 abort records, newest first, bounded by {@link #ABORT_LOG_CAPACITY}. Guarded
+     * exclusively by {@link #registryLock}, like the registry it audits; the rows are payload-free
+     * ({@link ContactAbortRecord}), so the log can never widen the exposure of a submission.
+     */
+    private final Deque<ContactAbortRecord> abortLog = new ArrayDeque<>();
 
     /**
      * Production wiring: a bounded pool per the {@code utiltools.contact.*} properties and the
@@ -1061,6 +1080,106 @@ public class ContactSubmissionService {
     public int purgeLogSize() {
         synchronized (registryLock) {
             return purgeLog.size();
+        }
+    }
+
+    /**
+     * Operator-fenced abort-to-quarantine (REQ-01..REQ-05): the post-dispatch escape for a
+     * submission stuck in {@code DISPATCHING} behind a live, heartbeated lease. It moves
+     * <em>exactly one</em> in-flight generation to {@code DEAD_LETTERED} with the bounded error
+     * {@link #CONTACT_OPERATOR_ABORTED}, through the single terminalization funnel
+     * ({@link #terminalizeLocked}), so the lane entry withdrawal, the charge and
+     * {@code pendingAttempts} release and the {@code CONTACT_SUBMIT} journal close stay
+     * exactly-once (INV-C1 / INV-C2). The abort opens no journal entry of its own and declares no
+     * new {@code OperationType}.
+     *
+     * <p>The gates run in the fixed order of the design table, under {@link #registryLock} and
+     * before the first mutation, so every refusal leaves the row, the counters, the lane ring and
+     * the journal untouched (INV-AB-2): an unknown id is {@link ContactSubmissionNotFoundException}
+     * (404); a repeat abort of an <em>operator-aborted</em> {@code DEAD_LETTERED} row at the same
+     * attempt is idempotent and answers the existing snapshot with no write and no second abort
+     * record; any other non-{@code DISPATCHING} row (pre-dispatch rows belong to {@link #cancel},
+     * delivered/failed rows are terminal, an auto-quarantined row keeps its retryable error) is a
+     * {@link ContactTransitionConflictException} (409); a stale generation
+     * ({@code submission.attempt != attempt}) is the same bounded 409.</p>
+     *
+     * <p>The captured worker thread is interrupted at most once, best-effort, inside the lock —
+     * the abort never joins, sleeps or otherwise blocks on it while holding
+     * {@link #registryLock} (INV-C11). Exactly one payload-free {@link ContactAbortRecord} is
+     * appended to the bounded abort log for the winning abort, and the eviction keeps the log at
+     * {@link #ABORT_LOG_CAPACITY} records, oldest first dropped.</p>
+     *
+     * @param submissionId the submission id
+     * @param attempt      the in-flight generation the operator believes it is quarantining
+     * @param reason       the validated operator reason (1..200 printable characters)
+     * @return a {@code DEAD_LETTERED} snapshot carrying {@code CONTACT_OPERATOR_ABORTED}
+     */
+    public ContactSubmissionResponse abort(String submissionId, int attempt, String reason) {
+        synchronized (registryLock) {
+            MutableSubmission submission = requireSubmissionLocked(submissionId);
+            // Gate 3: an idempotent repeat of a winning abort writes nothing, closes nothing and
+            // appends no second record (REQ-04).
+            if (submission.status == ContactStatus.DEAD_LETTERED
+                    && CONTACT_OPERATOR_ABORTED.equals(submission.error)
+                    && submission.attempt == attempt) {
+                return snapshot(submission);
+            }
+            // Gate 4: only an in-flight attempt is abortable; DELETE owns the pre-dispatch rows
+            // and an auto-quarantined row keeps its retryable error (REQ-02).
+            if (submission.status != ContactStatus.DISPATCHING) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "may only be aborted while DISPATCHING");
+            }
+            // Gate 5: the generation fence - a stale operator view cannot quarantine attempt+1.
+            if (submission.attempt != attempt) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts, "stale attempt generation");
+            }
+            Instant now = Instant.now(clock);
+            // REQ-03: read the worker handle before the funnel clears it, so the interrupt below
+            // can still name this generation's thread.
+            DispatchWorker captured = submission.dispatchWorker;
+            terminalizeLocked(submission, ContactStatus.DEAD_LETTERED, CONTACT_OPERATOR_ABORTED, now);
+            // INV-C11: at most one interrupt, best-effort, never joining or sleeping under the lock.
+            if (captured != null && captured.generation() == attempt
+                    && captured.thread() != Thread.currentThread()) {
+                captured.thread().interrupt();
+            }
+            // REQ-05: exactly one payload-free record per winning abort, newest first, bounded.
+            abortLog.addFirst(new ContactAbortRecord(submission.submissionId, attempt,
+                    ContactStatus.DISPATCHING, ContactStatus.DEAD_LETTERED, submission.redrives,
+                    reason, now));
+            while (abortLog.size() > ABORT_LOG_CAPACITY) {
+                abortLog.removeLast();
+            }
+            return snapshot(submission);
+        }
+    }
+
+    /**
+     * Read-only, payload-free listing of the abort log (REQ-06), newest first, clamped to
+     * {@code [1, MAX_LIST_LIMIT]} exactly like {@link #list} and {@link #purgeLog}.
+     *
+     * <p>Pure read: the registry, the quota counters, the lane ring, the journal and the abort log
+     * are all untouched, so repeated polling cannot advance a submission or append a record. The
+     * rows carry no name, email, message, message length, idempotency key or client key.</p>
+     *
+     * @param limit an optional limit clamped to {@code [1, MAX_LIST_LIMIT]}; {@code null} falls
+     *              back to {@link #DEFAULT_LIST_LIMIT}
+     * @return the newest abort records with the effective limit and the fixed capacity
+     */
+    public ContactAbortLogResponse abortLog(Integer limit) {
+        int clamped = clampLimit(limit);
+        synchronized (registryLock) {
+            List<ContactAbortRecord> aborts = new ArrayList<>();
+            for (ContactAbortRecord record : abortLog) {
+                if (aborts.size() >= clamped) {
+                    break;
+                }
+                aborts.add(record);
+            }
+            return new ContactAbortLogResponse(List.copyOf(aborts), clamped, ABORT_LOG_CAPACITY);
         }
     }
 
@@ -1921,6 +2040,14 @@ public class ContactSubmissionService {
      * and the generation's {@code CONTACT_SUBMIT} entry closed exactly once with the
      * {@code CONTACT_DEAD_LETTERED} failure detail. A shutdown-cancelled failure
      * ({@code CONTACT_SUBMISSION_CANCELLED}) never upgrades and stays {@code FAILED}.</p>
+     *
+     * <p>REQ-02 / REQ-03 (this task) operator-abort origin: the quarantine branch keys off the
+     * resolved {@code target}, not off the upgrade boolean, so an operator abort
+     * ({@code to == DEAD_LETTERED}, error {@code CONTACT_OPERATOR_ABORTED}) commits the same
+     * quarantine bookkeeping from this one funnel — the execution-start fence is cleared with the
+     * executions stamps, and the generation's {@code CONTACT_SUBMIT} entry closes exactly once with
+     * the {@code CONTACT_DEAD_LETTERED} detail, while the row keeps its own bounded error so the
+     * quarantine origin stays distinguishable.</p>
      */
     private void terminalizeLocked(MutableSubmission submission, ContactStatus to, String error,
             Instant now) {
@@ -1946,10 +2073,12 @@ public class ContactSubmissionService {
         submission.nextRetryAt = (target == ContactStatus.FAILED)
                 ? computeNextRetryAt(submission, now, error)
                 : null;
-        if (deadLettered) {
-            // The execution started stamp belongs to the quarantined attempt: clear it so the
-            // dead-lettered snapshot carries only the original bounded error and completion time.
+        if (target == ContactStatus.DEAD_LETTERED) {
+            // The execution started stamp and the execution-start fence belong to the quarantined
+            // attempt: clear both so the dead-lettered snapshot carries only the bounded error and
+            // completion time, and no later writer can read a stale dispatchStarted fence.
             submission.startedAt = null;
+            submission.dispatchStarted = false;
         }
         int generation = submission.attempt;
         // REQ-03 / REQ-04: a still-waiting lane entry for this generation dies with the
@@ -1957,7 +2086,7 @@ public class ContactSubmissionService {
         withdrawLaneEntryLocked(submission.submissionId, generation);
         if (target == ContactStatus.DELIVERED) {
             succeedQuietly(submission, generation);
-        } else if (deadLettered) {
+        } else if (target == ContactStatus.DEAD_LETTERED) {
             failQuietly(submission, generation, CONTACT_DEAD_LETTERED);
         } else {
             failQuietly(submission, generation, error);

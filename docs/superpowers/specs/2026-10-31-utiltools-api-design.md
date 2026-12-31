@@ -162,6 +162,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/contact/submissions/{id}/heartbeat` → `ContactSubmissionResponse`, journal `CONTACT_HEARTBEAT`.
    - `DELETE /api/v1/utils/contact/submissions/{id}` → `ContactSubmissionResponse`, no journalled operation.
    - `GET /api/v1/utils/contact/submissions/quarantine-status` → `ContactQuarantineStatusResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/submissions/{id}/abort` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
+   - `GET /api/v1/utils/contact/submissions/aborts` → `ContactAbortLogResponse`, no journalled operation.
    - `GET /api/v1/utils/contact/dispatch` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/suspend` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/resume` → `ContactDispatchGateResponse`, no journalled operation.
@@ -450,6 +452,9 @@ com.example.utiltools/
 │   ├── RequestBulkhead.java
 │   └── RequestBulkheadFilter.java
 ├── contact/
+│   ├── ContactAbortLogResponse.java
+│   ├── ContactAbortRecord.java
+│   ├── ContactAbortRequest.java
 │   ├── ContactAttempt.java
 │   ├── ContactAuditDescriptor.java
 │   ├── ContactClientDispatchGateResponse.java
@@ -822,6 +827,28 @@ refusal leaves the running count, quota count and capacity reservation untouched
      { "submissionId": "s-1", "status": "QUEUED", "attempt": 0, "maxAttempts": 3 }
      ```
 
+The quarantine state `DEAD_LETTERED` has three origins: an attempt-ceiling upgrade of a retryable
+failure (bounded error `CONTACT_DISPATCH_FAILED` / `CONTACT_DELIVERY_LEASE_EXPIRED`), an expired
+execution lease reaped after its heartbeats stopped, and - as documented here - an explicit operator
+abort. `POST /api/v1/utils/contact/submissions/{id}/abort` fences one live `DISPATCHING` attempt by
+its generation (`{"attempt": n, "reason": "..."}`, `attempt` `@NotNull` `@Min(1)`, `reason` 1..200
+printable non-control characters), moves it through the same terminalization funnel to
+`DEAD_LETTERED` with the bounded error `CONTACT_OPERATOR_ABORTED`, clears the lease, `dispatchStarted`
+and `nextRetryAt`, withdraws the lane entry, releases the client quota charge and the
+`pendingAttempts` slot exactly once, closes that generation's `CONTACT_SUBMIT` journal entry exactly
+once with the `CONTACT_DEAD_LETTERED` detail, and best-effort interrupts the captured worker without
+blocking under the registry lock. It opens no new `OperationType` and no journal entry of its own.
+`DELETE` still owns pre-dispatch cancellation and batch-job force-cancel is untouched. The generation
+fence discards any late completion, deadline sweep or lease reap from the aborted generation, even
+after a redrive has created `attempt+1`; a repeat abort of an operator-aborted row at the same
+attempt is idempotent (`200`, no second record). Each winning abort appends exactly one payload-free
+`ContactAbortRecord` (`submissionId`, `attempt`, `previousStatus`, `status`, `redrives`, `reason`,
+`abortedAt` - no name, email, message, idempotency key or client key) to a 100-record log that evicts
+the oldest first, readable newest first through `GET /api/v1/utils/contact/submissions/aborts`
+(`limit` default `20`, clamped to `1..100`). An operator-aborted row is counted by
+`GET /api/v1/utils/contact/submissions/quarantine-status` and stays eligible for `/redrive` and
+`/purge` under their existing budget, deadline and capacity gates.
+
 ### 4.3 Route × DTO × journal contract
 One row per shipped route, derived from the controller annotations and the `auditedOperations` seam — no hand-written
 route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens no journal entry". Verified by
@@ -954,6 +981,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 123 | `GET /api/v1/utils/jobs/admission-gate` | `JobAdmissionGateController.admissionGate` | `@GetMapping` | `—` | `JobAdmissionGateResponse` | `—` |
 | 124 | `POST /api/v1/utils/jobs/admission-gate/suspend` | `JobAdmissionGateController.suspendAdmissionGate` | `@PostMapping("/suspend")` | `JobAdmissionSuspendRequest` | `JobAdmissionGateResponse` | `—` |
 | 125 | `POST /api/v1/utils/jobs/admission-gate/resume` | `JobAdmissionGateController.resumeAdmissionGate` | `@PostMapping("/resume")` | `JobAdmissionResumeRequest` | `JobAdmissionGateResponse` | `—` |
+| 126 | `POST /api/v1/utils/contact/submissions/{id}/abort` | `ContactController.abort` | `@PostMapping("/{id}/abort")` | `ContactAbortRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
+| 127 | `GET /api/v1/utils/contact/submissions/aborts` | `ContactController.abortLog` | `@GetMapping("/aborts")` | `—` | `ContactAbortLogResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it

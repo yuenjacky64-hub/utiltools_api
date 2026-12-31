@@ -14,7 +14,11 @@ import java.time.Instant;
  *   <li>{@code status} — the attempt's {@link ContactStatus}</li>
  *   <li>{@code startedAt} / {@code completedAt} — stamped on admission and on any terminal
  *       transition ({@code DELIVERED} / {@code FAILED} / {@code CANCELLED})</li>
- *   <li>{@code error} — the bounded error code on {@code FAILED} (never raw dispatcher text)</li>
+ *   <li>{@code error} — the bounded error code on {@code FAILED} and on a quarantined
+ *       {@code DEAD_LETTERED} attempt: {@code CONTACT_DISPATCH_FAILED},
+ *       {@code CONTACT_DELIVERY_LEASE_EXPIRED} or {@code CONTACT_DEADLINE_EXCEEDED} for an
+ *       automatic failure, and {@code CONTACT_OPERATOR_ABORTED} for an attempt an operator aborted
+ *       out of {@code DISPATCHING} (never raw dispatcher text)</li>
  *   <li>{@code auditEntryId} — the {@code AuditJournalService} entry opened for this attempt;
  *       present only while the attempt is {@code DISPATCHING} and omitted from JSON otherwise
  *       (REQ-08 "exactly once" bookkeeping)</li>
