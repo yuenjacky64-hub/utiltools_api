@@ -151,7 +151,7 @@ class JobAdmissionGateConcurrencyTest {
      */
     @Test
     @DisplayName("REQ-05/DOD-09: competing suspends yield exactly one winner")
-    void competingSuspendsYieldExactlyOneWinner() throws Exception {
+    void concurrentSuspendsHaveExactlyOneWinner() throws Exception {
         journal = journal();
         service = newService(journal);
 
@@ -225,7 +225,7 @@ class JobAdmissionGateConcurrencyTest {
      */
     @Test
     @DisplayName("REQ-05/DOD-09: concurrent resumes with stale tokens mutate nothing")
-    void concurrentResumesWithStaleTokensMutateNothing() throws Exception {
+    void concurrentStaleResumesMutateNothing() throws Exception {
         journal = journal();
         service = newService(journal);
 

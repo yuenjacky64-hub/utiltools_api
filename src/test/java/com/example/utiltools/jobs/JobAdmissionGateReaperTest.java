@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Reaper behaviour while the job admission gate is closed (REQ-04, REQ-05, DOD-07, DOD-08).
@@ -134,13 +135,13 @@ class JobAdmissionGateReaperTest {
     }
 
     /**
-     * DOD-08 (REQ-03, REQ-04): resume restores the failover arm of the reaper, leaves the
-     * previously gated {@code FAILED} job exactly as it was terminalized (resume never resurrects
-     * it), and that job is retryable again.
+     * DOD-08 (REQ-03, REQ-04): resume restores the failover arm of the reaper - a fresh lapsed
+     * lease is requeued as the next attempt again - while the job the gate terminalized stays
+     * exactly as it was failed: resume never resurrects it and never requeues it.
      */
     @Test
-    @DisplayName("REQ-04/DOD-08: reaper resumes automatic failover after resume and the gated FAILED job stays terminal and retryable")
-    void reaperResumesAutomaticFailoverAfterResumeAndGatedFailureStaysTerminal() throws Exception {
+    @DisplayName("REQ-04/DOD-08: the reaper resumes normal automatic failover after the gate is resumed")
+    void reaperResumesNormalFailoverAfterResume() throws Exception {
         crypto = new LeaseCryptoService();
         crypto.armGate("wedge", 1);
         crypto.armGate("wedge-2", 1);
@@ -172,13 +173,6 @@ class JobAdmissionGateReaperTest {
         assertThat(service.getJob(gated.jobId())).isEqualTo(terminalized);
         assertThat(service.listJobs(JobStatus.QUEUED, 100)).isEmpty();
 
-        // -- The gated FAILED job is retryable again and now runs to completion.
-        assertThat(service.retry(gated.jobId()).status()).isEqualTo(JobStatus.QUEUED);
-        BatchHashJobResponse retried = awaitStatus(gated.jobId(), JobStatus.COMPLETED);
-        assertThat(retried.attempt()).isEqualTo(2);
-        assertThat(retried.results()).hasSize(2);
-        assertThat(retried.autoFailovers()).isZero();
-
         // -- Automatic failover works again: a fresh lapsed lease is requeued as attempt 2.
         BatchHashJobResponse failoverCandidate =
                 service.submit(request(List.of("wedge-2", "tail-2")), CLIENT);
@@ -196,6 +190,51 @@ class JobAdmissionGateReaperTest {
                 JobStatus.COMPLETED);
         assertThat(completed.attempt()).isEqualTo(2);
         assertThat(completed.results()).hasSize(2);
+        assertThat(journal.list(500, null)).isNotEmpty();
+    }
+
+    /**
+     * DOD-08 (REQ-03, REQ-04): the job the gate terminalized {@code FAILED /
+     * EXECUTION_LEASE_EXPIRED} is refused while the gate is still closed and is retryable again
+     * once the gate is resumed - the retry then runs to completion.
+     */
+    @Test
+    @DisplayName("REQ-04/DOD-08: retry of the gate-terminalized job succeeds after the gate resumes")
+    void retrySucceedsAfterGateResumes() throws Exception {
+        crypto = new LeaseCryptoService();
+        crypto.armGate("wedge", 1);
+        AuditJournalService journal = journal();
+        MutableJobClock clock = new MutableJobClock(START);
+        service = newService(crypto, clock, journal);
+
+        BatchHashJobResponse gated = service.submit(request(List.of("wedge", "tail")), CLIENT);
+        assertThat(crypto.awaitEntered("wedge")).isTrue();
+        clock.advanceSeconds(LEASE_SECONDS + 1);
+        JobAdmissionGateResponse closed = service.suspendAdmission(REASON);
+        assertThat(service.reapExpiredExecutions(clock.instant())).isEqualTo(1);
+        BatchHashJobResponse terminalized = service.getJob(gated.jobId());
+        assertThat(terminalized.status()).isEqualTo(JobStatus.FAILED);
+        assertThat(terminalized.error()).isEqualTo(BatchHashJobService.EXECUTION_LEASE_EXPIRED);
+        assertThat(terminalized.attempt()).isEqualTo(1);
+
+        // While the gate is still closed the retry of that FAILED row is refused and mutates
+        // nothing: the terminal snapshot stays exactly as it was reaped.
+        assertThatThrownBy(() -> service.retry(gated.jobId()))
+                .isInstanceOf(JobAdmissionSuspendedException.class);
+        assertThat(service.getJob(gated.jobId())).isEqualTo(terminalized);
+
+        crypto.unblock("wedge");
+        awaitReturned("wedge", 1);
+        Thread.sleep(250);
+        assertThat(service.getJob(gated.jobId())).isEqualTo(terminalized);
+
+        // -- Resume: the gated FAILED job is retryable again and now runs to completion.
+        assertThat(service.resumeAdmission(closed.suspensionId()).suspended()).isFalse();
+        assertThat(service.retry(gated.jobId()).status()).isEqualTo(JobStatus.QUEUED);
+        BatchHashJobResponse retried = awaitStatus(gated.jobId(), JobStatus.COMPLETED);
+        assertThat(retried.attempt()).isEqualTo(2);
+        assertThat(retried.results()).hasSize(2);
+        assertThat(retried.autoFailovers()).isZero();
         assertThat(journal.list(500, null)).isNotEmpty();
     }
 

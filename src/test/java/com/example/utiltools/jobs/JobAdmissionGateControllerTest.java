@@ -86,15 +86,14 @@ class JobAdmissionGateControllerTest {
     }
 
     /**
-     * DOD-03 / REQ-01: {@code GET} reports the live gate, {@code POST /suspend} closes it and
-     * {@code POST /resume} reopens it, while a missing, blank, oversized or control-character
-     * reason and a malformed token are {@code 400 VALIDATION_ERROR} and a duplicate suspend, a
-     * stale token or a resume of a released gate are {@code 409 JOB_ADMISSION_GATE_CONFLICT} -
-     * every refusal leaving the gate snapshot, the job registry and the audit journal unchanged.
+     * DOD-03 / REQ-01: {@code GET} reports the live gate, {@code POST /suspend} closes it with its
+     * release token and reason, and {@code POST /resume} reopens it with the exact active token -
+     * the three routes returning the validated {@link JobAdmissionGateResponse} snapshot and
+     * touching no job row and no audit journal entry.
      */
     @Test
-    @DisplayName("REQ-01/DOD-03: the three gate routes validate their bodies and refuse illegal transitions")
-    void gateRoutesValidateBodiesAndRefuseIllegalTransitions() throws Exception {
+    @DisplayName("REQ-01/DOD-03: the three gate routes return the live gate snapshot")
+    void admissionGateRoutesReturnSnapshots() throws Exception {
         List<BatchHashJobResponse> jobsBefore = service.listJobs(null, 100);
 
         // -- A released gate reports suspended=false with no components.
@@ -105,6 +104,67 @@ class JobAdmissionGateControllerTest {
                 .andExpect(jsonPath("$.data.suspensionId").doesNotExist())
                 .andExpect(jsonPath("$.data.suspendedAt").doesNotExist())
                 .andExpect(jsonPath("$.data.reason").doesNotExist());
+
+        // -- 200: the suspend closes the gate and hands out the release token.
+        MvcResult suspended = mockMvc.perform(post(GATE + "/suspend")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"" + REASON + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.suspended").value(true))
+                .andExpect(jsonPath("$.data.reason").value(REASON))
+                .andReturn();
+        String token = jsonText(suspended, "suspensionId");
+        String suspendedAt = jsonText(suspended, "suspendedAt");
+        assertThat(token).isNotBlank();
+        assertThat(fieldNames(jsonData(suspended))).containsExactlyInAnyOrder(
+                "suspended", "suspensionId", "suspendedAt", "reason");
+
+        // GET reports exactly that snapshot; reading it mutates nothing.
+        mockMvc.perform(get(GATE))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.suspended").value(true))
+                .andExpect(jsonPath("$.data.suspensionId").value(token))
+                .andExpect(jsonPath("$.data.suspendedAt").value(suspendedAt))
+                .andExpect(jsonPath("$.data.reason").value(REASON));
+        assertThat(service.admissionGate())
+                .isEqualTo(new JobAdmissionGateResponse(true, token, Instant.parse(suspendedAt),
+                        REASON));
+
+        // -- 200: the exact active token reopens the gate and echoes the released interval.
+        mockMvc.perform(post(GATE + "/resume").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"suspensionId\":\"" + token + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.suspended").value(false))
+                .andExpect(jsonPath("$.data.suspendedAt").value(suspendedAt));
+
+        // GET after the resume: released, token dropped.
+        mockMvc.perform(get(GATE))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.suspended").value(false))
+                .andExpect(jsonPath("$.data.suspensionId").doesNotExist())
+                .andExpect(jsonPath("$.data.suspendedAt").doesNotExist())
+                .andExpect(jsonPath("$.data.reason").doesNotExist());
+
+        // No gate move created, rewrote or evicted a job row, and none of them wrote a journal entry.
+        assertThat(service.listJobs(null, 100)).isEqualTo(jobsBefore);
+        assertThat(service.admissionGate()).isEqualTo(
+                new JobAdmissionGateResponse(false, null, null, null));
+        assertThat(journal.list(500, null)).isEmpty();
+    }
+
+    /**
+     * DOD-03 / REQ-01: every body and token refusal on {@code POST /suspend} and
+     * {@code POST /resume} reaches the {@code ApiResponse} envelope as {@code 400
+     * VALIDATION_ERROR} or {@code 409 JOB_ADMISSION_GATE_CONFLICT} ({@code NOT_SUSPENDED},
+     * {@code ALREADY_SUSPENDED}, {@code TOKEN_MISMATCH}) and leaves the gate snapshot, the job
+     * registry and the audit journal byte-identical.
+     */
+    @Test
+    @DisplayName("REQ-01/DOD-03: gate suspend and resume validation refusals answer 400 or 409 with no state change")
+    void admissionGateSuspendAndResumeValidationEnvelopesAre400Or409() throws Exception {
+        List<BatchHashJobResponse> jobsBefore = service.listJobs(null, 100);
 
         // -- 400 VALIDATION_ERROR: missing, blank, oversized and control-character reasons.
         for (String body : List.of(
@@ -143,28 +203,18 @@ class JobAdmissionGateControllerTest {
                 .andExpect(jsonPath("$.details.kind").value("NOT_SUSPENDED"));
         assertThat(service.admissionGate().suspended()).isFalse();
 
-        // -- 200: the suspend closes the gate and hands out the release token.
+        // -- A successful suspend to have an active gate for the 409 conflict cases.
         MvcResult suspended = mockMvc.perform(post(GATE + "/suspend")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"reason\":\"" + REASON + "\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.data.suspended").value(true))
-                .andExpect(jsonPath("$.data.reason").value(REASON))
                 .andReturn();
         String token = jsonText(suspended, "suspensionId");
         String suspendedAt = jsonText(suspended, "suspendedAt");
-        assertThat(token).isNotBlank();
-        assertThat(fieldNames(jsonData(suspended))).containsExactlyInAnyOrder(
-                "suspended", "suspensionId", "suspendedAt", "reason");
-
-        // GET reports exactly that snapshot; reading it mutates nothing.
-        mockMvc.perform(get(GATE))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.suspended").value(true))
-                .andExpect(jsonPath("$.data.suspensionId").value(token))
-                .andExpect(jsonPath("$.data.suspendedAt").value(suspendedAt))
-                .andExpect(jsonPath("$.data.reason").value(REASON));
+        JobAdmissionGateResponse active = new JobAdmissionGateResponse(
+                true, token, Instant.parse(suspendedAt), REASON);
+        assertThat(service.admissionGate()).isEqualTo(active);
 
         // -- 409 ALREADY_SUSPENDED: a second suspend changes nothing.
         MvcResult duplicate = mockMvc.perform(post(GATE + "/suspend")
@@ -176,10 +226,10 @@ class JobAdmissionGateControllerTest {
                 .andExpect(jsonPath("$.details.kind").value("ALREADY_SUSPENDED"))
                 .andExpect(jsonPath("$.details.suspendedAt").value(suspendedAt))
                 .andReturn();
-        assertThat(fieldNames(jsonDetails(duplicate))).containsExactlyInAnyOrder("kind", "suspendedAt");
+        assertThat(fieldNames(jsonDetails(duplicate))).containsExactlyInAnyOrder("kind",
+                "suspendedAt");
         assertThat(duplicate.getResponse().getContentAsString()).doesNotContain(token);
-        assertThat(service.admissionGate()).isEqualTo(new JobAdmissionGateResponse(
-                true, token, Instant.parse(suspendedAt), REASON));
+        assertThat(service.admissionGate()).isEqualTo(active);
 
         // -- 409 TOKEN_MISMATCH: a stale token leaves the active suspension in place.
         MvcResult mismatch = mockMvc.perform(post(GATE + "/resume")
@@ -190,28 +240,16 @@ class JobAdmissionGateControllerTest {
                 .andExpect(jsonPath("$.details.kind").value("TOKEN_MISMATCH"))
                 .andExpect(jsonPath("$.details.suspendedAt").value(suspendedAt))
                 .andReturn();
-        assertThat(fieldNames(jsonDetails(mismatch))).containsExactlyInAnyOrder("kind", "suspendedAt");
+        assertThat(fieldNames(jsonDetails(mismatch))).containsExactlyInAnyOrder("kind",
+                "suspendedAt");
         assertThat(mismatch.getResponse().getContentAsString()).doesNotContain(token);
-        assertThat(service.admissionGate()).isEqualTo(new JobAdmissionGateResponse(
-                true, token, Instant.parse(suspendedAt), REASON));
+        assertThat(service.admissionGate()).isEqualTo(active);
 
-        // -- 200: the exact active token reopens the gate and echoes the released interval.
+        // -- The exact token reopens the gate, and the released token can never be replayed.
         mockMvc.perform(post(GATE + "/resume").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"suspensionId\":\"" + token + "\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.success").value(true))
-                .andExpect(jsonPath("$.data.suspended").value(false))
-                .andExpect(jsonPath("$.data.suspendedAt").value(suspendedAt));
-
-        // GET after the resume: released, token dropped.
-        mockMvc.perform(get(GATE))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.suspended").value(false))
-                .andExpect(jsonPath("$.data.suspensionId").doesNotExist())
-                .andExpect(jsonPath("$.data.suspendedAt").doesNotExist())
-                .andExpect(jsonPath("$.data.reason").doesNotExist());
-
-        // -- 409 NOT_SUSPENDED: the released token can never be replayed.
+                .andExpect(jsonPath("$.data.suspended").value(false));
         mockMvc.perform(post(GATE + "/resume").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"suspensionId\":\"" + token + "\"}"))
                 .andExpect(status().isConflict())
@@ -219,7 +257,7 @@ class JobAdmissionGateControllerTest {
                 .andExpect(jsonPath("$.details.kind").value("NOT_SUSPENDED"))
                 .andExpect(jsonPath("$.details.suspendedAt").doesNotExist());
 
-        // No gate move created, rewrote or evicted a job row, and none of them wrote a journal entry.
+        // No refused or accepted gate move touched a job row or wrote a journal entry.
         assertThat(service.listJobs(null, 100)).isEqualTo(jobsBefore);
         assertThat(service.admissionGate()).isEqualTo(
                 new JobAdmissionGateResponse(false, null, null, null));
@@ -331,6 +369,62 @@ class JobAdmissionGateControllerTest {
                 .andExpect(jsonPath("$.data.status").value("QUEUED"))
                 .andExpect(jsonPath("$.data.attempt").value(2));
         assertThat(awaitStatus(idR, JobStatus.FAILED).attempt()).isEqualTo(2);
+    }
+
+    /**
+     * DOD-01 / DOD-02 / REQ-02: a new submit behind a closed gate answers {@code 409
+     * JOB_ADMISSION_SUSPENDED} with {@code details.suspendedAt} only - never the release token
+     * and never the operator reason - and creates no job row, charges no quota and writes no
+     * journal entry; once resumed, the same submit is accepted.
+     */
+    @Test
+    @DisplayName("REQ-02/DOD-01: a refused submit answers the 409 JOB_ADMISSION_SUSPENDED envelope")
+    void refusedSubmitAnswers409JobAdmissionSuspendedEnvelope() throws Exception {
+        MvcResult suspended = mockMvc.perform(post(GATE + "/suspend")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"" + REASON + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String token = jsonText(suspended, "suspensionId");
+        String suspendedAt = jsonText(suspended, "suspendedAt");
+        List<BatchHashJobResponse> jobsBefore = service.listJobs(null, 100);
+        List<AuditEntry> journalBefore = journal.list(500, null);
+
+        MvcResult refused = mockMvc.perform(post(JOBS + "/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .with(request -> {
+                            request.setRemoteAddr(CLIENT);
+                            return request;
+                        })
+                        .content(hashBody("k-refused", "blocked")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_ADMISSION_SUSPENDED"))
+                .andExpect(jsonPath("$.message").exists())
+                .andExpect(jsonPath("$.details.suspendedAt").value(suspendedAt))
+                .andReturn();
+
+        // The envelope leaks neither the release token nor the operator reason.
+        assertThat(fieldNames(jsonDetails(refused))).containsExactly("suspendedAt");
+        assertThat(refused.getResponse().getContentAsString())
+                .doesNotContain(token)
+                .doesNotContain(REASON);
+
+        // Refused before any admission: no job row, no idempotency row, no quota charge, no journal.
+        assertThat(service.listJobs(null, 100)).isEqualTo(jobsBefore).isEmpty();
+        assertThat(service.activeJobsForClient(CLIENT)).isZero();
+        assertThat(service.reservedCapacityForTests()).isZero();
+        assertThat(service.runningJobsTotalForTests()).isZero();
+        assertThat(journal.list(500, null)).isEqualTo(journalBefore).isEmpty();
+
+        // -- Resume: the identical submit is admitted, so the gate only ever paused admissions.
+        mockMvc.perform(post(GATE + "/resume").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"suspensionId\":\"" + token + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.suspended").value(false));
+        String jobId = jsonText(submit("k-refused", "blocked"), "jobId");
+        assertThat(awaitStatus(jobId, JobStatus.COMPLETED).status())
+                .isEqualTo(JobStatus.COMPLETED);
     }
 
     /**
