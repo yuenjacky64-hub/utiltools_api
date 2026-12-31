@@ -2306,16 +2306,18 @@ public class CryptoService {
         } else if (rawType.isBlank()) {
             throw new IllegalArgumentException("type must not be blank");
         } else {
+            // The length bound is checked before the character gate, so an over-bound type reports the
+            // bound even when it also carries a control character (both are 400 BAD_REQUEST).
+            if (rawType.length() > JWT_SIGN_MAX_TYPE_LENGTH) {
+                throw new IllegalArgumentException(
+                        "type must not exceed " + JWT_SIGN_MAX_TYPE_LENGTH + " characters");
+            }
             for (int i = 0; i < rawType.length(); i++) {
                 char c = rawType.charAt(i);
                 if (c < JWT_SIGN_MIN_PRINTABLE || c > JWT_SIGN_MAX_PRINTABLE) {
                     throw new IllegalArgumentException(
                             "type must contain only printable ASCII characters");
                 }
-            }
-            if (rawType.length() > JWT_SIGN_MAX_TYPE_LENGTH) {
-                throw new IllegalArgumentException(
-                        "type must not exceed " + JWT_SIGN_MAX_TYPE_LENGTH + " characters");
             }
             // Used verbatim (no trim) so a caller-supplied typ is never silently rewritten.
             type = rawType;

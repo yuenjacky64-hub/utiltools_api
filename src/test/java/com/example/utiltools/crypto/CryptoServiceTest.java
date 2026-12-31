@@ -2518,6 +2518,11 @@ class CryptoServiceTest {
                 new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, "t".repeat(257))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("type must not exceed 256 characters");
+        // The length bound wins over the printable gate when a type is both over-bound and non-printable.
+        assertThatThrownBy(() -> cryptoService.jwtSign(
+                new JwtSignRequest(JWT_SIGN_PAYLOAD, JWT_SIGN_SECRET, null, "t".repeat(257) + "\n")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("type must not exceed 256 characters");
 
         // The payload bound is inclusive: 10000 characters of JSON still signs.
         String atCap = "{\"a\":\"" + "a".repeat(9992) + "\"}";
