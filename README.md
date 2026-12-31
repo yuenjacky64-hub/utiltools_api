@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1682%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1694%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1682 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1694 unit and integration tests)
 
 ---
 
@@ -242,6 +242,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions/{id}/redrive` | The retrying exit from `DEAD_LETTERED`: extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry (`200`); `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DEAD_LETTERED`, the `utiltools.contact.max-redrives` budget is spent or the row is past its `deadlineAt`; `429` `CONTACT_QUEUE_FULL` restores the exact prior `DEAD_LETTERED` snapshot |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/purge` | The operator-only removal path for a quarantined row, distinct from `/redrive` (retry) and `DELETE` (pre-dispatch cancel): body `{ "attempt": n }` (`@NotNull`, `@Min(1)`) fences the purge to one generation; `200` with the payload-free `ContactPurgeRecord` tombstone (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`); `400` `VALIDATION_ERROR` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown id and for an already-purged one (no second tombstone); `409` `CONTACT_TRANSITION_CONFLICT` for any live status (`QUEUED`/`DISPATCHING`), a retryable `FAILED`, a terminal `DELIVERED`/`CANCELLED` row or a stale generation. A legal purge releases the submission's idempotency key and quota charge while appending exactly one tombstone that keeps no name, email, message or fingerprint |
 | `GET` | `/api/v1/utils/contact/submissions/purges` | Read-only, payload-free listing of the bounded purge tombstone log newest first (capacity `utiltools.contact.purge-tombstone-capacity`, default `100`); optional `limit` (default `20`, clamped to `1..100`); returns the effective `capacity` plus the retained tombstones (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`) and never mutates the registry or appends a tombstone |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/abort` | Operator-fenced abort of one in-flight attempt: body `{ "attempt": n, "reason": "..." }` (`attempt` `@NotNull`, `@Min(1)`; `reason` `1..200` printable non-control characters) fences the abort to one generation; `200` with the `DEAD_LETTERED` snapshot carrying the bounded error `CONTACT_OPERATOR_ABORTED`; `400` `VALIDATION_ERROR` for a missing or non-positive generation or an invalid reason; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` for a stale generation or any row that is not a live `DISPATCHING` attempt (and is not an operator-aborted `DEAD_LETTERED` row at that attempt). A winning abort clears the lease and `nextRetryAt`, withdraws the lane entry, releases the client quota charge and the `pendingAttempts` slot exactly once, closes the attempt's `CONTACT_SUBMIT` entry exactly once with the `CONTACT_DEAD_LETTERED` detail, best-effort interrupts the captured worker without blocking under the registry lock, and appends exactly one payload-free `ContactAbortRecord` |
+| `GET` | `/api/v1/utils/contact/submissions/aborts` | Read-only, payload-free listing of the bounded abort log newest first (capacity `100`, oldest record evicted first); optional `limit` (default `20`, clamped to `1..100`); returns the retained `ContactAbortRecord` rows (`submissionId`, `attempt`, `previousStatus`, `status`, `redrives`, `reason`, `abortedAt`) and never mutates the registry, appends a record or opens a journal entry |
 
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
@@ -4213,6 +4215,11 @@ retryable terminal: the automatic scanner and `POST .../retry` can still move it
 `DEAD_LETTERED` in the same registry-lock critical section that terminalizes the attempt, keeping the
 original bounded error and `completedAt`, clearing `nextRetryAt`, and closing the attempt's
 `CONTACT_SUBMIT` journal entry **exactly once** with the `CONTACT_DEAD_LETTERED` detail. A
+third origin is the operator abort below: a live `DISPATCHING` attempt an operator explicitly
+quarantines with the bounded error `CONTACT_OPERATOR_ABORTED`. That origin is distinct from the
+attempt-ceiling upgrade (which keeps the original `CONTACT_DISPATCH_FAILED` /
+`CONTACT_DELIVERY_LEASE_EXPIRED` error) and it never reuses `DELETE`, which still owns pre-dispatch
+cancellation, while batch-job force-cancel is untouched and covers a different resource. A
 dead-lettered row is *permanently* failed: `retry()` and `DELETE` are both `409`
 `CONTACT_TRANSITION_CONFLICT`, and only an explicit operator action leaves the state - either a
 redrive (retry) or a purge (removal).
@@ -4328,6 +4335,43 @@ and the next submission is dispatched. The reaper never waits on the call — re
   (bounded detail: submission id, attempt, new expiry; non-replayable like `CONTACT_SUBMIT`) and never
   opens or closes the attempt's own `CONTACT_SUBMIT` entry, which still closes exactly once when the
   attempt terminalizes.
+- `POST .../submissions/{id}/abort` is the operator escape for a submission stuck in `DISPATCHING`
+  behind a live, heartbeated lease - the case `DELETE` refuses (dispatch already started), the lease
+  reaper never reaches (the lease is alive) and `/redrive` / `/purge` reject (the row is not
+  `DEAD_LETTERED`). The body is a generation fence plus an operator reason -
+  `{"attempt": n, "reason": "..."}`, where `attempt` is `@NotNull` `@Min(1)` and `reason` is `1..200`
+  printable non-control characters - and the whole transition runs under the registry lock, so only a
+  `DISPATCHING` row whose `attempt` equals the requested generation can win. A missing, non-positive
+  generation or an invalid reason is a `400` `VALIDATION_ERROR` before the service is entered, an
+  unknown id is `404` `CONTACT_SUBMISSION_NOT_FOUND`, and every refusal (stale generation, `QUEUED`,
+  `FAILED`, `DELIVERED`, `CANCELLED`, a non-operator `DEAD_LETTERED` row) is a `409`
+  `CONTACT_TRANSITION_CONFLICT` that leaves the snapshot, the counters, the lane ring, the journal and
+  the abort log byte-identical.
+- A winning abort moves exactly that one attempt to `DEAD_LETTERED` through the same terminalization
+  funnel the other terminal states use, with the bounded error `CONTACT_OPERATOR_ABORTED`: it clears
+  `lastHeartbeatAt`, `executionLeaseExpiresAt`, the captured worker handle, `dispatchStarted` and any
+  `nextRetryAt`, stamps `completedAt`, withdraws the lane entry, releases the client quota charge and
+  the `pendingAttempts` slot **exactly once**, closes that generation's `CONTACT_SUBMIT` journal entry
+  **exactly once** with the `CONTACT_DEAD_LETTERED` detail, and best-effort interrupts the captured
+  worker exactly once - a non-blocking `interrupt()` that never joins or sleeps under the registry
+  lock. It opens no new `OperationType` and writes no journal entry of its own. The generation fence
+  then makes the late worker harmless: a completion, deadline sweep or lease reap from the aborted
+  generation cannot overwrite the `DEAD_LETTERED` status, its error, `completedAt`, the counters or
+  the journal, even after a redrive has created `attempt+1`. A repeat abort of an operator-aborted
+  `DEAD_LETTERED` row at the same attempt is idempotent and re-answers `200` with the existing
+  snapshot, appending no second record.
+- Each winning abort appends exactly **one** payload-free `ContactAbortRecord` - `submissionId`,
+  `attempt`, `previousStatus`, `status`, `redrives`, `reason` and `abortedAt`, with **no** name, email,
+  message, idempotency key or client key - to an in-memory log capped at `100` records that evicts the
+  oldest first; refusals and idempotent repeats append nothing.
+  `GET /api/v1/utils/contact/submissions/aborts` (`limit` default `20`, clamped to `1..100`) reads that
+  log newest first, with the effective `capacity`, and is a pure read: repeated polling neither
+  mutates the registry nor appends a record. The literal `/aborts` path resolves before
+  `GET .../submissions/{id}`, so the operator view is never swallowed by the id lookup.
+- An operator-aborted row is an ordinary `DEAD_LETTERED` row for every downstream exit: it is counted
+  by `GET .../submissions/quarantine-status`, redrivable under the existing
+  `utiltools.contact.max-redrives` budget and `deadlineAt` gate, and purgeable with exactly one
+  payload-free `ContactPurgeRecord` tombstone.
 - `DELETE .../submissions/{id}` withdraws a submission **before dispatch**: a successful (or repeated)
   cancel returns `200` with the `CANCELLED` snapshot — the attempt's error is
   `CONTACT_SUBMISSION_CANCELLED`, `nextRetryAt` is cleared, and the `CONTACT_SUBMIT` journal entry is

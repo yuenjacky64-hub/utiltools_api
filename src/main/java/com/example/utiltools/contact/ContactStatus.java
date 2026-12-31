@@ -19,7 +19,9 @@ import java.util.Set;
  *       {@code maxAttempts}; increments the counter, so {@code QUEUED} is reachable this way only)</li>
  *   <li>{@code DISPATCHING -> DEAD_LETTERED} (a retryable {@code CONTACT_DISPATCH_FAILED} or
  *       {@code CONTACT_DELIVERY_LEASE_EXPIRED} failure that has reached {@code maxAttempts}:
- *       the attempt-ceiling failure is quarantined instead of staying {@code FAILED} forever)</li>
+ *       the attempt-ceiling failure is quarantined instead of staying {@code FAILED} forever; or
+ *       an operator abort ({@code POST /{id}/abort}) of exactly one in-flight generation, which
+ *       quarantines the attempt with the bounded error {@code CONTACT_OPERATOR_ABORTED})</li>
  *   <li>{@code DEAD_LETTERED -> QUEUED} (operator redrive, bounded by
  *       {@code utiltools.contact.max-redrives}; extends {@code maxAttempts} to {@code attempt + 1},
  *       so {@code QUEUED} is reachable this way only)</li>
@@ -40,8 +42,11 @@ public enum ContactStatus {
     DELIVERED,
     FAILED,
     CANCELLED,
-    /** Quarantined: a retryable attempt-ceiling failure. Only an operator {@code /redrive}
-     *  leaves this state (bounded by {@code utiltools.contact.max-redrives}). */
+    /** Quarantined: either a retryable attempt-ceiling failure ({@code CONTACT_DISPATCH_FAILED} /
+     *  {@code CONTACT_DELIVERY_LEASE_EXPIRED}) or an operator abort of an in-flight generation
+     *  ({@code CONTACT_OPERATOR_ABORTED}). Both origins are ordinary {@code DEAD_LETTERED} rows
+     *  for {@code /redrive} (bounded by {@code utiltools.contact.max-redrives}) and {@code /purge},
+     *  and only an operator {@code /redrive} leaves this state. */
     DEAD_LETTERED;
 
     private static final Set<ContactStatus> TERMINAL =

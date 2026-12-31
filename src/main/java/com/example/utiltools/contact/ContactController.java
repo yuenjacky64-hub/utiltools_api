@@ -115,6 +115,27 @@ public class ContactController {
         return ResponseEntity.ok(ApiResponse.success(service.purgeLog(limit)));
     }
 
+    @GetMapping("/aborts")
+    @Operation(
+            summary = "List operator-abort records newest first",
+            description = "Read-only, payload-free projection of the bounded in-memory abort log "
+                    + "(capacity 100 records, newest first, oldest evicted) with an optional limit "
+                    + "clamped to 1..100 (default 20). Each row carries only submissionId, attempt, "
+                    + "previousStatus, status, redrives, reason and abortedAt: no name, email, "
+                    + "message, message length, idempotency key or client key is retained. Repeated "
+                    + "polling mutates nothing and appends no record, and the literal aborts segment "
+                    + "resolves ahead of GET /{id}.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Abort records newest first with the effective limit and "
+                                    + "the fixed capacity",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactAbortLogResponse>> abortLog(
+            @RequestParam(value = "limit", required = false) Integer limit) {
+        return ResponseEntity.ok(ApiResponse.success(service.abortLog(limit)));
+    }
+
     @GetMapping("/{id}")
     @Operation(
             summary = "Get one contact submission by id",
@@ -212,6 +233,48 @@ public class ContactController {
             @PathVariable("id") String id,
             @Valid @RequestBody ContactPurgeRequest request) {
         return ResponseEntity.ok(ApiResponse.success(service.purge(id, request.attempt())));
+    }
+
+    @PostMapping("/{id}/abort")
+    @Operation(
+            summary = "Abort an in-flight dispatch attempt into quarantine (operator-only)",
+            description = "Generation-fenced post-dispatch operator escape that complements DELETE: "
+                    + "DELETE still owns pre-dispatch cancellation of QUEUED rows and of DISPATCHING "
+                    + "rows whose worker has not entered the dispatcher, while this route moves "
+                    + "exactly one in-flight DISPATCHING attempt matching the body's attempt to "
+                    + "DEAD_LETTERED with the bounded error CONTACT_OPERATOR_ABORTED. The winning "
+                    + "abort clears the execution lease, withdraws the lane entry, releases the "
+                    + "client quota charge and the pendingAttempts slot exactly once, closes that "
+                    + "generation's CONTACT_SUBMIT journal entry exactly once with the "
+                    + "CONTACT_DEAD_LETTERED detail and interrupts the captured worker thread "
+                    + "best-effort; it opens no journal entry of its own and no new operation "
+                    + "type. The resulting row is a normal DEAD_LETTERED row for /redrive and "
+                    + "/purge. A repeat abort of an operator-aborted row at the same attempt is "
+                    + "idempotent (200 with the existing snapshot, no second abort record); a "
+                    + "non-DISPATCHING row or a stale attempt generation is 409 "
+                    + "CONTACT_TRANSITION_CONFLICT.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Aborted: the DEAD_LETTERED snapshot with "
+                                    + "currentAttempt.error = CONTACT_OPERATOR_ABORTED",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                            description = "Missing or non-positive attempt generation, or an empty, "
+                                    + "oversize or control-character reason (VALIDATION_ERROR)",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_SUBMISSION_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_TRANSITION_CONFLICT: not DISPATCHING, or a stale "
+                                    + "attempt generation",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactSubmissionResponse>> abort(
+            @PathVariable("id") String id,
+            @Valid @RequestBody ContactAbortRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(
+                service.abort(id, request.attempt(), request.reason())));
     }
 
     @PostMapping("/{id}/heartbeat")
