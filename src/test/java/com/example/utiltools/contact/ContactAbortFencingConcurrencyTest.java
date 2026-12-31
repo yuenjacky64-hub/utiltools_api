@@ -136,7 +136,8 @@ class ContactAbortFencingConcurrencyTest {
         assertThat(delivered + operatorAborted).isEqualTo(iterations);
         assertThat(abortLost).isEqualTo(delivered);
         // At most one abort record per winning abort, and none for a lost race.
-        assertThat(service.abortLog(null).aborts()).hasSize(operatorAborted);
+        assertThat(service.abortLog(ContactSubmissionService.MAX_LIST_LIMIT).aborts())
+                .hasSize(operatorAborted);
         assertThat(service.abortLog(1000).aborts())
                 .allMatch(record -> record.status() == ContactStatus.DEAD_LETTERED);
 
@@ -195,7 +196,9 @@ class ContactAbortFencingConcurrencyTest {
         }
         assertThat(reapWon + abortWon).isEqualTo(reapIterations);
         assertThat(service.abortLog(1000).aborts()).hasSize(abortWon + operatorAborted);
-        assertThat(service.abortLog(null).aborts()).hasSize(abortWon + operatorAborted);
+        // MAX_LIST_LIMIT, not the default 20: both legs together can win more than 20 aborts.
+        assertThat(service.abortLog(ContactSubmissionService.MAX_LIST_LIMIT).aborts())
+                .hasSize(abortWon + operatorAborted);
     }
 
     // ── DOD-10 ─────────────────────────────────────────────────────────────────

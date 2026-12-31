@@ -127,19 +127,23 @@ class ContactAbortRecoveryTest {
         assertThat(after.pendingCount()).isZero();
 
         // ── the deadline gate still bounds the operator-aborted row ──────────────
-        HoldingDispatcher held = dispatcher;
-        String deadlineBound = svc.submit(new ContactSubmissionRequest("Ada", "ada@example.com",
+        // A fresh service/dispatcher pair: the shared dispatcher above is already released, so
+        // its generations no longer park and cannot hold a row in DISPATCHING. The hold is
+        // registered before the submit so it cannot race the worker.
+        svc.shutdown();
+        ContactSubmissionService fresh = startService(60);
+        dispatcher.holdGenerations.add(1);
+        String deadlineBound = fresh.submit(new ContactSubmissionRequest("Ada", "ada@example.com",
                 "deadline me", "k-recover-4", 60), "client-d").id();
-        held.holdGenerations.add(1);
-        ContactSubmissionResponse dispatching = awaitStatus(svc, deadlineBound,
+        ContactSubmissionResponse dispatching = awaitStatus(fresh, deadlineBound,
                 ContactStatus.DISPATCHING);
         assertThat(dispatching.status()).isEqualTo(ContactStatus.DISPATCHING);
-        svc.abort(deadlineBound, 1, "operator abort");
+        fresh.abort(deadlineBound, 1, "operator abort");
         clock.advance(120);
-        assertThatThrownBy(() -> svc.redrive(deadlineBound))
+        assertThatThrownBy(() -> fresh.redrive(deadlineBound))
                 .isInstanceOf(ContactTransitionConflictException.class)
                 .hasMessageContaining("deadline");
-        assertThat(abortRecordsFor(svc, deadlineBound)).hasSize(1);
+        assertThat(abortRecordsFor(fresh, deadlineBound)).hasSize(1);
     }
 
     // ── harness ────────────────────────────────────────────────────────────────
