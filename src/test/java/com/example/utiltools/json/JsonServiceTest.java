@@ -1,5 +1,7 @@
 package com.example.utiltools.json;
 
+import com.example.utiltools.json.dto.JsonCanonicalizeRequest;
+import com.example.utiltools.json.dto.JsonCanonicalizeResponse;
 import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffDetail;
@@ -2211,6 +2213,197 @@ class JsonServiceTest {
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("json must not exceed 1000000 characters");
         }
+    }
+
+    @Test
+    @DisplayName("Should canonicalize nested objects and arrays per RFC 8785")
+    void shouldCanonicalizeNestedObjectsAndArraysPerRfc8785() {
+        String document = """
+                {
+                  "b": [ { "z": 1, "a": [ true, null ] } ],
+                  "a": "x"
+                }
+                """;
+
+        JsonCanonicalizeResponse response = jsonService.canonicalize(new JsonCanonicalizeRequest(document));
+
+        assertThat(response.canonicalJson()).isEqualTo("{\"a\":\"x\",\"b\":[{\"a\":[true,null],\"z\":1}]}");
+        assertThat(response.sizeBytes())
+                .isEqualTo(response.canonicalJson().getBytes(StandardCharsets.UTF_8).length);
+        assertThat(response.canonicalJson()).doesNotContain(": ").doesNotContain("\n").doesNotContain("\t");
+    }
+
+    @Test
+    @DisplayName("Should order object member names by UTF-16 code units")
+    void shouldOrderObjectKeysByUtf16CodeUnits() {
+        // 'B' (0x0042) sorts before 'a' (0x0061) by code unit, not by locale collation, and the
+        // surrogate pair for U+1F600 (0xD83D 0xDE00) sorts before U+E000 because 0xD83D < 0xE000 —
+        // the opposite of code-point order.
+        String document = "{\"a\":1,\"B\":2,\"\\ue000\":3,\"\\ud83d\\ude00\":4}";
+
+        JsonCanonicalizeResponse response = jsonService.canonicalize(new JsonCanonicalizeRequest(document));
+
+        assertThat(response.canonicalJson())
+                .isEqualTo("{\"B\":2,\"a\":1,\"\ud83d\ude00\":4,\"\ue000\":3}");
+    }
+
+    @Test
+    @DisplayName("Should escape strings minimally per JCS")
+    void shouldEscapeStringsMinimallyPerJcs() {
+        // quote, backslash, the five short escapes plus U+001F as a lowercase four-hex-digit escape;
+        // the solidus and non-ASCII text stay verbatim.
+        String document = "{\"s\":\"a\\\"b\\\\c\\b\\t\\n\\f\\r\\u001F/\\u00e9\"}";
+
+        JsonCanonicalizeResponse response = jsonService.canonicalize(new JsonCanonicalizeRequest(document));
+
+        assertThat(response.canonicalJson())
+                .isEqualTo("{\"s\":\"a\\\"b\\\\c\\b\\t\\n\\f\\r\\u001f/\u00e9\"}");
+        assertThat(response.canonicalJson()).doesNotContain("\\/").doesNotContain("\\u00e9");
+    }
+
+    @Test
+    @DisplayName("Should canonicalize negative zero as zero")
+    void shouldCanonicalizeNegativeZeroAsZero() {
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("[-0,-0.0,0.0,0]")).canonicalJson())
+                .isEqualTo("[0,0,0,0]");
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":-0.0}")).canonicalJson())
+                .isEqualTo("{\"a\":0}");
+    }
+
+    @Test
+    @DisplayName("Should canonicalize integer and exponential numbers per ECMAScript formatting")
+    void shouldCanonicalizeIntegerAndExponentialNumbersPerEcmaFormat() {
+        String document = "{\"a\":4.50,\"b\":1e-7,\"c\":1e21,\"d\":1e30,"
+                + "\"e\":333333333.33333329,\"f\":100000000000000000000}";
+
+        JsonCanonicalizeResponse response = jsonService.canonicalize(new JsonCanonicalizeRequest(document));
+
+        assertThat(response.canonicalJson()).isEqualTo("{\"a\":4.5,\"b\":1e-7,\"c\":1e+21,\"d\":1e+30,"
+                + "\"e\":333333333.3333333,\"f\":100000000000000000000}");
+    }
+
+    @Test
+    @DisplayName("Should canonicalize scalar roots")
+    void shouldCanonicalizeScalarRoots() {
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("\"x\"")).canonicalJson())
+                .isEqualTo("\"x\"");
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("42")).canonicalJson())
+                .isEqualTo("42");
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("true")).canonicalJson())
+                .isEqualTo("true");
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest(" null ")).canonicalJson())
+                .isEqualTo("null");
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("[ ]")).canonicalJson())
+                .isEqualTo("[]");
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("{ }")).canonicalJson())
+                .isEqualTo("{}");
+    }
+
+    @Test
+    @DisplayName("Should be idempotent under re-canonicalization")
+    void shouldBeIdempotentUnderRecanonicalization() {
+        String document = "{\"z\":[3,1,{\"b\":-0.0,\"a\":1e21}],\"a\":\"\\u001f\\u00e9\"}";
+
+        JsonCanonicalizeResponse first = jsonService.canonicalize(new JsonCanonicalizeRequest(document));
+        JsonCanonicalizeResponse second =
+                jsonService.canonicalize(new JsonCanonicalizeRequest(first.canonicalJson()));
+
+        assertThat(first.canonicalJson())
+                .isEqualTo("{\"a\":\"\\u001f\u00e9\",\"z\":[3,1,{\"a\":1e+21,\"b\":0}]}");
+        assertThat(second.canonicalJson()).isEqualTo(first.canonicalJson());
+        assertThat(second.sizeBytes()).isEqualTo(first.sizeBytes());
+        assertThat(second.sizeBytes())
+                .isEqualTo(first.canonicalJson().getBytes(StandardCharsets.UTF_8).length);
+    }
+
+    @Test
+    @DisplayName("Should reject duplicate member names while canonicalizing")
+    void shouldRejectDuplicateMemberNames() {
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":1,\"a\":2}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("malformed JSON");
+        assertThatThrownBy(() -> jsonService.canonicalize(
+                new JsonCanonicalizeRequest("{\"outer\":[{\"a\":1,\"a\":2}]}")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("Should reject trailing tokens after the document")
+    void shouldRejectTrailingTokensAfterTheDocument() {
+        assertThatThrownBy(() -> jsonService.canonicalize(
+                new JsonCanonicalizeRequest("{\"a\":1} {\"b\":2}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("malformed JSON");
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("1 2")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("Should reject lone surrogates in strings and member names")
+    void shouldRejectLoneSurrogatesInStringsAndMemberNames() {
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":\"\\ud800\"}")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":\"x\\udfff\"}")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("{\"\\ud800\":1}")))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // A correctly paired surrogate stays a single character and needs no escape.
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":\"\\ud83d\\ude00\"}"))
+                .canonicalJson()).isEqualTo("{\"a\":\"\ud83d\ude00\"}");
+    }
+
+    @Test
+    @DisplayName("Should reject numbers that overflow binary64")
+    void shouldRejectNumbersThatOverflowBinary64() {
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":1e400}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("number overflows binary64");
+        assertThatThrownBy(() -> jsonService.canonicalize(new JsonCanonicalizeRequest("{\"a\":-1e400}")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> jsonService.canonicalize(
+                new JsonCanonicalizeRequest("1" + "0".repeat(400))))
+                .isInstanceOf(IllegalArgumentException.class);
+        // A value that still fits binary64 is accepted.
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("1.7976931348623157e308"))
+                .canonicalJson()).isEqualTo("1.7976931348623157e+308");
+    }
+
+    @Test
+    @DisplayName("Should reject documents nested deeper than sixty-four levels")
+    void shouldRejectDepthAboveSixtyFour() {
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("[".repeat(64) + "]".repeat(64)))
+                .canonicalJson()).isEqualTo("[".repeat(64) + "]".repeat(64));
+
+        assertThatThrownBy(() -> jsonService.canonicalize(
+                new JsonCanonicalizeRequest("[".repeat(65) + "]".repeat(65))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must not exceed 64");
+    }
+
+    @Test
+    @DisplayName("Should reject documents with more than one hundred thousand nodes")
+    void shouldRejectMoreThanOneHundredThousandNodes() {
+        // 99999 elements + the array itself = 100000 nodes, just inside the budget.
+        assertThat(jsonService.canonicalize(new JsonCanonicalizeRequest("[" + "0,".repeat(99998) + "0]"))
+                .canonicalJson()).hasSize(199999);
+        assertThatThrownBy(() -> jsonService.canonicalize(
+                new JsonCanonicalizeRequest("[" + "0,".repeat(100000) + "0]")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("document exceeds the maximum of 100000 nodes");
+    }
+
+    @Test
+    @DisplayName("Should preserve array order and non-ASCII literals")
+    void shouldPreserveArrayOrderAndNonAsciiLiterals() {
+        String document = "{\"list\":[3,1,2,[{\"b\":1,\"a\":2},[9,8]],\"caf\u00e9 \ud83d\ude00 \u4e2d\u6587\"]}";
+
+        JsonCanonicalizeResponse response = jsonService.canonicalize(new JsonCanonicalizeRequest(document));
+
+        assertThat(response.canonicalJson()).isEqualTo(
+                "{\"list\":[3,1,2,[{\"a\":2,\"b\":1},[9,8]],\"caf\u00e9 \ud83d\ude00 \u4e2d\u6587\"]}");
     }
 
     private static final int MAX_KEYS = 10000;

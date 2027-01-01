@@ -1,5 +1,7 @@
 package com.example.utiltools.json.service;
 
+import com.example.utiltools.json.dto.JsonCanonicalizeRequest;
+import com.example.utiltools.json.dto.JsonCanonicalizeResponse;
 import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffDetail;
@@ -45,6 +47,7 @@ import com.example.utiltools.resilience.CircuitBreakerConfig;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
 import com.example.utiltools.resilience.Fingerprints;
 import com.fasterxml.jackson.core.JsonLocation;
+import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.PrettyPrinter;
 import com.fasterxml.jackson.core.util.DefaultIndenter;
@@ -97,6 +100,10 @@ public class JsonService {
     static final int MAX_NDJSON_RECORDS = 10000;
     /** Most nodes one summary traversal may visit before it refuses the document. */
     static final int MAX_SUMMARY_NODES = 100000;
+    /** Most nodes one canonicalization walk may visit before it refuses the document. */
+    static final int MAX_CANONICAL_NODES = 100000;
+    /** Lowercase hex digits used by the JCS four-hex-digit escape for U+0000..U+001F. */
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
     /** Most operations one generated patch may carry before generation refuses the pair. */
     static final int MAX_GENERATE_OPERATIONS = 100;
     /** Path reported by a diff when the two documents differ only in their root kind or value. */
@@ -248,6 +255,214 @@ public class JsonService {
         }
         return new DefaultPrettyPrinter()
                 .withObjectIndenter(new DefaultIndenter(" ".repeat(width), "\n"));
+    }
+
+    /**
+     * Serializes one JSON document in the RFC 8785 JSON Canonicalization Scheme (JCS) form: object
+     * member names sorted by UTF-16 code units, array order preserved, no insignificant whitespace,
+     * minimal string escaping (quote, backslash and U+0000..U+001F only) and ECMAScript
+     * {@code Number::toString} number formatting. Any root type (object, array, string, number,
+     * boolean or null) is accepted, so the result is a stable byte sequence for signatures,
+     * checksums and equality checks.
+     *
+     * <p>The traversal is a pure function of the request, so re-running the same request yields an
+     * identical response and replay can verify it. The strict reader is configured on the reader
+     * only, never on the shared mapper, so {@code format}, {@code validate}, {@code diff} and
+     * {@code to-csv} keep their behaviour. A document that does not parse as exactly one JSON value,
+     * that repeats an object member name, that carries an unpaired UTF-16 surrogate, a number that
+     * overflows binary64, a nesting depth above {@link #MAX_DEPTH} or more than
+     * {@link #MAX_CANONICAL_NODES} nodes is refused with {@link IllegalArgumentException}, which the
+     * global handler maps to {@code 400 BAD_REQUEST}. {@code sizeBytes} counts the UTF-8 bytes of
+     * the canonical text.</p>
+     */
+    public JsonCanonicalizeResponse canonicalize(JsonCanonicalizeRequest request) {
+        JsonNode root;
+        try {
+            // Both strictness flags live on the reader: FAIL_ON_TRAILING_TOKENS refuses
+            // '{"a":1} {"b":2}' (readTree alone accepts it) and STRICT_DUPLICATE_DETECTION refuses
+            // a repeated object member name instead of silently keeping the last one.
+            root = objectMapper.reader()
+                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+                    .readTree(request.json());
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("malformed JSON: " + e.getOriginalMessage(), e);
+        }
+        if (root == null || root.isMissingNode()) {
+            throw new IllegalArgumentException("malformed JSON: document is empty");
+        }
+        StringBuilder canonical = new StringBuilder();
+        walkCanonical(root, 1, canonical, new CanonicalTally());
+        String canonicalJson = canonical.toString();
+        int sizeBytes = canonicalJson.getBytes(StandardCharsets.UTF_8).length;
+        return new JsonCanonicalizeResponse(canonicalJson, sizeBytes);
+    }
+
+    /**
+     * Emits the JCS representation of {@code node} into {@code out}. The node budget and the depth
+     * fence run before descent, so neither the recursion frames nor the output buffer can be driven
+     * past {@link #MAX_DEPTH} / {@link #MAX_CANONICAL_NODES} by an untrusted document.
+     */
+    private void walkCanonical(JsonNode node, int depth, StringBuilder out, CanonicalTally tally) {
+        if (++tally.nodes > MAX_CANONICAL_NODES) {
+            throw new IllegalArgumentException("document exceeds the maximum of " + MAX_CANONICAL_NODES
+                    + " nodes");
+        }
+        if (depth > MAX_DEPTH) {
+            throw new IllegalArgumentException("document depth must not exceed " + MAX_DEPTH);
+        }
+        if (node.isObject()) {
+            // String#compareTo compares UTF-16 code units, which is exactly the RFC 8785 §3.2.3 order.
+            List<String> names = new ArrayList<>();
+            node.fieldNames().forEachRemaining(names::add);
+            names.sort(String::compareTo);
+            out.append('{');
+            boolean first = true;
+            for (String name : names) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                appendCanonicalString(name, out);
+                out.append(':');
+                walkCanonical(node.get(name), depth + 1, out, tally);
+            }
+            out.append('}');
+            return;
+        }
+        if (node.isArray()) {
+            out.append('[');
+            boolean first = true;
+            for (JsonNode element : node) {
+                if (!first) {
+                    out.append(',');
+                }
+                first = false;
+                walkCanonical(element, depth + 1, out, tally);
+            }
+            out.append(']');
+            return;
+        }
+        if (node.isTextual()) {
+            appendCanonicalString(node.textValue(), out);
+            return;
+        }
+        if (node.isNumber()) {
+            double number = node.doubleValue();
+            if (!Double.isFinite(number)) {
+                throw new IllegalArgumentException("number overflows binary64: " + node.asText());
+            }
+            out.append(ecmaNumberToString(number));
+            return;
+        }
+        if (node.isBoolean()) {
+            out.append(node.booleanValue() ? "true" : "false");
+            return;
+        }
+        if (node.isNull()) {
+            out.append("null");
+            return;
+        }
+        throw new IllegalArgumentException("unsupported JSON node type: " + node.getNodeType().name());
+    }
+
+    /**
+     * Appends one JCS string literal: quote, backslash and U+0000..U+001F are escaped (short forms
+     * where RFC 8785 defines them, a lowercase four-hex-digit escape otherwise) and everything else — solidus,
+     * U+007F and every non-ASCII character — is emitted verbatim. An unpaired UTF-16 surrogate is
+     * refused in member names as well as in values, because it has no UTF-8 encoding.
+     */
+    private static void appendCanonicalString(String value, StringBuilder out) {
+        out.append('"');
+        int length = value.length();
+        for (int i = 0; i < length; i++) {
+            char c = value.charAt(i);
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= length || !Character.isLowSurrogate(value.charAt(i + 1))) {
+                    throw new IllegalArgumentException("unpaired UTF-16 surrogate at index " + i);
+                }
+                out.append(c).append(value.charAt(i + 1));
+                i++;
+                continue;
+            }
+            if (Character.isLowSurrogate(c)) {
+                throw new IllegalArgumentException("unpaired UTF-16 surrogate at index " + i);
+            }
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\b' -> out.append("\\b");
+                case '\t' -> out.append("\\t");
+                case '\n' -> out.append("\\n");
+                case '\f' -> out.append("\\f");
+                case '\r' -> out.append("\\r");
+                default -> {
+                    if (c < 0x20) {
+                        out.append("\\u00").append(HEX_DIGITS[(c >> 4) & 0xF])
+                                .append(HEX_DIGITS[c & 0xF]);
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        out.append('"');
+    }
+
+    /**
+     * Renders a finite binary64 value the way ECMAScript's {@code Number::toString} does (RFC 8785
+     * §3.2.2.3), so the same number always produces the same bytes: {@code -0} becomes {@code 0},
+     * integral values below 1e21 are written in full, decimal exponents below -6 switch to the
+     * {@code e±n} form.
+     */
+    private static String ecmaNumberToString(double value) {
+        if (value == 0.0d) {
+            return "0";
+        }
+        StringBuilder out = new StringBuilder();
+        if (value < 0) {
+            out.append('-');
+            value = -value;
+        }
+        // JDK 21 Double.toString already carries the shortest round-tripping digit string.
+        String decimal = Double.toString(value);
+        int exponent = 0;
+        int eIndex = decimal.indexOf('E');
+        if (eIndex >= 0) {
+            exponent = Integer.parseInt(decimal.substring(eIndex + 1));
+            decimal = decimal.substring(0, eIndex);
+        }
+        int pointIndex = decimal.indexOf('.');
+        String integerPart = pointIndex < 0 ? decimal : decimal.substring(0, pointIndex);
+        String fractionPart = pointIndex < 0 ? "" : decimal.substring(pointIndex + 1);
+        String digits = integerPart + fractionPart;
+        int start = 0;
+        while (start < digits.length() - 1 && digits.charAt(start) == '0') {
+            start++;
+        }
+        int end = digits.length();
+        while (end > start + 1 && digits.charAt(end - 1) == '0') {
+            end--;
+        }
+        String significant = digits.substring(start, end);
+        int trailingZeros = digits.length() - end;
+        int k = significant.length();
+        int n = exponent + trailingZeros - fractionPart.length() + k;
+        if (k <= n && n <= 21) {
+            out.append(significant);
+            out.append("0".repeat(n - k));
+        } else if (0 < n && n <= 21) {
+            out.append(significant, 0, n).append('.').append(significant, n, k);
+        } else if (-6 < n && n <= 0) {
+            out.append("0.").append("0".repeat(-n)).append(significant);
+        } else {
+            out.append(significant.charAt(0));
+            if (k > 1) {
+                out.append('.').append(significant, 1, k);
+            }
+            out.append('e').append(n - 1 >= 0 ? '+' : '-').append(Math.abs(n - 1));
+        }
+        return out.toString();
     }
 
     public JsonValidateResponse validate(JsonValidateRequest request) {
@@ -1356,6 +1571,11 @@ public class JsonService {
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException(prefix + ": " + e.getOriginalMessage(), e);
         }
+    }
+
+    /** Mutable counter for the canonicalization walk: the service bean itself stays stateless. */
+    private static final class CanonicalTally {
+        private int nodes;
     }
 
     /** Mutable counters for the summary walk: the service bean itself stays stateless. */

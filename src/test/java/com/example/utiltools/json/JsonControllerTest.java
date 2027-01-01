@@ -20,6 +20,7 @@ import com.example.utiltools.resilience.ResilienceConfig;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -2072,6 +2073,119 @@ class JsonControllerTest {
         node.put(field, value);
         node.set(extraField, mapper.valueToTree(extraValue));
         return node.toString();
+    }
+
+    // --- POST /api/v1/utils/json/canonicalize (UTILTOOLS-243) -----------------------------------
+
+    private static final String CANONICAL_DOCUMENT =
+            "{\"b\": 1, \"a\": [2, 1, {\"z\": true, \"y\": null}]}";
+    private static final String CANONICAL_OUTPUT =
+            "{\"a\":[2,1,{\"y\":null,\"z\":true}],\"b\":1}";
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/canonicalize - returns the RFC 8785 text and its byte length")
+    void shouldCanonicalizeJsonAndReturnCanonicalJsonWithSizeBytes() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/canonicalize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(canonicalizeBody(CANONICAL_DOCUMENT)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonicalJson").value(CANONICAL_OUTPUT))
+                .andExpect(jsonPath("$.data.sizeBytes")
+                        .value(CANONICAL_OUTPUT.getBytes(StandardCharsets.UTF_8).length));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/canonicalize - blank json returns 400 VALIDATION_ERROR")
+    void shouldRejectBlankJsonOnCanonicalize() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/canonicalize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(canonicalizeBody("")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("json string is required")));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/canonicalize - oversized json returns 400 VALIDATION_ERROR")
+    void shouldRejectOversizedJsonOnCanonicalize() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/canonicalize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(canonicalizeBody("a".repeat(1000001))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]",
+                        containsString("json string must be at most 1000000 characters")));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/canonicalize - malformed and duplicate-member json return 400 BAD_REQUEST")
+    void shouldRejectMalformedJsonOnCanonicalize() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/canonicalize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(canonicalizeBody("{\"a\":1} {")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("malformed JSON")));
+
+        mockMvc.perform(post("/api/v1/utils/json/canonicalize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(canonicalizeBody("{\"a\":1,\"a\":2}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/canonicalize - journals JSON_CANONICALIZE and replays VERIFIED")
+    void shouldJournalCanonicalizeAndReplayVerified() throws Exception {
+        mockMvc.perform(post("/api/v1/utils/json/canonicalize")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(canonicalizeBody(CANONICAL_DOCUMENT)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.canonicalJson").value(CANONICAL_OUTPUT));
+
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String entryId = entryIdOf(entries, "JSON_CANONICALIZE");
+        int entryCount = new ObjectMapper().readTree(entries).path("data").size();
+
+        // The stored result is the canonical text, and the deterministic replay reproduces it
+        // byte-for-byte, so the journal verifies the entry as VERIFIED.
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", entryId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"))
+                .andExpect(jsonPath("$.data.result.canonicalJson").value(CANONICAL_OUTPUT))
+                .andExpect(jsonPath("$.data.result.sizeBytes")
+                        .value(CANONICAL_OUTPUT.getBytes(StandardCharsets.UTF_8).length));
+
+        JsonNode afterEntries = new ObjectMapper()
+                .readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString())
+                .path("data");
+        assertThat(afterEntries.size()).isEqualTo(entryCount);
+        for (JsonNode entry : afterEntries) {
+            if (entryId.equals(entry.path("id").asText())) {
+                assertThat(entry.path("operation").asText()).isEqualTo("JSON_CANONICALIZE");
+                assertThat(entry.path("state").asText()).isEqualTo("SUCCEEDED");
+            }
+        }
+    }
+
+    private static String canonicalizeBody(String document) {
+        return "{\"json\": " + writeJsonString(document) + "}";
+    }
+
+    private static String writeJsonString(String value) {
+        try {
+            return new ObjectMapper().writeValueAsString(value);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String entryIdOf(String entriesJson, String operation) throws Exception {
