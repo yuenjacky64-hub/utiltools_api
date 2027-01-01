@@ -2539,11 +2539,18 @@ public class BatchHashJobService {
                 // Correlated to the resume caller, exactly as retry/redrive are. The attempt number is
                 // deliberately not incremented, so the fence value and the history row stay the same
                 // and the retained checkpoint is the resume point.
+                String previousRequestId = job.attemptRequestIds.get(job.attempt);
                 job.attemptRequestIds.put(job.attempt, requestId);
                 if (!enqueue(job, job.attempt)) {
                     // REQ-04: the refusal restores pausedAt, deadlineAt and every other field byte for
-                    // byte and leaves no lane entry behind.
+                    // byte and leaves no lane entry behind. The failed caller's request correlation is
+                    // dropped too, so a 429'd resume leaves no trace on the attempt.
                     before.restore(job);
+                    if (previousRequestId == null) {
+                        job.attemptRequestIds.remove(job.attempt);
+                    } else {
+                        job.attemptRequestIds.put(job.attempt, previousRequestId);
+                    }
                     throw jobQueueFull();
                 }
                 keepReservation = true; // only an accepted resume keeps the re-reserved unit

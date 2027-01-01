@@ -394,7 +394,7 @@ class BatchHashJobPauseTest {
      * leaving the job terminal with quota and capacity released exactly once.
      */
     @Test
-    void terminalOutcomeWinsFromPausingAndReleasesExactlyOnce() {
+    void terminalOutcomeWinsFromPausing() {
         AuditJournalService journal = newJournal();
         MutableJobClock clock = new MutableJobClock(START);
         GatedCryptoService crypto = new GatedCryptoService()
@@ -996,6 +996,10 @@ class BatchHashJobPauseTest {
             terminal.add(service.submit(req("cap-done-" + i), client).jobId());
             awaitStatus(terminal.get(i), JobStatus.COMPLETED);
         }
+        // The worker trims the registry just after it leaves the job monitor, so step off that
+        // asynchronous edge with one deterministic pass: no terminal row completed before the epoch,
+        // so only the retained-row cap runs here and the survivor set is settled before counting.
+        service.evictExpiredJobs(Instant.EPOCH);
         int survivors = 0;
         for (String jobId : terminal) {
             try {
