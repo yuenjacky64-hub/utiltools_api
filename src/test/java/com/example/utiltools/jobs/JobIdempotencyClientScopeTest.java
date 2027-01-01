@@ -92,6 +92,7 @@ class JobIdempotencyClientScopeTest {
         assertThat(crypto.count("shared-payload")).isEqualTo(2);
         assertThat(service.getJob(fromA.jobId()).results()).hasSize(1);
         assertThat(service.getJob(fromB.jobId()).results()).hasSize(1);
+        awaitQuotaReleased("client-a", "client-b");
         assertThat(service.activeJobsForClient("client-a")).isZero();
         assertThat(service.activeJobsForClient("client-b")).isZero();
     }
@@ -123,6 +124,7 @@ class JobIdempotencyClientScopeTest {
         awaitStatus(fromB.jobId(), JobStatus.COMPLETED);
         assertThat(crypto.count("payload-a")).isEqualTo(1);
         assertThat(crypto.count("payload-b")).isEqualTo(1);
+        awaitQuotaReleased("client-a", "client-b");
         assertThat(service.activeJobsForClient("client-a")).isZero();
         assertThat(service.activeJobsForClient("client-b")).isZero();
     }
@@ -310,6 +312,7 @@ class JobIdempotencyClientScopeTest {
             String winner = jobIds.iterator().next();
             awaitStatus(winner, JobStatus.COMPLETED);
             assertThat(fast.count("same-client-item")).isEqualTo(1); // one execution, one charge
+            awaitQuotaReleased("client-c");
             assertThat(service.activeJobsForClient("client-c")).isZero();
             assertThat(idempotencyIndex())
                     .containsEntry(new BatchHashJobService.ClientScopedKey("client-c", "same-client-key"),
@@ -422,6 +425,28 @@ class JobIdempotencyClientScopeTest {
             sleepMillis(10);
         }
         throw new AssertionError("condition never became true within " + TIMEOUT_SECONDS + "s");
+    }
+
+    /**
+     * Awaits the release of the per-client quota slots held by an already-completed job.
+     *
+     * <p>{@code BatchHashJobService} publishes the terminal {@code COMPLETED} status inside the job
+     * monitor and returns the reservation ({@code releaseReservation(...)}) <em>after</em> that
+     * monitor block, because {@code registryLock} may never be acquired while a job monitor is held
+     * (see {@code claimReservation}/{@code releaseReservation}). A terminal status is therefore
+     * observable a few instructions before the quota counter drops, so the zero-quota assertion must
+     * settle first - the same pattern {@link #awaitCondition} already uses elsewhere in this class.
+     * The assertions themselves are unchanged.</p>
+     */
+    private void awaitQuotaReleased(String... clientKeys) {
+        awaitCondition(() -> {
+            for (String clientKey : clientKeys) {
+                if (service.activeJobsForClient(clientKey) != 0) {
+                    return false;
+                }
+            }
+            return true;
+        });
     }
 
     private static void sleepMillis(long millis) {
