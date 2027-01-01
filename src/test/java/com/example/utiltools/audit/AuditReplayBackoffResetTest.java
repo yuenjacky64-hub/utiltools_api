@@ -177,7 +177,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("the clear answers in the pinned guard order and every guard is reachable")
-    void guardChainAnswersInThePinnedOrder() throws Exception {
+    void guardOrderIsFixedAndEveryGuardIsReachable() throws Exception {
         // guard 1: unknown id
         assertThatThrownBy(() -> journal.resetReplayBackoff("no-such-entry", START, "note"))
                 .isInstanceOf(AuditEntryNotFoundException.class)
@@ -278,7 +278,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("a refused clear leaves the entry, its counters and every log byte untouched")
-    void refusedClearMutatesNothing() throws Exception {
+    void refusalLeavesEntryCountersAndLogsUnchanged() throws Exception {
         AuditEntry waiting = waiting("refuse-01");
         Instant fence = waiting.replay().nextRetryAt();
 
@@ -331,7 +331,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("the clear drops only nextRetryAt and a later lease expiry still quarantines")
-    void clearTouchesOnlyTheDeadlineSoTheCounterStillQuarantines() throws Exception {
+    void clearPreservesAccountingAndLaterLeaseExpiryStillQuarantines() throws Exception {
         AuditEntry waiting = waiting("clear-01");
         String id = waiting.id();
         Instant fence = waiting.replay().nextRetryAt();
@@ -393,7 +393,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("the reset log is newest-first, clamped, bounded and payload-free")
-    void resetLogIsNewestFirstBoundedAndPayloadFree() throws Exception {
+    void backoffResetLogIsBoundedNewestFirstAndPayloadFree() throws Exception {
         List<String> ids = new ArrayList<>();
         List<Instant> fences = new ArrayList<>();
         for (int i = 0; i < 3; i++) {
@@ -456,7 +456,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("every attempt journals one AUDIT_REPLAY_BACKOFF_RESET entry and replaying it is refused")
-    void everyAttemptJournalsOneNonReplayableAuditEntry() {
+    void backoffResetJournalsOneAuditEntryAndReplayIsRefused() {
         assertThat(OperationType.AUDIT_REPLAY_BACKOFF_RESET.isDeterministic()).isFalse();
         AuditEntry waiting = waiting("audit-01");
         Instant fence = waiting.replay().nextRetryAt();
@@ -524,7 +524,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("a competing replay claim and backoff reset have exactly one winner")
-    void claimVersusResetRaceHasOneWinner() throws Exception {
+    void concurrentClaimAndBackoffResetHaveExactlyOneWinner() throws Exception {
         AuditEntry waiting = waiting("race-09");
         String id = waiting.id();
         Instant fence = waiting.replay().nextRetryAt();
@@ -602,7 +602,7 @@ class AuditReplayBackoffResetTest {
 
     @Test
     @DisplayName("a reaper rollback racing a reset either invalidates the fence or schedules the next wait")
-    void reaperRollbackVersusResetNeverCorruptsAccounting() throws Exception {
+    void reaperRollbackVersusBackoffResetNeverCorruptsCounters() throws Exception {
         // branch 1: the reaper rollback lands first, so the operator's fence is stale
         AuditEntry first = waiting("reaper-10a");
         String id = first.id();
