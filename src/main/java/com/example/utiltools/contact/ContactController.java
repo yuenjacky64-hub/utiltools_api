@@ -136,6 +136,28 @@ public class ContactController {
         return ResponseEntity.ok(ApiResponse.success(service.abortLog(limit)));
     }
 
+    @GetMapping("/deadline-extensions")
+    @Operation(
+            summary = "List operator deadline-extension records newest first",
+            description = "Read-only, payload-free projection of the bounded in-memory "
+                    + "deadline-extension log (capacity 100 records, newest first, oldest evicted) "
+                    + "with an optional limit clamped to 1..100 (default 20). Each row carries "
+                    + "only submissionId, previousAttempt, attempt, previousDeadlineAt, "
+                    + "newDeadlineAt, deadlineExtensions, reason and extendedAt: no name, email, "
+                    + "message, message length, idempotency key or client key is retained. "
+                    + "Repeated polling mutates nothing and appends no record, and the literal "
+                    + "deadline-extensions segment resolves ahead of GET /{id}.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Extension records newest first with the effective limit "
+                                    + "and the fixed capacity",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactDeadlineExtensionLogResponse>> deadlineExtensions(
+            @RequestParam(value = "limit", required = false) Integer limit) {
+        return ResponseEntity.ok(ApiResponse.success(service.deadlineExtensionLog(limit)));
+    }
+
     @GetMapping("/{id}")
     @Operation(
             summary = "Get one contact submission by id",
@@ -147,6 +169,55 @@ public class ContactController {
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> get(
             @PathVariable("id") String id) {
         return ResponseEntity.ok(ApiResponse.success(service.get(id)));
+    }
+
+    @PostMapping("/{id}/deadline/extend")
+    @Operation(
+            summary = "Extend the total-life deadline of a deadline-failed submission",
+            description = "The only exit from a submission failed with CONTACT_DEADLINE_EXCEEDED: "
+                    + "atomically moves deadlineAt to now + extensionSeconds (1..3600), extends "
+                    + "maxAttempts to attempt + 1, re-queues the row as attempt + 1 and re-admits "
+                    + "it through the existing dispatch gates, quota, execution lease and "
+                    + "CONTACT_SUBMIT journal entry. Legal only while FAILED with "
+                    + "CONTACT_DEADLINE_EXCEEDED, at the row's current attempt generation, once "
+                    + "deadlineAt has passed, and while the per-submission budget "
+                    + "utiltools.contact.max-deadline-extensions (default 1, 0 disables the route) "
+                    + "has room left. Exactly one payload-free record with the validated 1..200 "
+                    + "character reason is appended to the deadline-extension log on a win; a "
+                    + "closed dispatch gate is 409 CONTACT_DISPATCH_SUSPENDED with no journal "
+                    + "entry, and a saturated admission is 429 CONTACT_QUEUE_FULL with the exact "
+                    + "prior FAILED snapshot restored.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Extended: the re-admitted DISPATCHING snapshot at "
+                                    + "attempt + 1 with the fresh future deadlineAt",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                            description = "Invalid attempt, extensionSeconds or reason "
+                                    + "(VALIDATION_ERROR)",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_SUBMISSION_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_TRANSITION_CONFLICT: not a deadline-failed "
+                                    + "FAILED row, stale attempt generation, the deadline is still "
+                                    + "live, or the extension budget is exhausted",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_DISPATCH_SUSPENDED: the process-wide or "
+                                    + "per-client dispatch gate is closed",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                            description = "CONTACT_QUEUE_FULL or CONTACT_QUOTA_EXCEEDED: no "
+                                    + "admission slot was reservable; the FAILED row is unchanged",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactSubmissionResponse>> extendDeadline(
+            @PathVariable("id") String id,
+            @Valid @RequestBody ContactDeadlineExtendRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(service.extendDeadline(id,
+                request.attempt(), request.extensionSeconds(), request.reason())));
     }
 
     @PostMapping("/{id}/retry")

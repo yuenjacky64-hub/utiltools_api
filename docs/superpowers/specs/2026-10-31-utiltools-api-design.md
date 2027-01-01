@@ -194,6 +194,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/contact/submissions/quarantine-status` → `ContactQuarantineStatusResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/submissions/{id}/abort` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
    - `GET /api/v1/utils/contact/submissions/aborts` → `ContactAbortLogResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/submissions/{id}/deadline/extend` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
+   - `GET /api/v1/utils/contact/submissions/deadline-extensions` → `ContactDeadlineExtensionLogResponse`, no journalled operation.
    - `GET /api/v1/utils/contact/dispatch` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/suspend` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/resume` → `ContactDispatchGateResponse`, no journalled operation.
@@ -502,6 +504,9 @@ com.example.utiltools/
 │   ├── ContactClientDispatchGateResponse.java
 │   ├── ContactClientDispatchSuspendRequest.java
 │   ├── ContactController.java
+│   ├── ContactDeadlineExtendRequest.java
+│   ├── ContactDeadlineExtensionLogResponse.java
+│   ├── ContactDeadlineExtensionRecord.java
 │   ├── ContactDispatchGateConflictException.java
 │   ├── ContactDispatchGateController.java
 │   ├── ContactDispatchGateResponse.java
@@ -891,6 +896,27 @@ the oldest first, readable newest first through `GET /api/v1/utils/contact/submi
 `GET /api/v1/utils/contact/submissions/quarantine-status` and stays eligible for `/redrive` and
 `/purge` under their existing budget, deadline and capacity gates.
 
+`POST /api/v1/utils/contact/submissions/{id}/deadline/extend` is the **only** exit from a submission
+that failed with `CONTACT_DEADLINE_EXCEEDED` once its `deadlineAt` has passed: retry, redrive and
+heartbeat all refuse a row past its deadline, and `/purge` accepts only `DEAD_LETTERED` rows. One
+winning call is a single `registryLock` transition that moves `deadlineAt` to `now +
+extensionSeconds` (1..3600), sets `maxAttempts` to `attempt + 1`, re-queues `attempt + 1` and
+re-admits it through the existing dispatch gates, quota, execution lease and a **new**
+`CONTACT_SUBMIT` journal entry (no new `OperationType`), and increments the per-submission
+`deadlineExtensions` count bounded by `utiltools.contact.max-deadline-extensions` (default `1`; `0`
+disables the route; negative values fail startup). A stale `attempt` generation, a row that is not
+`FAILED` with `CONTACT_DEADLINE_EXCEEDED`, a `deadlineAt` that has not yet passed or a spent budget
+is `409 CONTACT_TRANSITION_CONFLICT`; a closed process-wide or per-client dispatch gate is `409
+CONTACT_DISPATCH_SUSPENDED` and writes nothing at all; a saturated admission is `429
+CONTACT_QUEUE_FULL` with the exact prior `FAILED` snapshot restored - including the original
+`deadlineAt` and extension count - and the reserved slot released exactly once. Each win appends
+exactly one payload-free `ContactDeadlineExtensionRecord` (`submissionId`, `previousAttempt`,
+`attempt`, `previousDeadlineAt`, `newDeadlineAt`, `deadlineExtensions`, `reason`, `extendedAt` - no
+name, email, message, idempotency key or client key) to a 100-record log that evicts the oldest
+first, readable newest first through `GET /api/v1/utils/contact/submissions/deadline-extensions`
+(`limit` default `20`, clamped to `1..100`) with the effective `capacity`. Repeated polling mutates
+nothing, and the literal `deadline-extensions` segment resolves ahead of `GET /{id}`.
+
 ### 4.3 Route × DTO × journal contract
 One row per shipped route, derived from the controller annotations and the `auditedOperations` seam — no hand-written
 route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens no journal entry". Verified by
@@ -1032,6 +1058,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 132 | `GET /api/v1/utils/datetime/leap-year` | `DateTimeController.leapYear` | `@GetMapping("/leap-year")` | `—` | `DateTimeLeapYearResponse` | `—` |
 | 133 | `POST /api/v1/utils/crypto/aes/encrypt` | `CryptoController.aesEncrypt` | `@PostMapping("/aes/encrypt")` | `AesEncryptRequest` | `AesEncryptResponse` | `CRYPTO_AES_ENCRYPT` |
 | 134 | `POST /api/v1/utils/crypto/aes/decrypt` | `CryptoController.aesDecrypt` | `@PostMapping("/aes/decrypt")` | `AesDecryptRequest` | `AesDecryptResponse` | `CRYPTO_AES_DECRYPT` |
+| 135 | `POST /api/v1/utils/contact/submissions/{id}/deadline/extend` | `ContactController.extendDeadline` | `@PostMapping("/{id}/deadline/extend")` | `ContactDeadlineExtendRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
+| 136 | `GET /api/v1/utils/contact/submissions/deadline-extensions` | `ContactController.deadlineExtensions` | `@GetMapping("/deadline-extensions")` | `—` | `ContactDeadlineExtensionLogResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it

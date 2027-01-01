@@ -164,6 +164,16 @@ public class ContactSubmissionService {
     /** REQ-05 (this task): fixed capacity of the in-process abort log (newest first); the oldest
      *  record is evicted past this bound, so the log cannot grow with a form flood. */
     public static final int ABORT_LOG_CAPACITY = 100;
+    /** REQ-01 (this task): longest operator deadline-extension reason, mirrored by the request
+     *  record. */
+    public static final int MAX_DEADLINE_EXTENSION_REASON_LENGTH = 200;
+    /** REQ-05 (this task): fixed capacity of the in-process deadline-extension log (newest
+     *  first); the oldest record is evicted past this bound, so the log cannot grow with a flood
+     *  of extensions. */
+    public static final int DEADLINE_EXTENSION_LOG_CAPACITY = 100;
+    /** REQ-02 (this task) default per-submission deadline-extension budget; {@code 0} disables
+     *  the route and a negative value fails startup. */
+    private static final int DEFAULT_MAX_DEADLINE_EXTENSIONS = 1;
     private static final long DRAIN_AWAIT_SECONDS = 30;
 
     private final ContactDispatcher dispatcher;
@@ -184,6 +194,9 @@ public class ContactSubmissionService {
     /** REQ-01 per-client cap on attempts handed to a worker and not yet returned; {@code 0}
      *  disables the cap. */
     private final int maxDispatchingPerClient;
+    /** REQ-02 (this task) bounded per-submission deadline-extension budget; {@code 0} disables
+     *  {@link #extendDeadline} entirely. */
+    private final int maxDeadlineExtensions;
     /** REQ-04 bounded capacity of the payload-free purge tombstone log. */
     private final int purgeTombstoneCapacity;
     /** Server-side total-life bound applied when a request omits {@code deadlineSeconds};
@@ -286,6 +299,12 @@ public class ContactSubmissionService {
      * ({@link ContactAbortRecord}), so the log can never widen the exposure of a submission.
      */
     private final Deque<ContactAbortRecord> abortLog = new ArrayDeque<>();
+    /**
+     * REQ-05 (this task) deadline-extension records, newest first, bounded by
+     * {@link #DEADLINE_EXTENSION_LOG_CAPACITY}. Guarded by {@link #registryLock} exactly like the
+     * abort log above.
+     */
+    private final Deque<ContactDeadlineExtensionRecord> deadlineExtensionLog = new ArrayDeque<>();
 
     /**
      * Production wiring: a bounded pool per the {@code utiltools.contact.*} properties and the
@@ -314,7 +333,9 @@ public class ContactSubmissionService {
             int maxClientDispatchGates,
             Clock clock,
             @Value("${utiltools.contact.max-dispatching-per-client:0}")
-            int maxDispatchingPerClient) {
+            int maxDispatchingPerClient,
+            @Value("${utiltools.contact.max-deadline-extensions:1}")
+            int maxDeadlineExtensions) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
                 Math.max(1, workerCount),
@@ -333,7 +354,8 @@ public class ContactSubmissionService {
                 purgeTombstoneCapacity,
                 defaultDeadlineSeconds,
                 maxClientDispatchGates,
-                maxDispatchingPerClient);
+                maxDispatchingPerClient,
+                maxDeadlineExtensions);
     }
 
     /**
@@ -470,6 +492,27 @@ public class ContactSubmissionService {
             int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
             int defaultDeadlineSeconds, int maxClientDispatchGates,
             int maxDispatchingPerClient) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity, defaultDeadlineSeconds,
+                maxClientDispatchGates, maxDispatchingPerClient,
+                DEFAULT_MAX_DEADLINE_EXTENSIONS);
+    }
+
+    /**
+     * Test-visible constructor with the per-submission deadline-extension budget explicit
+     * (REQ-02, this task): {@code maxDeadlineExtensions} bounds how many times
+     * {@link #extendDeadline} may revive one deadline-failed row; {@code 0} disables the route and
+     * a negative value fails construction, exactly like the startup property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds, int maxClientDispatchGates,
+            int maxDispatchingPerClient, int maxDeadlineExtensions) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -483,6 +526,7 @@ public class ContactSubmissionService {
         this.maxRedrives = maxRedrives;
         this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
         this.maxDispatchingPerClient = maxDispatchingPerClient;
+        this.maxDeadlineExtensions = maxDeadlineExtensions;
         this.purgeTombstoneCapacity = purgeTombstoneCapacity;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
         this.maxClientDispatchGates = maxClientDispatchGates;
@@ -514,6 +558,14 @@ public class ContactSubmissionService {
             throw new IllegalArgumentException(
                     "invalid contact redrive configuration: utiltools.contact.max-redrives="
                             + maxRedrives + " must be non-negative");
+        }
+        // REQ-02 (this task): a negative extension budget is a configuration error rather than a
+        // silently disabled route; 0 stays legal and means "extensions disabled".
+        if (maxDeadlineExtensions < 0) {
+            throw new IllegalStateException(
+                    "invalid contact deadline extension configuration: utiltools.contact."
+                            + "max-deadline-extensions=" + maxDeadlineExtensions
+                            + " must be non-negative");
         }
         // REQ-04: a non-positive tombstone capacity would silently disable the audit trail.
         if (purgeTombstoneCapacity <= 0) {
@@ -1181,6 +1233,181 @@ public class ContactSubmissionService {
                 aborts.add(record);
             }
             return new ContactAbortLogResponse(List.copyOf(aborts), clamped, ABORT_LOG_CAPACITY);
+        }
+    }
+
+    /**
+     * Bounded operator deadline extension (REQ-01..REQ-05, this task): the only exit from a
+     * deadline-failed submission. Legal only from {@code FAILED} carrying
+     * {@code CONTACT_DEADLINE_EXCEEDED}, only at the row's current {@code attempt} (the generation
+     * fence), only once the total-life bound has actually passed, and only while the per-submission
+     * budget {@code utiltools.contact.max-deadline-extensions} has room left.
+     *
+     * <p>One {@code registryLock} critical section runs the gates of the design table in order —
+     * unknown id (404), not {@code FAILED}, a different {@code FAILED} error, a stale generation, a
+     * still-live deadline, a spent budget (all 409), a closed process-wide or per-client dispatch
+     * gate (409 {@code CONTACT_DISPATCH_SUSPENDED}, raised outside the {@code try} so no journal
+     * entry is written), the per-client quota (429 {@code CONTACT_QUOTA_EXCEEDED}) and the
+     * pending-attempt cap (429 {@code CONTACT_QUEUE_FULL}) — before the first mutation, so a
+     * refusal leaves the snapshot, the idempotency mapping, the quota counters, the lane ring, the
+     * journal and the extension log byte-identical (INV-EX1).</p>
+     *
+     * <p>A winning call moves the deadline strictly forward ({@code extendDeadline} is the only
+     * writer of {@code deadlineAt} outside admission; INV-D1 amended, INV-EX3), admits the row as
+     * {@code attempt + 1} / {@code QUEUED} through the same {@link #reserveAdmissionLocked(String)}
+     * → {@link #admitAttemptLocked} → {@link #enqueueLocked} machinery {@link #redrive} uses (so
+     * exactly one new {@code CONTACT_SUBMIT} journal entry is opened, with no new
+     * {@code OperationType}), increments {@code deadlineExtensions} once and appends exactly one
+     * payload-free {@link ContactDeadlineExtensionRecord} (INV-EX2). A refused admission restores
+     * the exact pre-call {@code FAILED} snapshot, including the original {@code deadlineAt} and the
+     * extension count, and releases the reserved slot exactly once (REQ-04).</p>
+     *
+     * @param submissionId     the submission id
+     * @param attempt          the deadline-failed generation the operator is extending
+     * @param extensionSeconds the validated extension in seconds ({@code 1..3600})
+     * @param reason           the validated operator reason (1..200 printable characters)
+     * @return a snapshot of the re-admitted submission: {@code DISPATCHING} with
+     *         {@code attempt == previousAttempt + 1} and the fresh future {@code deadlineAt}
+     */
+    public ContactSubmissionResponse extendDeadline(String submissionId, int attempt,
+            int extensionSeconds, String reason) {
+        synchronized (registryLock) {
+            MutableSubmission submission = requireSubmissionLocked(submissionId);
+            // Gate 3: only the deadline-failed population of FAILED rows is extendable (REQ-02).
+            if (submission.status != ContactStatus.FAILED) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "may only be extended while FAILED");
+            }
+            // Gate 4: a different FAILED error is a real dispatch failure, not a lapsed bound.
+            if (submission.error == null || !CONTACT_DEADLINE_EXCEEDED.equals(submission.error)) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "has not failed with CONTACT_DEADLINE_EXCEEDED");
+            }
+            // Gate 5: the generation fence - a stale operator view cannot extend attempt+1.
+            if (submission.attempt != attempt) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts, "stale attempt generation");
+            }
+            Instant now = Instant.now(clock);
+            // Gate 6: nothing to extend while the bound is still live (the same at-or-before
+            // predicate as pastDeadline).
+            if (submission.deadlineAt == null || submission.deadlineAt.isAfter(now)) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "has not passed its total-life deadline");
+            }
+            // Gate 7: the bounded per-submission budget; with max-deadline-extensions=0 this
+            // always fires, so the route is disabled rather than silently unlimited.
+            if (submission.deadlineExtensions >= maxDeadlineExtensions) {
+                throw new ContactTransitionConflictException(submission.submissionId, submission.status,
+                        submission.attempt, submission.maxAttempts,
+                        "has exhausted its " + maxDeadlineExtensions + " deadline extensions");
+            }
+            // Gate 8 (REQ-04): a closed process-wide or per-client gate refuses before any
+            // mutation and outside the try below, so the refusal opens and closes no journal entry
+            // (INV-G2).
+            requireDispatchGateOpenLocked(submission.clientKey);
+            int previousAttempt = submission.attempt;
+            int previousMaxAttempts = submission.maxAttempts;
+            Instant previousDeadlineAt = submission.deadlineAt;
+            String previousError = submission.error;
+            Instant previousCompletedAt = submission.completedAt;
+            Instant previousStartedAt = submission.startedAt;
+            Instant previousHeartbeatAt = submission.lastHeartbeatAt;
+            Instant previousLeaseExpiresAt = submission.executionLeaseExpiresAt;
+            Instant previousNextRetryAt = submission.nextRetryAt;
+            int previousDeadlineExtensions = submission.deadlineExtensions;
+            int nextAttempt = previousAttempt + 1;
+            // The extending caller's request id is captured here, under the lock, before the
+            // attempt is handed to the executor.
+            String requestId = RequestContext.get();
+            boolean reserved = false;
+            try {
+                reserveAdmissionLocked(submission.clientKey);
+                reserved = true;
+                // REQ-03: the extended attempt is charged to the row's client until its next
+                // terminal transition.
+                submission.charged = true;
+                // INV-EX3: strictly forward, because the old value is <= now and extensionSeconds
+                // is at least 1 second.
+                submission.deadlineAt = now.plusSeconds(extensionSeconds);
+                submission.maxAttempts = nextAttempt;
+                submission.attempt = nextAttempt;
+                submission.status = ContactStatus.QUEUED;
+                submission.startedAt = null;
+                submission.completedAt = null;
+                submission.error = null;
+                submission.lastHeartbeatAt = null;
+                submission.executionLeaseExpiresAt = null;
+                submission.nextRetryAt = null;
+                submission.attemptRequestIds.put(nextAttempt, requestId);
+                admitAttemptLocked(submission, nextAttempt);
+                enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+                // INV-EX2: budget and record move only after the admission fully succeeded, so a
+                // refusal can never spend budget, append a record or leak a slot.
+                submission.deadlineExtensions = previousDeadlineExtensions + 1;
+                deadlineExtensionLog.addFirst(new ContactDeadlineExtensionRecord(
+                        submission.submissionId, previousAttempt, nextAttempt, previousDeadlineAt,
+                        submission.deadlineAt, submission.deadlineExtensions, reason, now));
+                while (deadlineExtensionLog.size() > DEADLINE_EXTENSION_LOG_CAPACITY) {
+                    deadlineExtensionLog.removeLast();
+                }
+            } catch (RuntimeException e) {
+                if (!reserved) {
+                    // A gate-refused extension mutates no row and no counter (INV-EX1); the
+                    // attempt is still audited and closed once with the code its gate carries.
+                    journalRejectedAdmission(submission, nextAttempt, requestId, e);
+                    throw e;
+                }
+                // REQ-04: close the entry this extension just opened, then restore the exact
+                // pre-call FAILED snapshot - including the original deadlineAt and extension count
+                // - and release only the reserved slot.
+                failQuietly(submission, nextAttempt, admissionErrorCode(e, CONTACT_QUEUE_FULL));
+                submission.status = ContactStatus.FAILED;
+                submission.attempt = previousAttempt;
+                submission.maxAttempts = previousMaxAttempts;
+                submission.deadlineAt = previousDeadlineAt;
+                submission.error = previousError;
+                submission.completedAt = previousCompletedAt;
+                submission.startedAt = previousStartedAt;
+                submission.lastHeartbeatAt = previousHeartbeatAt;
+                submission.executionLeaseExpiresAt = previousLeaseExpiresAt;
+                submission.nextRetryAt = previousNextRetryAt;
+                submission.deadlineExtensions = previousDeadlineExtensions;
+                releaseAdmissionLocked(submission, nextAttempt);
+                throw e;
+            }
+            return snapshot(submission);
+        }
+    }
+
+    /**
+     * Read-only, payload-free listing of the deadline-extension log (REQ-05, this task), newest
+     * first, clamped to {@code [1, MAX_LIST_LIMIT]} exactly like {@link #list} and
+     * {@link #purgeLog}.
+     *
+     * <p>Pure read: the registry, the quota counters, the lane ring, the journal and the extension
+     * log are all untouched, so repeated polling cannot advance a submission or append a record.
+     * The rows carry no name, email, message, message length, idempotency key or client key.</p>
+     *
+     * @param limit an optional limit clamped to {@code [1, MAX_LIST_LIMIT]}; {@code null} falls
+     *              back to {@link #DEFAULT_LIST_LIMIT}
+     * @return the newest extension records with the effective limit and the fixed capacity
+     */
+    public ContactDeadlineExtensionLogResponse deadlineExtensionLog(Integer limit) {
+        int clamped = clampLimit(limit);
+        synchronized (registryLock) {
+            List<ContactDeadlineExtensionRecord> extensions = new ArrayList<>();
+            for (ContactDeadlineExtensionRecord record : deadlineExtensionLog) {
+                if (extensions.size() >= clamped) {
+                    break;
+                }
+                extensions.add(record);
+            }
+            return new ContactDeadlineExtensionLogResponse(List.copyOf(extensions), clamped,
+                    DEADLINE_EXTENSION_LOG_CAPACITY);
         }
     }
 
@@ -2787,11 +3014,14 @@ public class ContactSubmissionService {
         final String fingerprint;
         final Instant createdAt;
         /**
-         * REQ-02: the frozen total-life bound ({@code admittedAt + effectiveSeconds}), {@code null}
-         * when no bound applies. {@code final} is the freeze: {@link #submit} is the only writer and
-         * retry, redrive, heartbeat and both sweeps can only read it (INV-D1).
+         * REQ-02: the total-life bound ({@code admittedAt + effectiveSeconds}), {@code null} when no
+         * bound applies. INV-D1 (amended by UTILTOOLS-241): {@link #submit} sets it at admission and
+         * {@link #extendDeadline} is the only other writer — it rewrites it under
+         * {@link #registryLock} and only strictly forward (the old value is at or before the clock,
+         * the new one is {@code now + extensionSeconds} with {@code extensionSeconds >= 1}). Every
+         * other path (retry, redrive, heartbeat, both sweeps, snapshot) can only read it.
          */
-        final Instant deadlineAt;
+        Instant deadlineAt;
         final long admissionOrder;
         /**
          * {@code final} at first admission (REQ-04); {@link #redrive} is the only other writer
@@ -2802,6 +3032,10 @@ public class ContactSubmissionService {
         /** Bounded operator redrive count (REQ-04): 0 at construction, incremented only when a
          *  redrive is *admitted*, under {@link #registryLock}. */
         int redrives;
+        /** Bounded operator deadline-extension count (REQ-02, this task): 0 at construction,
+         *  incremented only when an extension is *admitted*, under {@link #registryLock}, so a
+         *  refused extension can never spend budget (INV-EX2). */
+        int deadlineExtensions;
         final Map<Integer, String> auditEntryIds = new HashMap<>();
         /**
          * REQ-01 (this task): generation -> the request id captured on the caller thread when
