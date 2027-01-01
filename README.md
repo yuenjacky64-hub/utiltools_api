@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1740%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1751%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -47,7 +47,7 @@ It packs the **3 most useful daily developer utility tools** into clean, predict
 | Tool | Base Path | Core Capabilities |
 | :--- | :--- | :--- |
 | **🕒 DateTime & Timezone** | `/api/v1/utils/datetime` | Epoch seconds/millis ⇄ ISO-8601 conversion, IANA timezone shifts, DST-aware duration shift, duration shift with month-end clamping, duration diff calculation, interval overlap detection, cron next-run planning, custom-pattern parsing, current global time |
-| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58, RFC 1924 Base85 (85-character alphabet, `ceil(5n/4)` output, `'u'`-padded final group rounded to the nearest `256^r` boundary on decode) and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 random batch generation, RFC 4122 UUID v1 / RFC 9562 UUID v6 time-based generation with a random per-service multicast node and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V1|V4|V6|V7|V8`); `hash` `content` and `secretKey` are capped at 8192 characters |
+| **🔐 Crypto & Encoding** | `/api/v1/utils/crypto` | SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1 digests, HMAC keyed signatures, fast non-cryptographic `CRC32` / `CRC32C` / `ADLER32` checksums (hex + unsigned decimal), Base64 & URL-safe Base64 encode/decode, RFC 4648 Base32, Bitcoin-alphabet Base58, RFC 1924 Base85 (85-character alphabet, `ceil(5n/4)` output, `'u'`-padded final group rounded to the nearest `256^r` boundary on decode) and RFC 4648 hexadecimal encode/decode, deterministic URL percent-encode/decode (`COMPONENT`, `PATH`, `FORM` modes), decode-only compact JWT inspection, constant-time HMAC signature verification (`/api/v1/utils/crypto/hmac/verify`), UUID v4 random batch generation, RFC 4122 UUID v1 / RFC 9562 UUID v6 time-based generation with a random per-service multicast node and time-ordered RFC 9562 UUID v7 / UUID v8 generation (`version=V1|V4|V6|V7|V8`), RFC 6238 TOTP and PBKDF2 key derivation, and AES-GCM authenticated encryption/decryption (`/aes/encrypt`, `/aes/decrypt` — `AES/GCM/NoPadding`, server-generated 12-byte IV, 128-bit tag, `AES-128-GCM`/`AES-192-GCM`/`AES-256-GCM` keys, `keyBase64` and `plaintext` redacted in the journal, non-replayable); `hash` `content` and `secretKey` are capped at 8192 characters |
 | **📄 JSON Data Processor** | `/api/v1/utils/json` | JSON formatting/pretty-printing, minification, syntax validation with line/column error diagnostics, JSONPath query evaluation, atomic RFC 6902-style patch with rollback audit, and NDJSON / JSON Lines conversion (array <-> line-delimited records) |
 | **🔤 Text Transformation** | `/api/v1/utils/text` | Deterministic case/format conversion (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`), Unicode normalization (`NFC`, `NFD`, `NFKC`, `NFKD`), code-point accurate text statistics (characters, words, lines, sentences), bounded literal/regex find-and-replace, code-point padding/alignment, HTML entity encode/decode, deterministic word-frequency counting, and bounded Levenshtein similarity comparison (edit distance, normalized `similarity`, identical-input detection) with an optional `tokenizer` scheme (`letter` — the default letter/digit run tokenizer — `digit`, `alphanum`, `whitespace` or a custom `regex` `pattern`) |
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1740 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1751 unit and integration tests)
 
 ---
 
@@ -179,6 +179,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/crypto/jwt/sign` | Sign a JSON-object `payload` into an HS256/HS384/HS512 compact JWT: `payload` is parsed and re-serialised compactly with member order preserved, `secretKey` is the raw UTF-8 HMAC key (never trimmed, never echoed), `algorithm` defaults to `HS256` (case-insensitive `HS256`/`HS384`/`HS512`), `type` defaults to `JWT`; the header is `{"alg":"<alg>","typ":"<type>"}`, both segments are unpadded base64url and `Mac` (`HmacSHA256`/`HmacSHA384`/`HmacSHA512`) runs over the exact ASCII `header.payload` signing input; deterministic (no clock, no randomness) and returns `token`, `algorithm`, `type`, `header`, `payload` and `signatureBytes` (32/48/64), `400 BAD_REQUEST` for a malformed or non-object payload / unsupported algorithm / blank or non-printable type, `400 VALIDATION_ERROR` for blank or oversized fields, journalled as `CRYPTO_JWT_SIGN` with `secretKey` redacted |
 | `POST` | `/api/v1/utils/crypto/hmac/verify` | Verify a presented HMAC signature in constant time (`MessageDigest.isEqual`) and return the JCE `algorithm` (`HmacSHA256`, `HmacSHA3-256`, …) plus a deterministic `valid` flag; `signature` is even-length hex, case-insensitive, `400 BAD_REQUEST` for malformed hex and `400 VALIDATION_ERROR` for blank or oversized fields |
 | `POST` | `/api/v1/utils/crypto/totp` | Generate or verify an RFC 6238 time-based one-time password (`GENERATE` / `VERIFY`); Base32 `secret` is the raw HMAC key, `algorithm` is `SHA1` (default), `SHA256` or `SHA512`, `digits` 6..8 (default 6), `periodSeconds` 1..300 (default 30) and `windowSteps` 0..10 (default 1); `400 BAD_REQUEST` for malformed Base32 or code, `400 VALIDATION_ERROR` for out-of-range fields; `secret` is never echoed and is journalled as `***` on a non-replayable `CRYPTO_TOTP` entry |
+| `POST` | `/api/v1/utils/crypto/aes/encrypt` | Encrypt UTF-8 `plaintext` (at most 8192 bytes, the empty string is valid) with optional UTF-8 `aad` (at most 4096 bytes) using AES-GCM (`AES/GCM/NoPadding`, a fresh 12-byte IV from `SecureRandom` on every call, 128-bit tag); `keyBase64` is standard Base64 decoding to 16, 24 or 32 bytes and reports `AES-128-GCM` / `AES-192-GCM` / `AES-256-GCM` with `keyBits` 128/192/256; returns `ivBase64`, `ciphertextBase64` (ciphertext followed by the 16-byte tag), `algorithm`, `keyBits`, `tagBits` and `aadBytes`; a caller-supplied `ivBase64` is refused (`400 VALIDATION_ERROR` over HTTP, `400 BAD_REQUEST` for a direct service caller) so a nonce is never reused; the key is never echoed and is journalled as `***` alongside a `***` `plaintext` on a non-replayable `CRYPTO_AES_ENCRYPT` entry |
+| `POST` | `/api/v1/utils/crypto/aes/decrypt` | Decrypt `ciphertextBase64` (16..8208 decoded bytes: ciphertext followed by the 16-byte GCM tag) with the same `keyBase64`, the matching 12-byte `ivBase64` and the optional `aad`, returning the strictly decoded UTF-8 `plaintext` plus `algorithm`, `keyBits`, `ivBase64` and `aadBytes`; malformed standard Base64, a key that does not decode to 16/24/32 bytes, an IV that does not decode to 12 bytes, a tampered ciphertext/tag/IV/AAD, a wrong key or decrypted bytes that are not valid UTF-8 answer `400 BAD_REQUEST`, with every authentication failure collapsed into the single message `AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect`; the `CRYPTO_AES_DECRYPT` entry masks `keyBase64` and its result `plaintext` as `***` and is non-replayable (`409 REPLAY_CONFLICT`) |
 | `GET` | `/api/v1/utils/crypto/uuid` | Generate UUIDs: random v4 (default), RFC 4122 v1 / RFC 9562 v6 time-based with a random per-service multicast node, or time-ordered RFC 9562 v7 / v8 (standard `8-4-4-4-12` or compact 32-hex); `version=V1|V4|V6|V7|V8` |
 | `GET` | `/api/v1/utils/crypto/uuid/inspect` | Validate and inspect an existing UUID (`value` = canonical `8-4-4-4-12` or compact 32-hex, case-insensitive, trimmed) returning `canonical`, `compact`, `version`, `variant` (`RFC_4122` / `NCS` / `MICROSOFT` / `FUTURE`) and `unixTimestampMillis` for UUIDv1 and UUIDv6 (60-bit Gregorian 100 ns timestamp converted to unix milliseconds) and for UUIDv7 (48-bit millisecond prefix), while UUIDv8 stays vendor-specific and reports null; read-only — no journal entry |
 | `GET` | `/api/v1/utils/crypto/random` | Generate `length` (1..1024, default `16`) cryptographically secure random bytes from a single `SecureRandom`, encoded as uppercase two-digit `HEX` (default), standard padded `BASE64`, or URL-safe unpadded `BASE64URL` (`encoding` is case-insensitive and a blank value defaults to `HEX`); read-only — no journal entry |
@@ -1760,6 +1762,97 @@ The call is journalled as `CRYPTO_PBKDF2`: the stored request has `password` mas
 result keeps `algorithm`, `iterations` and `keyLengthBytes` with `derivedKeyHex` masked, so the derived key
 (a password verifier) is returned only in the HTTP response and never from the audit read API. Replay
 re-derives the key from the retained request and reports `VERIFIED` without appending a second entry.
+
+#### N. AES-GCM Authenticated Encryption / Decryption
+`POST /api/v1/utils/crypto/aes/encrypt` turns UTF-8 `plaintext` (at most 8192 bytes; the empty string is valid)
+into an authenticated ciphertext. `keyBase64` is a standard-Base64 AES key decoding to exactly 16, 24 or 32 bytes
+and is reported back only as `algorithm` (`AES-128-GCM` / `AES-192-GCM` / `AES-256-GCM`) and `keyBits`
+(128 / 192 / 256); the optional `aad` is UTF-8 of at most 4096 bytes and is authenticated but never encrypted. The
+12-byte IV is drawn fresh from `SecureRandom` on every call and returned as `ivBase64`, so two encryptions of the
+same plaintext always differ in both `ivBase64` and `ciphertextBase64` — a caller-supplied `ivBase64` on encrypt is
+refused (`400 VALIDATION_ERROR` over HTTP, `400 BAD_REQUEST` for a direct service call) rather than allowing nonce
+reuse, which would break GCM outright.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/crypto/aes/encrypt \
+  -H "Content-Type: application/json" \
+  -d '{
+    "plaintext": "attack at dawn",
+    "keyBase64": "MDEyMzQ1Njc4OWFiY2RlZg==",
+    "aad": "order-42"
+  }'
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "AES-GCM encryption completed successfully",
+  "data": {
+    "ivBase64": "UADNfa1EBsvIrk7j",
+    "ciphertextBase64": "u4bNwCT+vsQ3AtSviTM4vA0YCQnzgp2uWnZjXbNe",
+    "algorithm": "AES-128-GCM",
+    "keyBits": 128,
+    "tagBits": 128,
+    "aadBytes": 8
+  },
+  "timestamp": "2026-10-30T16:50:38.954060989Z"
+}
+```
+
+`ciphertextBase64` is the ciphertext followed by the 16-byte authentication tag; `ivBase64` and
+`ciphertextBase64` differ on every call, so the values above are one observed pair, not a fixed vector.
+Feeding the response back into `POST /api/v1/utils/crypto/aes/decrypt` with the same key and AAD returns:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/utils/crypto/aes/decrypt \
+  -H "Content-Type: application/json" \
+  -d '{
+    "ciphertextBase64": "u4bNwCT+vsQ3AtSviTM4vA0YCQnzgp2uWnZjXbNe",
+    "keyBase64": "MDEyMzQ1Njc4OWFiY2RlZg==",
+    "ivBase64": "UADNfa1EBsvIrk7j",
+    "aad": "order-42"
+  }'
+```
+
+```json
+{
+  "success": true,
+  "message": "AES-GCM decryption completed successfully",
+  "data": {
+    "plaintext": "attack at dawn",
+    "algorithm": "AES-128-GCM",
+    "keyBits": 128,
+    "ivBase64": "UADNfa1EBsvIrk7j",
+    "aadBytes": 8
+  },
+  "timestamp": "2026-10-30T16:50:38.954060989Z"
+}
+```
+
+**Status contract.**
+
+- `200` — `AES-GCM encryption completed successfully` / `AES-GCM decryption completed successfully` with the
+  fields above. Neither body ever carries `keyBase64`, and the decrypt body never carries `ivBase64` it was not
+  given.
+- `400 VALIDATION_ERROR` — bean validation runs first and opens no journal entry: a missing or blank `plaintext`,
+  `keyBase64`, `ciphertextBase64` or `ivBase64`, an `ivBase64` supplied on `encrypt`, or a `plaintext` above 8192
+  characters, an `aad` above 4096 characters or a `ciphertextBase64` above 16384 characters.
+- `400 BAD_REQUEST` — service-side checks: malformed standard Base64 (`is not valid standard Base64`), a key not
+  decoding to 16, 24 or 32 bytes (`keyBase64 must decode to 16, 24 or 32 bytes`), an IV not decoding to 12 bytes
+  (`ivBase64 must decode to exactly 12 bytes`), a plaintext above 8192 bytes (`plaintext must be at most 8192
+  bytes`) or an AAD above 4096 bytes on encrypt, a ciphertext payload outside 16..8208 bytes, decrypted bytes that
+  are not valid UTF-8, and every authentication failure — tampered ciphertext, tag, IV or AAD, or a wrong key —
+  which all collapse into the one message `AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is
+  incorrect` so the response never says which input was wrong.
+- `409 REPLAY_CONFLICT` — a `CRYPTO_AES_ENCRYPT` or `CRYPTO_AES_DECRYPT` entry is flagged `replayable=false`
+  (a fresh IV makes encrypt non-deterministic), so `POST /api/v1/utils/audit/entries/{id}/replay` answers `409`
+  `REPLAY_CONFLICT` and appends no second journal entry.
+
+The call is journalled as `CRYPTO_AES_ENCRYPT` / `CRYPTO_AES_DECRYPT`: the stored request shows `keyBase64` as
+`***`, the encrypt request additionally shows `plaintext` as `***`, and the decrypt result keeps `algorithm`,
+`keyBits`, `ivBase64` and `aadBytes` with `plaintext` masked as `***`. Ciphertext, IV and AAD length stay readable
+for auditability, while the key and the plaintext never reach the audit read API or any error body.
 
 ### 3. JSON & Data Processor Utility
 
@@ -5175,7 +5268,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | HTTP Status | Error Code | Trigger Condition |
 | :--- | :--- | :--- |
 | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Missing required fields (`@NotBlank`, `@NotNull`, etc.) |
-| `400 BAD_REQUEST` | `BAD_REQUEST` | Invalid timezone ID, unsupported hash algorithm, unsupported checksum algorithm on `crypto/checksum` (anything outside `CRC32`/`CRC32C`/`ADLER32` from a direct service call), corrupt Base64, Base32/Base58/Base85 text outside its alphabet, Base85 text of an impossible length or Base85 bytes that are not valid UTF-8, malformed or non-UTF-8 percent escape on `crypto/url`, malformed compact JWT (segment count, base64url, UTF-8, JSON shape, `alg`/`typ`) on `crypto/jwt/decode`, and a malformed compact JWT or an `alg` outside `HS256`/`HS384`/`HS512` on `crypto/jwt/verify`, and a malformed or non-object `payload`, an unsupported `algorithm` or a non-printable `type` on `crypto/jwt/sign` |
+| `400 BAD_REQUEST` | `BAD_REQUEST` | Invalid timezone ID, unsupported hash algorithm, unsupported checksum algorithm on `crypto/checksum` (anything outside `CRC32`/`CRC32C`/`ADLER32` from a direct service call), corrupt Base64, Base32/Base58/Base85 text outside its alphabet, Base85 text of an impossible length or Base85 bytes that are not valid UTF-8, malformed or non-UTF-8 percent escape on `crypto/url`, malformed compact JWT (segment count, base64url, UTF-8, JSON shape, `alg`/`typ`) on `crypto/jwt/decode`, and a malformed compact JWT or an `alg` outside `HS256`/`HS384`/`HS512` on `crypto/jwt/verify`, and a malformed or non-object `payload`, an unsupported `algorithm` or a non-printable `type` on `crypto/jwt/sign`, and the AES-GCM failures: malformed standard Base64, a `keyBase64` that does not decode to 16, 24 or 32 bytes, an `ivBase64` that does not decode to 12 bytes, a `ciphertextBase64` payload outside 16..8208 bytes, decrypted bytes that are not valid UTF-8, an oversized `plaintext` (8192 bytes) or `aad` (4096 bytes) or a caller-supplied `ivBase64` on `crypto/aes/encrypt` from a direct service call, and every authentication failure on `crypto/aes/decrypt` (tampered ciphertext, tag, IV or AAD, or a wrong key) reported as the single message `AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect` |
 | `400 BAD_REQUEST` | `BAD_REQUEST` | Malformed HTTP request body |
 | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Unknown or evicted batch job id |
 | `404 NOT_FOUND` | `NOT_FOUND` | Unknown audit journal entry id |
@@ -5258,8 +5351,8 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 
 - **`DateTimeServiceTest`**: Epoch parsing, timezone shifts, duration math, DST-aware shift arithmetic (month-end clamping, spring-forward, fall-back), boundary checks.
 - **`DateTimeControllerTest`**: Full HTTP endpoint testing with MockMvc, including shift validation and error envelopes.
-- **`CryptoServiceTest`**: Standard hashing vectors, HMAC calculations, Base64 encode/decode, Base58 known vector (`"Hello World!"` ⇄ `2NEpo7TZRRrLZSi2U`), leading-zero/NUL preservation, RFC 1924 Base85 known vector (`"Hello"` ⇄ `NM&qnZv`), the `"foo"` ⇄ `W^Zo` partial-final-group vector, RFC 9285 Base45 known vectors (`"Hello!!"` ⇄ `%69 VD92EX0`, `"base-45"` ⇄ `UJCLQE7W581`, `"ietf!"` ⇄ `QED8WEX0`) with their full/partial-group and Unicode round-trips, 1/2/3-byte partial-group and 4-byte round-trips, off-alphabet and non-UTF-8 Base85 rejection and the 8192-character guard, Unicode round-trip, invalid-alphabet and non-UTF-8 rejection, URL percent-encoding across `COMPONENT`/`PATH`/`FORM` (round-trip, mode-specific `+`, malformed escape and undecodable UTF-8 rejection), UUID v4 generation, UUIDv7 fixed-clock vector, UUIDv8 fixed-clock vector and counter-modulo-65536 masking, fixed-clock UUIDv1 and UUIDv6 vectors, `version=V1|V4|V6|V7|V8` parsing, clock-regression monotonicity, UUID inspection with the UUIDv1 (`f81d4fae-7dec-11d0-a765-00a0c91e6bf6` → `854991792216`) and UUIDv6 (`1EC9414C-232A-6B00-B3C8-9F6BDECED846` → `1645557742000`) Gregorian vectors, `floorDiv` flooring for pre-epoch identifiers, and `null` timestamps for every other version including v4 and v8, and 8-thread x 2000 duplicate-free V1/V6 concurrency invariants alongside 8-thread x 10000 duplicate-free V7/V8 concurrency invariants, and deterministic HMAC JWT signing (`jwtSign`) covering the known HS256 `{"sub":"1234567890","name":"John Doe","iat":1516239022}` vector with `secretKey` `your-256-bit-secret`, HS384/HS512 48- and 64-byte signatures with `jwtVerify` round-trips, default `HS256`/`JWT`, byte-identical repeat signing, `jwtVerify`/`jwtDecode` round-trips, tampered-token and wrong-secret `valid=false`, payload member-order preservation and the pinned malformed / non-object / unsupported-algorithm / blank / non-printable / 10000-and-8192-character-bound rejections.
-- **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), the `crypto/jwt/verify` HS256/HS384/HS512 positives, the `valid=false` tampered-signature/tampered-payload/wrong-secret/empty-signature cases, the 400 `BAD_REQUEST` malformed-token and disallowed-algorithm rejections plus the 400 `VALIDATION_ERROR` blank/oversized fields with no journal entry, 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` / `CRYPTO_JWT_VERIFY` / `CRYPTO_BASE85` journal/replay (`VERIFIED`), plus the Base85 route 200 envelope for `ENCODE`/`DECODE`, lowercase action normalisation and the 400 `VALIDATION_ERROR`/`BAD_REQUEST` rejections, the RFC 9285 Base45 route (`%69 VD92EX0` ⇄ `"Hello!!"`) with its blank/oversized/bad-action `VALIDATION_ERROR`, malformed-Base45 and non-UTF-8 `BAD_REQUEST` rejections and `CRYPTO_BASE45` journal/replay (`VERIFIED`), including `version=V1|V4|V6|V7|V8` selection, compact UUIDv6, UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, the 400 unified envelope for an unknown `version`, and `uuid/inspect` with the UUIDv1 and UUIDv6 Gregorian-millisecond vectors plus the `null` timestamp for v4 and v8, and `crypto/jwt/sign` 200 `JWT signed successfully` with a token that verifies and decodes through the HTTP routes and never echoes `secretKey` or the raw signature, the 400 `BAD_REQUEST` malformed / non-object / unsupported-algorithm / non-printable-type envelope, the 400 `VALIDATION_ERROR` blank/oversized fields with no journal entry, and the `CRYPTO_JWT_SIGN` journal entry with `secretKey` masked as `***` that replays to the identical token as `VERIFIED`.
+- **`CryptoServiceTest`**: Standard hashing vectors, HMAC calculations, Base64 encode/decode, Base58 known vector (`"Hello World!"` ⇄ `2NEpo7TZRRrLZSi2U`), leading-zero/NUL preservation, RFC 1924 Base85 known vector (`"Hello"` ⇄ `NM&qnZv`), the `"foo"` ⇄ `W^Zo` partial-final-group vector, RFC 9285 Base45 known vectors (`"Hello!!"` ⇄ `%69 VD92EX0`, `"base-45"` ⇄ `UJCLQE7W581`, `"ietf!"` ⇄ `QED8WEX0`) with their full/partial-group and Unicode round-trips, 1/2/3-byte partial-group and 4-byte round-trips, off-alphabet and non-UTF-8 Base85 rejection and the 8192-character guard, Unicode round-trip, invalid-alphabet and non-UTF-8 rejection, URL percent-encoding across `COMPONENT`/`PATH`/`FORM` (round-trip, mode-specific `+`, malformed escape and undecodable UTF-8 rejection), UUID v4 generation, UUIDv7 fixed-clock vector, UUIDv8 fixed-clock vector and counter-modulo-65536 masking, fixed-clock UUIDv1 and UUIDv6 vectors, `version=V1|V4|V6|V7|V8` parsing, clock-regression monotonicity, UUID inspection with the UUIDv1 (`f81d4fae-7dec-11d0-a765-00a0c91e6bf6` → `854991792216`) and UUIDv6 (`1EC9414C-232A-6B00-B3C8-9F6BDECED846` → `1645557742000`) Gregorian vectors, `floorDiv` flooring for pre-epoch identifiers, and `null` timestamps for every other version including v4 and v8, and 8-thread x 2000 duplicate-free V1/V6 concurrency invariants alongside 8-thread x 10000 duplicate-free V7/V8 concurrency invariants, and deterministic HMAC JWT signing (`jwtSign`) covering the known HS256 `{"sub":"1234567890","name":"John Doe","iat":1516239022}` vector with `secretKey` `your-256-bit-secret`, HS384/HS512 48- and 64-byte signatures with `jwtVerify` round-trips, default `HS256`/`JWT`, byte-identical repeat signing, `jwtVerify`/`jwtDecode` round-trips, tampered-token and wrong-secret `valid=false`, payload member-order preservation and the pinned malformed / non-object / unsupported-algorithm / blank / non-printable / 10000-and-8192-character-bound rejections, and AES-GCM coverage: UTF-8 round-trips through `aesEncrypt` → `aesDecrypt` for the empty string, multibyte text (`"héllo ☃ 𝄞"`) and AAD with every key size 16/24/32 bytes reporting `AES-128-GCM`/`AES-192-GCM`/`AES-256-GCM` with `keyBits` 128/192/256, two encryptions of identical inputs differing in both `ivBase64` and `ciphertextBase64` with every IV decoding to exactly 12 bytes, the externally known AES-128-GCM vector (16 zero key bytes, 12 zero IV bytes, 16 zero plaintext bytes → ciphertext `0388dace60b6a392f328c2b971b2fe78` + tag `ab6e47d42cec13bdf53a67b21257bddf`), the one normalized `AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect` message for tampered ciphertext, tag, IV or AAD and a wrong key, and the rejection of malformed standard Base64, 15- and 33-byte keys, 11- and 16-byte IVs, oversized plaintext/AAD and ciphertext payloads, a caller-supplied IV on encrypt and invalid decrypted UTF-8.
+- **`CryptoControllerTest`**: HTTP validation and crypto response envelope testing, including `crypto/url` encode/decode, decode-only `crypto/jwt/decode` (`algorithm`, `payload`, `signatureBytes`, `verified=false`, no raw token or signature echoed), the `crypto/jwt/verify` HS256/HS384/HS512 positives, the `valid=false` tampered-signature/tampered-payload/wrong-secret/empty-signature cases, the 400 `BAD_REQUEST` malformed-token and disallowed-algorithm rejections plus the 400 `VALIDATION_ERROR` blank/oversized fields with no journal entry, 400 `BAD_REQUEST` vs `VALIDATION_ERROR`, and `CRYPTO_URL` / `CRYPTO_JWT_DECODE` / `CRYPTO_JWT_VERIFY` / `CRYPTO_BASE85` journal/replay (`VERIFIED`), plus the Base85 route 200 envelope for `ENCODE`/`DECODE`, lowercase action normalisation and the 400 `VALIDATION_ERROR`/`BAD_REQUEST` rejections, the RFC 9285 Base45 route (`%69 VD92EX0` ⇄ `"Hello!!"`) with its blank/oversized/bad-action `VALIDATION_ERROR`, malformed-Base45 and non-UTF-8 `BAD_REQUEST` rejections and `CRYPTO_BASE45` journal/replay (`VERIFIED`), including `version=V1|V4|V6|V7|V8` selection, compact UUIDv6, UUIDv7 and UUIDv8, `CRYPTO_UUID` journal/replay for V8, the 400 unified envelope for an unknown `version`, and `uuid/inspect` with the UUIDv1 and UUIDv6 Gregorian-millisecond vectors plus the `null` timestamp for v4 and v8, and `crypto/jwt/sign` 200 `JWT signed successfully` with a token that verifies and decodes through the HTTP routes and never echoes `secretKey` or the raw signature, the 400 `BAD_REQUEST` malformed / non-object / unsupported-algorithm / non-printable-type envelope, the 400 `VALIDATION_ERROR` blank/oversized fields with no journal entry, and the `CRYPTO_JWT_SIGN` journal entry with `secretKey` masked as `***` that replays to the identical token as `VERIFIED`, and both AES-GCM routes: `200` `AES-GCM encryption completed successfully` with `ivBase64`, `ciphertextBase64`, `algorithm`, `keyBits`, `tagBits` and `aadBytes` feeding `aes/decrypt` back to the original plaintext, `400 VALIDATION_ERROR` with no journal entry for a missing/blank field, an over-limit `plaintext`/`aad`/`ciphertextBase64` and a caller-supplied `ivBase64`, `400 BAD_REQUEST` for malformed Base64, wrong decoded key/IV lengths, a wrong key and a tampered ciphertext/tag/IV/AAD, the `***` `keyBase64` and `plaintext` in the `CRYPTO_AES_ENCRYPT`/`CRYPTO_AES_DECRYPT` audit entries with the decrypt result `plaintext` masked, `409 REPLAY_CONFLICT` on replaying either entry, and the assertion that no success or error body ever contains the key.
 - **`JsonServiceTest`**: Formatting, minification, Jackson parsing error positions, JSONPath queries, six-op patch success, rollback to byte-identical original, missing paths, malformed pointers, `-` append, dry runs, input-not-mutated.
 - **`JsonControllerTest`**: JSON endpoints MockMvc test suite, including the 200 patch envelope, the 422 `PATCH_ROLLBACK` audit payload, empty-`operations` validation rejection, and the stale-fallback envelopes: an opt-in request served from the cache with `staleFallback`/`cachedAt`/`cacheAgeMillis` on an `OPEN` breaker, plus the unchanged `503` `CIRCUIT_OPEN` envelope for a miss, a different `jsonPath` and a non-opt-in caller.
 - **`TextServiceTest`**: Every operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`, including code-point reversal of multi-byte emoji/char-4 characters), sentence-case idempotence and `[.!?]`-run boundaries, diacritic slugging over NFD, emoji/surrogate-pair and multiline statistics, blank-text constraint violations, unknown-operation rejection, and `changed`/`length` measured in code points; plus replace coverage: `$n` group expansion, literal metacharacters, `all=false` first-match-only, case-insensitive matching, no-match results, invalid-regex rejection, code-point `length`, every request constraint bound, and the 1000000-character result bound; plus `text/wrap` coverage: greedy wrapping at a code-point width, whitespace-run collapsing to a single space, `breakLongWords=false` keeping an overlong word intact on its own line, `breakLongWords=true` chunking an overlong word at `maxLineLength` while never splitting an astral pair, `longestLineLength`/`lineCount`/`changed`/`length` accounting, and the oversized-result rejection; plus `text/lines` coverage: every operation (`TRIM`, `REMOVE_EMPTY`, `DEDUPE`, `SORT_ASC`, `SORT_DESC`), CRLF/CR input normalisation, trailing-empty-line handling, case-insensitive deduplication and folding-aware stable sorting (both with `caseSensitive=false` and `true`), the `inputLineCount`/`outputLineCount`/`removedEmptyLines`/`removedDuplicates`/`changed`/code-point-`length` accounting, every bean constraint on the request and the oversized-result rejection.

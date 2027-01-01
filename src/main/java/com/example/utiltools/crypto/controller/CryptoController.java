@@ -4,6 +4,10 @@ import com.example.utiltools.audit.service.AuditedOperations;
 import com.example.utiltools.common.ApiResponse;
 import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
+import com.example.utiltools.crypto.dto.AesDecryptRequest;
+import com.example.utiltools.crypto.dto.AesDecryptResponse;
+import com.example.utiltools.crypto.dto.AesEncryptRequest;
+import com.example.utiltools.crypto.dto.AesEncryptResponse;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base85Request;
@@ -57,7 +61,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/v1/utils/crypto")
-@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, UUID generation and UUIDv3/UUIDv5 name-based derivation, and PBKDF2 password-based key derivation")
+@Tag(name = "Crypto & Encoding Utility", description = "Endpoints for cryptographic hashing, HMAC signatures, CRC32/CRC32C/Adler32 checksums, Base58 encoding/decoding, RFC 4648 hexadecimal encoding/decoding, Base32 encoding/decoding, Base64 encoding/decoding, URL percent-encoding/decoding, decode-only JWT inspection, RFC 6238 TOTP generation/verification, UUID generation and UUIDv3/UUIDv5 name-based derivation, PBKDF2 password-based key derivation, and AES-GCM authenticated encryption/decryption")
 public class CryptoController {
 
     private final AuditedOperations auditedOperations;
@@ -312,5 +316,35 @@ public class CryptoController {
             @RequestParam(value = "encoding", required = false, defaultValue = "HEX") String encoding) {
         RandomResponse result = cryptoService.random(length, encoding);
         return ApiResponse.success(result, "Random bytes generated successfully");
+    }
+
+    @PostMapping("/aes/encrypt")
+    @Operation(summary = "Encrypt UTF-8 plaintext with AES-GCM",
+            description = "AES/GCM/NoPadding with a 128-bit authentication tag and a fresh 12-byte IV drawn from "
+                    + "SecureRandom on every call (a caller-supplied ivBase64 is refused). keyBase64 is standard "
+                    + "Base64 decoding to 16, 24 or 32 bytes and selects AES-128-GCM / AES-192-GCM / AES-256-GCM "
+                    + "with keyBits 128 / 192 / 256; plaintext is UTF-8 of at most 8192 bytes (the empty string is "
+                    + "valid) and the optional aad is UTF-8 of at most 4096 bytes. Returns ivBase64, ciphertextBase64 "
+                    + "(ciphertext followed by the 16-byte tag), algorithm, keyBits, tagBits and aadBytes; the key "
+                    + "is never echoed. Journalled as CRYPTO_AES_ENCRYPT with keyBase64 and plaintext redacted, and "
+                    + "non-replayable because every call draws a new IV.")
+    public ApiResponse<AesEncryptResponse> aesEncrypt(@Valid @RequestBody AesEncryptRequest request) {
+        AesEncryptResponse result = auditedOperations.aesEncrypt(request);
+        return ApiResponse.success(result, "AES-GCM encryption completed successfully");
+    }
+
+    @PostMapping("/aes/decrypt")
+    @Operation(summary = "Decrypt AES-GCM ciphertext",
+            description = "Decrypts an AES/GCM/NoPadding payload (128-bit tag): ciphertextBase64 decodes to between "
+                    + "16 and 8208 bytes (ciphertext followed by the 16-byte tag), keyBase64 to 16, 24 or 32 bytes, "
+                    + "ivBase64 to exactly 12 bytes and the optional aad must repeat the exact value used on "
+                    + "encrypt. Returns the strictly decoded UTF-8 plaintext plus algorithm, keyBits, ivBase64 and "
+                    + "aadBytes. Every authentication failure (tampered ciphertext, tag, IV or AAD, wrong key) "
+                    + "collapses to one normalized 400 BAD_REQUEST that names none of them; the key is never echoed. "
+                    + "Journalled as CRYPTO_AES_DECRYPT with the key redacted and the plaintext masked, and "
+                    + "non-replayable.")
+    public ApiResponse<AesDecryptResponse> aesDecrypt(@Valid @RequestBody AesDecryptRequest request) {
+        AesDecryptResponse result = auditedOperations.aesDecrypt(request);
+        return ApiResponse.success(result, "AES-GCM decryption completed successfully");
     }
 }

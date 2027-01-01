@@ -3716,4 +3716,401 @@ class CryptoControllerTest {
         assertThat(java.util.Arrays.stream(OperationType.values())
                 .noneMatch(type -> type.name().contains("RANDOM"))).isTrue();
     }
+
+    // --- POST /api/v1/utils/crypto/aes/encrypt + /aes/decrypt (UTILTOOLS-239) -------------------
+
+    private static final String AES_KEY_BASE64 =
+            Base64.getEncoder().encodeToString("0123456789abcdef".getBytes(StandardCharsets.UTF_8));
+
+    private static final String AES_WRONG_KEY_BASE64 =
+            Base64.getEncoder().encodeToString("fedcba9876543210".getBytes(StandardCharsets.UTF_8));
+
+    private static final String AES_AUTH_FAILURE =
+            "AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect";
+
+    private JsonNode aesEncryptOk(JsonNode request) throws Exception {
+        String body = mockMvc.perform(post("/api/v1/utils/crypto/aes/encrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        return objectMapper.readTree(body).path("data");
+    }
+
+    private static String aesBase64(byte[] bytes) {
+        return Base64.getEncoder().encodeToString(bytes);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/aes/encrypt - should return the 200 envelope and round-trip through aes/decrypt")
+    void aesEncryptShouldReturn200EnvelopeAndDecryptRoundTrip() throws Exception {
+        String plaintext = "attack at dawn \u2603";
+        String aad = "header:v1";
+
+        String encryptBody = mockMvc.perform(post("/api/v1/utils/crypto/aes/encrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"plaintext": "attack at dawn \\u2603", "aad": "header:v1",
+                                 "keyBase64": "%s"}
+                                """.formatted(AES_KEY_BASE64)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("AES-GCM encryption completed successfully"))
+                .andExpect(jsonPath("$.data.algorithm").value("AES-128-GCM"))
+                .andExpect(jsonPath("$.data.keyBits").value(128))
+                .andExpect(jsonPath("$.data.tagBits").value(128))
+                .andExpect(jsonPath("$.data.aadBytes").value(9))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        assertThat(encryptBody).doesNotContain(AES_KEY_BASE64);
+        JsonNode encrypted = objectMapper.readTree(encryptBody).path("data");
+        String ivBase64 = encrypted.path("ivBase64").asText();
+        String ciphertextBase64 = encrypted.path("ciphertextBase64").asText();
+        assertThat(Base64.getDecoder().decode(ivBase64)).hasSize(12);
+        assertThat(Base64.getDecoder().decode(ciphertextBase64))
+                .hasSize(plaintext.getBytes(StandardCharsets.UTF_8).length + 16);
+
+        String decryptBody = mockMvc.perform(post("/api/v1/utils/crypto/aes/decrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"ciphertextBase64": "%s", "keyBase64": "%s", "ivBase64": "%s",
+                                 "aad": "header:v1"}
+                                """.formatted(ciphertextBase64, AES_KEY_BASE64, ivBase64)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("AES-GCM decryption completed successfully"))
+                .andExpect(jsonPath("$.data.plaintext").value(plaintext))
+                .andExpect(jsonPath("$.data.algorithm").value("AES-128-GCM"))
+                .andExpect(jsonPath("$.data.keyBits").value(128))
+                .andExpect(jsonPath("$.data.ivBase64").value(ivBase64))
+                .andExpect(jsonPath("$.data.aadBytes").value(9))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+
+        assertThat(decryptBody).doesNotContain(AES_KEY_BASE64);
+
+        // A second encryption of the identical request must not reuse the IV or the ciphertext.
+        ObjectNode repeat = objectMapper.createObjectNode();
+        repeat.put("plaintext", plaintext);
+        repeat.put("aad", aad);
+        repeat.put("keyBase64", AES_KEY_BASE64);
+        JsonNode second = aesEncryptOk(repeat);
+        assertThat(second.path("ivBase64").asText()).isNotEqualTo(ivBase64);
+        assertThat(second.path("ciphertextBase64").asText()).isNotEqualTo(ciphertextBase64);
+
+        // The empty plaintext is a valid input and round-trips as an empty string.
+        ObjectNode empty = objectMapper.createObjectNode();
+        empty.put("plaintext", "");
+        empty.put("keyBase64", AES_KEY_BASE64);
+        JsonNode emptyEncrypted = aesEncryptOk(empty);
+        mockMvc.perform(post("/api/v1/utils/crypto/aes/decrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"ciphertextBase64": "%s", "keyBase64": "%s", "ivBase64": "%s"}
+                                """.formatted(emptyEncrypted.path("ciphertextBase64").asText(), AES_KEY_BASE64,
+                                emptyEncrypted.path("ivBase64").asText())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.plaintext").value(""))
+                .andExpect(jsonPath("$.data.aadBytes").value(0));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/aes - should answer 400 VALIDATION_ERROR and open no journal entry")
+    void aesShouldRejectValidationErrorsWith400() throws Exception {
+        Set<String> before = journal.list(200, null).stream().map(AuditEntry::id).collect(Collectors.toSet());
+        String overCapPlaintext = "a".repeat(8193);
+        String overCapAad = "b".repeat(4097);
+        String overCapCiphertext = "A".repeat(16385);
+
+        record BadCall(String path, String json, String expectedDetail) {
+        }
+        List<BadCall> calls = List.of(
+                new BadCall("/api/v1/utils/crypto/aes/encrypt",
+                        objectMapper.writeValueAsString(Map.of("keyBase64", AES_KEY_BASE64)),
+                        "plaintext is required"),
+                new BadCall("/api/v1/utils/crypto/aes/encrypt",
+                        objectMapper.writeValueAsString(Map.of("plaintext", "p", "keyBase64", "   ")),
+                        "keyBase64 is required"),
+                new BadCall("/api/v1/utils/crypto/aes/encrypt",
+                        objectMapper.writeValueAsString(
+                                Map.of("plaintext", overCapPlaintext, "keyBase64", AES_KEY_BASE64)),
+                        "plaintext must be at most 8192 characters"),
+                new BadCall("/api/v1/utils/crypto/aes/encrypt",
+                        objectMapper.writeValueAsString(
+                                Map.of("plaintext", "p", "aad", overCapAad, "keyBase64", AES_KEY_BASE64)),
+                        "aad must be at most 4096 characters"),
+                new BadCall("/api/v1/utils/crypto/aes/encrypt",
+                        objectMapper.writeValueAsString(Map.of("plaintext", "p", "keyBase64", AES_KEY_BASE64,
+                                "ivBase64", aesBase64(new byte[12]))),
+                        "ivBase64 must not be supplied on encrypt: the server generates a fresh 12-byte IV for every call"),
+                new BadCall("/api/v1/utils/crypto/aes/decrypt",
+                        objectMapper.writeValueAsString(Map.of("keyBase64", AES_KEY_BASE64,
+                                "ivBase64", aesBase64(new byte[12]))),
+                        "ciphertextBase64 is required"),
+                new BadCall("/api/v1/utils/crypto/aes/decrypt",
+                        objectMapper.writeValueAsString(Map.of("ciphertextBase64", aesBase64(new byte[32]),
+                                "keyBase64", "  ", "ivBase64", aesBase64(new byte[12]))),
+                        "keyBase64 is required"),
+                new BadCall("/api/v1/utils/crypto/aes/decrypt",
+                        objectMapper.writeValueAsString(Map.of("ciphertextBase64", aesBase64(new byte[32]),
+                                "keyBase64", AES_KEY_BASE64, "ivBase64", " ")),
+                        "ivBase64 is required"),
+                new BadCall("/api/v1/utils/crypto/aes/decrypt",
+                        objectMapper.writeValueAsString(Map.of("ciphertextBase64", overCapCiphertext,
+                                "keyBase64", AES_KEY_BASE64, "ivBase64", aesBase64(new byte[12]))),
+                        "ciphertextBase64 must be at most 16384 characters"),
+                new BadCall("/api/v1/utils/crypto/aes/decrypt",
+                        objectMapper.writeValueAsString(Map.of("ciphertextBase64", aesBase64(new byte[32]),
+                                "keyBase64", AES_KEY_BASE64, "ivBase64", aesBase64(new byte[12]),
+                                "aad", overCapAad)),
+                        "aad must be at most 4096 characters"));
+
+        for (BadCall call : calls) {
+            String body = mockMvc.perform(post(call.path())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(call.json()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details").value(org.hamcrest.Matchers.hasItem(call.expectedDetail())))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            assertThat(body).doesNotContain(AES_KEY_BASE64);
+        }
+
+        // Bean validation rejects before the controller, so the journal never opened an entry.
+        assertThat(journal.list(200, null).stream().map(AuditEntry::id).collect(Collectors.toSet()))
+                .isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/aes - should answer 400 BAD_REQUEST for authentication and format failures")
+    void aesShouldRejectAuthenticationAndFormatFailuresWith400() throws Exception {
+        ObjectNode request = objectMapper.createObjectNode();
+        request.put("plaintext", "attack at dawn");
+        request.put("aad", "header:v1");
+        request.put("keyBase64", AES_KEY_BASE64);
+        JsonNode encrypted = aesEncryptOk(request);
+        String ciphertextBase64 = encrypted.path("ciphertextBase64").asText();
+        String ivBase64 = encrypted.path("ivBase64").asText();
+
+        byte[] sealed = Base64.getDecoder().decode(ciphertextBase64);
+        byte[] tamperedCiphertext = sealed.clone();
+        tamperedCiphertext[0] ^= 0x01;
+        byte[] tamperedTag = sealed.clone();
+        tamperedTag[tamperedTag.length - 1] ^= 0x01;
+        byte[] tamperedIv = Base64.getDecoder().decode(ivBase64);
+        tamperedIv[0] ^= 0x01;
+
+        record BadCall(String json, String expectedSubstring) {
+        }
+        List<BadCall> decryptCalls = List.of(
+                new BadCall(aesDecryptJson("not base64!!", AES_KEY_BASE64, ivBase64, "header:v1"),
+                        "ciphertextBase64 is not valid standard Base64"),
+                new BadCall(aesDecryptJson(ciphertextBase64, "not base64!!", ivBase64, "header:v1"),
+                        "keyBase64 is not valid standard Base64"),
+                new BadCall(aesDecryptJson(ciphertextBase64, AES_KEY_BASE64, "not base64!!", "header:v1"),
+                        "ivBase64 is not valid standard Base64"),
+                new BadCall(aesDecryptJson(ciphertextBase64, aesBase64(new byte[15]), ivBase64, "header:v1"),
+                        "keyBase64 must decode to 16, 24 or 32 bytes"),
+                new BadCall(aesDecryptJson(ciphertextBase64, AES_KEY_BASE64, aesBase64(new byte[11]), "header:v1"),
+                        "ivBase64 must decode to exactly 12 bytes"),
+                new BadCall(aesDecryptJson(ciphertextBase64, AES_KEY_BASE64, aesBase64(new byte[16]), "header:v1"),
+                        "ivBase64 must decode to exactly 12 bytes"),
+                new BadCall(aesDecryptJson(aesBase64(tamperedCiphertext), AES_KEY_BASE64, ivBase64, "header:v1"),
+                        AES_AUTH_FAILURE),
+                new BadCall(aesDecryptJson(aesBase64(tamperedTag), AES_KEY_BASE64, ivBase64, "header:v1"),
+                        AES_AUTH_FAILURE),
+                new BadCall(aesDecryptJson(ciphertextBase64, AES_KEY_BASE64, aesBase64(tamperedIv), "header:v1"),
+                        AES_AUTH_FAILURE),
+                new BadCall(aesDecryptJson(ciphertextBase64, AES_KEY_BASE64, ivBase64, "header:v2"),
+                        AES_AUTH_FAILURE),
+                new BadCall(aesDecryptJson(ciphertextBase64, AES_WRONG_KEY_BASE64, ivBase64, "header:v1"),
+                        AES_AUTH_FAILURE));
+
+        for (BadCall call : decryptCalls) {
+            String body = mockMvc.perform(post("/api/v1/utils/crypto/aes/decrypt")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(call.json()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                    .andExpect(jsonPath("$.message").value(containsString(call.expectedSubstring())))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            assertThat(body).doesNotContain(AES_KEY_BASE64);
+            assertThat(body).doesNotContain(AES_WRONG_KEY_BASE64);
+            assertThat(body).doesNotContain("attack at dawn");
+        }
+
+        // The encrypt route reaches its byte-length guards for multi-byte text under the character caps.
+        String overBytePlaintext = "\u2603".repeat(2731);
+        String overByteAad = "\ud834\udd1e".repeat(1366);
+        record EncryptBadCall(String json, String expectedSubstring) {
+        }
+        List<EncryptBadCall> encryptCalls = List.of(
+                new EncryptBadCall(objectMapper.writeValueAsString(
+                        Map.of("plaintext", overBytePlaintext, "keyBase64", AES_KEY_BASE64)),
+                        "plaintext must be at most 8192 bytes"),
+                new EncryptBadCall(objectMapper.writeValueAsString(
+                        Map.of("plaintext", "p", "aad", overByteAad, "keyBase64", AES_KEY_BASE64)),
+                        "aad must be at most 4096 bytes"));
+
+        for (EncryptBadCall call : encryptCalls) {
+            String body = mockMvc.perform(post("/api/v1/utils/crypto/aes/encrypt")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(call.json()))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                    .andExpect(jsonPath("$.message").value(containsString(call.expectedSubstring())))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            assertThat(body).doesNotContain(AES_KEY_BASE64);
+        }
+    }
+
+    private String aesDecryptJson(String ciphertextBase64, String keyBase64, String ivBase64, String aad) {
+        ObjectNode node = objectMapper.createObjectNode();
+        node.put("ciphertextBase64", ciphertextBase64);
+        node.put("keyBase64", keyBase64);
+        node.put("ivBase64", ivBase64);
+        if (aad != null) {
+            node.put("aad", aad);
+        }
+        return node.toString();
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/aes - should journal redacted, non-replayable entries")
+    void aesShouldJournalRedactedEntries() throws Exception {
+        assertThat(OperationType.CRYPTO_AES_ENCRYPT.isDeterministic()).isFalse();
+        assertThat(OperationType.CRYPTO_AES_DECRYPT.isDeterministic()).isFalse();
+        Set<String> before = journal.list(200, null).stream().map(AuditEntry::id).collect(Collectors.toSet());
+
+        ObjectNode request = objectMapper.createObjectNode();
+        request.put("plaintext", "attack at dawn");
+        request.put("aad", "header:v1");
+        request.put("keyBase64", AES_KEY_BASE64);
+        JsonNode encrypted = aesEncryptOk(request);
+
+        mockMvc.perform(post("/api/v1/utils/crypto/aes/decrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(aesDecryptJson(encrypted.path("ciphertextBase64").asText(), AES_KEY_BASE64,
+                                encrypted.path("ivBase64").asText(), "header:v1")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.plaintext").value("attack at dawn"));
+
+        List<AuditEntry> encryptEntries = journal.list(200, null).stream()
+                .filter(e -> !before.contains(e.id()))
+                .filter(e -> e.operation() == OperationType.CRYPTO_AES_ENCRYPT)
+                .toList();
+        List<AuditEntry> decryptEntries = journal.list(200, null).stream()
+                .filter(e -> !before.contains(e.id()))
+                .filter(e -> e.operation() == OperationType.CRYPTO_AES_DECRYPT)
+                .toList();
+        assertThat(encryptEntries).hasSize(1);
+        assertThat(decryptEntries).hasSize(1);
+
+        AuditEntry encryptEntry = encryptEntries.get(0);
+        assertThat(encryptEntry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(encryptEntry.request().path("keyBase64").asText()).isEqualTo("***");
+        assertThat(encryptEntry.request().path("plaintext").asText()).isEqualTo("***");
+        assertThat(encryptEntry.request().path("aad").asText()).isEqualTo("header:v1");
+        assertThat(encryptEntry.result().path("ciphertextBase64").asText())
+                .isEqualTo(encrypted.path("ciphertextBase64").asText());
+        assertThat(encryptEntry.result().path("ivBase64").asText()).isEqualTo(encrypted.path("ivBase64").asText());
+        assertThat(encryptEntry.result().path("algorithm").asText()).isEqualTo("AES-128-GCM");
+        assertThat(encryptEntry.result().path("keyBits").asInt()).isEqualTo(128);
+        assertThat(encryptEntry.result().path("aadBytes").asInt()).isEqualTo(9);
+
+        AuditEntry decryptEntry = decryptEntries.get(0);
+        assertThat(decryptEntry.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(decryptEntry.request().path("keyBase64").asText()).isEqualTo("***");
+        assertThat(decryptEntry.request().path("ciphertextBase64").asText())
+                .isEqualTo(encrypted.path("ciphertextBase64").asText());
+        assertThat(decryptEntry.request().path("ivBase64").asText()).isEqualTo(encrypted.path("ivBase64").asText());
+        // the decrypted plaintext is masked in the journal projection, never stored or served
+        assertThat(decryptEntry.result().path("plaintext").asText()).isEqualTo("***");
+        assertThat(decryptEntry.result().path("algorithm").asText()).isEqualTo("AES-128-GCM");
+        assertThat(decryptEntry.result().path("keyBits").asInt()).isEqualTo(128);
+        assertThat(decryptEntry.result().path("ivBase64").asText()).isEqualTo(encrypted.path("ivBase64").asText());
+        assertThat(decryptEntry.result().path("aadBytes").asInt()).isEqualTo(9);
+
+        // The audit read API must not republish the key or any plaintext.
+        String listing = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(listing).contains("CRYPTO_AES_ENCRYPT");
+        assertThat(listing).contains("CRYPTO_AES_DECRYPT");
+        assertThat(listing).contains("\"keyBase64\":\"***\"");
+        assertThat(listing).contains("\"plaintext\":\"***\"");
+        assertThat(listing).doesNotContain(AES_KEY_BASE64);
+        assertThat(listing).doesNotContain("attack at dawn");
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/audit/entries/{id}/replay - should refuse AES entries with 409 REPLAY_CONFLICT")
+    void aesShouldRefuseReplayWith409() throws Exception {
+        ObjectNode request = objectMapper.createObjectNode();
+        request.put("plaintext", "attack at dawn");
+        request.put("keyBase64", AES_KEY_BASE64);
+
+        String encryptBody = mockMvc.perform(post("/api/v1/utils/crypto/aes/encrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message").value("AES-GCM encryption completed successfully"))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(encryptBody).doesNotContain(AES_KEY_BASE64);
+        JsonNode encrypted = objectMapper.readTree(encryptBody).path("data");
+
+        String decryptBody = mockMvc.perform(post("/api/v1/utils/crypto/aes/decrypt")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(aesDecryptJson(encrypted.path("ciphertextBase64").asText(), AES_KEY_BASE64,
+                                encrypted.path("ivBase64").asText(), null)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.message").value("AES-GCM decryption completed successfully"))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertThat(decryptBody).doesNotContain(AES_KEY_BASE64);
+
+        List<AuditEntry> encryptEntries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_AES_ENCRYPT)
+                .toList();
+        List<AuditEntry> decryptEntries = journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_AES_DECRYPT)
+                .toList();
+        assertThat(encryptEntries).isNotEmpty();
+        assertThat(decryptEntries).isNotEmpty();
+        int before = journal.list(200, null).size();
+
+        for (AuditEntry entry : List.of(encryptEntries.get(0), decryptEntries.get(0))) {
+            String body = mockMvc.perform(post("/api/v1/utils/audit/entries/" + entry.id() + "/replay"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"))
+                    .andExpect(jsonPath("$.message").value(containsString("non-deterministic")))
+                    .andReturn()
+                    .getResponse()
+                    .getContentAsString();
+            assertThat(body).doesNotContain(AES_KEY_BASE64);
+            assertThat(body).doesNotContain("attack at dawn");
+        }
+
+        // A refused replay appends no second journal entry.
+        assertThat(journal.list(200, null)).hasSize(before);
+    }
 }

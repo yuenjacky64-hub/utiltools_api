@@ -2,6 +2,10 @@ package com.example.utiltools.crypto;
 
 import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
+import com.example.utiltools.crypto.dto.AesDecryptRequest;
+import com.example.utiltools.crypto.dto.AesDecryptResponse;
+import com.example.utiltools.crypto.dto.AesEncryptRequest;
+import com.example.utiltools.crypto.dto.AesEncryptResponse;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base45Request;
@@ -48,7 +52,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import javax.crypto.Mac;
+import javax.crypto.Cipher;
 import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
@@ -61,7 +67,9 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -3688,5 +3696,305 @@ class CryptoServiceTest {
             assertThat(cryptoService.base45(new Base45Request("DECODE", encoded)).result())
                     .isEqualTo("determinism \u2603");
         }
+    }
+
+    // --- AES-GCM authenticated encryption (UTILTOOLS-239) --------------------------------------
+
+    /** The single normalized authentication-failure message (REQ-04: no oracle). */
+    private static final String AES_AUTH_FAILURE =
+            "AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect";
+
+    /** The published AES-128-GCM vector: 16 zero key bytes, 12 zero IV bytes, 16 zero plaintext bytes. */
+    private static final String AES_VECTOR_SEALED_HEX =
+            "0388dace60b6a392f328c2b971b2fe78" + "ab6e47d42cec13bdf53a67b21257bddf";
+
+    private static final String AES_KEY16 = "0123456789abcdef";
+    private static final String AES_KEY24 = "0123456789abcdef01234567";
+    private static final String AES_KEY32 = "0123456789abcdef0123456789abcdef";
+
+    private static String standardBase64(byte[] bytes) {
+        return Base64.getEncoder().encodeToString(bytes);
+    }
+
+    private static String standardBase64(String utf8) {
+        return standardBase64(utf8.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    @DisplayName("aes - should round-trip UTF-8 plaintext and AAD across 16, 24 and 32 byte keys")
+    void aesGcmShouldRoundTripUtf8AcrossKeySizes() {
+        record KeyCase(String keyBase64, String algorithm, int keyBits) {
+        }
+        List<KeyCase> keys = List.of(
+                new KeyCase(standardBase64(AES_KEY16), "AES-128-GCM", 128),
+                new KeyCase(standardBase64(AES_KEY24), "AES-192-GCM", 192),
+                new KeyCase(standardBase64(AES_KEY32), "AES-256-GCM", 256));
+        List<String> plaintexts = List.of("", "attack at dawn", "h\u00e9llo \u2603 \ud834\udd1e",
+                "line1\nline2\t\u0000end");
+        List<String> aads = List.of("", "header:v1", "aad \u2603 multi-byte");
+
+        for (KeyCase key : keys) {
+            for (String plaintext : plaintexts) {
+                for (String aad : aads) {
+                    AesEncryptResponse encrypted = cryptoService.aesEncrypt(
+                            new AesEncryptRequest(plaintext, aad.isEmpty() ? null : aad, key.keyBase64(), null));
+
+                    assertThat(encrypted.algorithm()).isEqualTo(key.algorithm());
+                    assertThat(encrypted.keyBits()).isEqualTo(key.keyBits());
+                    assertThat(encrypted.tagBits()).isEqualTo(128);
+                    assertThat(encrypted.aadBytes()).isEqualTo(aad.getBytes(StandardCharsets.UTF_8).length);
+                    byte[] iv = Base64.getDecoder().decode(encrypted.ivBase64());
+                    assertThat(iv).hasSize(12);
+                    // the sealed payload is the ciphertext followed by the 16-byte tag
+                    byte[] sealed = Base64.getDecoder().decode(encrypted.ciphertextBase64());
+                    assertThat(sealed).hasSize(plaintext.getBytes(StandardCharsets.UTF_8).length + 16);
+                    // the key never leaves the service
+                    assertThat(encrypted.toString()).doesNotContain(key.keyBase64());
+
+                    AesDecryptResponse decrypted = cryptoService.aesDecrypt(new AesDecryptRequest(
+                            encrypted.ciphertextBase64(), key.keyBase64(), encrypted.ivBase64(),
+                            aad.isEmpty() ? null : aad));
+
+                    assertThat(decrypted.plaintext()).isEqualTo(plaintext);
+                    assertThat(decrypted.algorithm()).isEqualTo(key.algorithm());
+                    assertThat(decrypted.keyBits()).isEqualTo(key.keyBits());
+                    assertThat(decrypted.ivBase64()).isEqualTo(encrypted.ivBase64());
+                    assertThat(decrypted.aadBytes()).isEqualTo(aad.getBytes(StandardCharsets.UTF_8).length);
+                    assertThat(decrypted.toString()).doesNotContain(key.keyBase64());
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("aes - should draw a fresh 12-byte IV and a different ciphertext on every encryption")
+    void aesGcmShouldUseFreshIvPerEncryption() {
+        String keyBase64 = standardBase64(AES_KEY16);
+
+        AesEncryptResponse first = cryptoService.aesEncrypt(
+                new AesEncryptRequest("same message", "same aad", keyBase64, null));
+        AesEncryptResponse second = cryptoService.aesEncrypt(
+                new AesEncryptRequest("same message", "same aad", keyBase64, null));
+
+        assertThat(first.ivBase64()).isNotEqualTo(second.ivBase64());
+        assertThat(first.ciphertextBase64()).isNotEqualTo(second.ciphertextBase64());
+        assertThat(Base64.getDecoder().decode(first.ivBase64())).hasSize(12);
+        assertThat(Base64.getDecoder().decode(second.ivBase64())).hasSize(12);
+        // both ciphertexts still decrypt under their own IV: the freshness did not break the round-trip
+        assertThat(cryptoService.aesDecrypt(new AesDecryptRequest(
+                first.ciphertextBase64(), keyBase64, first.ivBase64(), "same aad")).plaintext())
+                .isEqualTo("same message");
+        assertThat(cryptoService.aesDecrypt(new AesDecryptRequest(
+                second.ciphertextBase64(), keyBase64, second.ivBase64(), "same aad")).plaintext())
+                .isEqualTo("same message");
+
+        Set<String> ivs = new LinkedHashSet<>();
+        for (int i = 0; i < 16; i++) {
+            ivs.add(cryptoService.aesEncrypt(new AesEncryptRequest("nonce", null, keyBase64, null)).ivBase64());
+        }
+        assertThat(ivs).hasSize(16);
+    }
+
+    @Test
+    @DisplayName("aes - should decrypt the published AES-128-GCM all-zero vector")
+    void aesGcmShouldDecryptKnownExternalVector() {
+        byte[] sealed = HexFormat.of().parseHex(AES_VECTOR_SEALED_HEX);
+        String keyBase64 = standardBase64(new byte[16]);
+        String ivBase64 = standardBase64(new byte[12]);
+
+        AesDecryptResponse decrypted = cryptoService.aesDecrypt(
+                new AesDecryptRequest(standardBase64(sealed), keyBase64, ivBase64, null));
+
+        assertThat(decrypted.plaintext()).isEqualTo("\u0000".repeat(16));
+        assertThat(decrypted.algorithm()).isEqualTo("AES-128-GCM");
+        assertThat(decrypted.keyBits()).isEqualTo(128);
+        assertThat(decrypted.ivBase64()).isEqualTo(ivBase64);
+        assertThat(decrypted.aadBytes()).isZero();
+
+        // The same 16-byte plaintext must re-encrypt to a payload that carries the published tag shape:
+        // 16 ciphertext bytes plus a 16-byte tag, and it must decrypt back to the all-zero plaintext.
+        AesEncryptResponse encrypted = cryptoService.aesEncrypt(
+                new AesEncryptRequest("\u0000".repeat(16), null, keyBase64, null));
+        assertThat(Base64.getDecoder().decode(encrypted.ciphertextBase64())).hasSize(32);
+        assertThat(cryptoService.aesDecrypt(new AesDecryptRequest(
+                encrypted.ciphertextBase64(), keyBase64, encrypted.ivBase64(), null)).plaintext())
+                .isEqualTo("\u0000".repeat(16));
+
+        // Dropping the last tag byte leaves a payload the vector's key must still reject.
+        assertThatThrownBy(() -> cryptoService.aesDecrypt(new AesDecryptRequest(
+                standardBase64(Arrays.copyOf(sealed, 31)), keyBase64, ivBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(AES_AUTH_FAILURE);
+        // A 15-byte payload is below the 16-byte tag floor and is refused before any cipher work.
+        assertThatThrownBy(() -> cryptoService.aesDecrypt(new AesDecryptRequest(
+                standardBase64(Arrays.copyOf(sealed, 15)), keyBase64, ivBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("ciphertextBase64 must decode to between 16 and 8208 bytes");
+    }
+
+    @Test
+    @DisplayName("aes - should reject tampered ciphertext, tag, IV, AAD and a wrong key with one message")
+    void aesGcmShouldRejectTamperedCiphertextTagIvAadAndWrongKey() {
+        String keyBase64 = standardBase64(AES_KEY16);
+        String wrongKeyBase64 = standardBase64("fedcba9876543210");
+        String plaintext = "attack at dawn";
+        String aad = "context-A";
+
+        AesEncryptResponse encrypted = cryptoService.aesEncrypt(
+                new AesEncryptRequest(plaintext, aad, keyBase64, null));
+        byte[] sealed = Base64.getDecoder().decode(encrypted.ciphertextBase64());
+        byte[] iv = Base64.getDecoder().decode(encrypted.ivBase64());
+
+        byte[] tamperedCiphertext = sealed.clone();
+        tamperedCiphertext[0] ^= 0x01;
+        byte[] tamperedTag = sealed.clone();
+        tamperedTag[tamperedTag.length - 1] ^= 0x01;
+        byte[] tamperedIv = iv.clone();
+        tamperedIv[0] ^= 0x01;
+
+        List<AesDecryptRequest> attempts = List.of(
+                new AesDecryptRequest(standardBase64(tamperedCiphertext), keyBase64, encrypted.ivBase64(), aad),
+                new AesDecryptRequest(standardBase64(tamperedTag), keyBase64, encrypted.ivBase64(), aad),
+                new AesDecryptRequest(encrypted.ciphertextBase64(), keyBase64, standardBase64(tamperedIv), aad),
+                new AesDecryptRequest(encrypted.ciphertextBase64(), keyBase64, encrypted.ivBase64(), "context-B"),
+                new AesDecryptRequest(encrypted.ciphertextBase64(), keyBase64, encrypted.ivBase64(), null),
+                new AesDecryptRequest(encrypted.ciphertextBase64(), wrongKeyBase64, encrypted.ivBase64(), aad));
+
+        for (AesDecryptRequest attempt : attempts) {
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(attempt))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(AES_AUTH_FAILURE)
+                    .hasMessageNotContaining(keyBase64)
+                    .hasMessageNotContaining(wrongKeyBase64)
+                    .hasMessageNotContaining(plaintext)
+                    .hasMessageNotContaining(encrypted.ciphertextBase64());
+        }
+    }
+
+    @Test
+    @DisplayName("aes - should reject malformed Base64 and wrong key, IV and ciphertext lengths")
+    void aesGcmShouldRejectMalformedBase64WrongKeyAndIvLengths() {
+        String keyBase64 = standardBase64(AES_KEY16);
+        AesEncryptResponse encrypted = cryptoService.aesEncrypt(
+                new AesEncryptRequest("payload", null, keyBase64, null));
+        String ciphertextBase64 = encrypted.ciphertextBase64();
+        String ivBase64 = encrypted.ivBase64();
+
+        // Malformed standard Base64 names the offending field and nothing else — the URL-safe alphabet and
+        // any non-alphabet character are refused by the strict RFC 4648 decoder.
+        for (String malformed : List.of("not base64!!", "abcd-_12", "%%%%")) {
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(
+                    new AesDecryptRequest(malformed, keyBase64, ivBase64, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("ciphertextBase64 is not valid standard Base64");
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(
+                    new AesDecryptRequest(ciphertextBase64, malformed, ivBase64, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("keyBase64 is not valid standard Base64");
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(
+                    new AesDecryptRequest(ciphertextBase64, keyBase64, malformed, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("ivBase64 is not valid standard Base64");
+        }
+
+        // Key sizes below, between and above the three AES key sizes.
+        for (int bytes : new int[] {1, 15, 17, 20, 33}) {
+            String badKey = standardBase64(new byte[bytes]);
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(
+                    new AesDecryptRequest(ciphertextBase64, badKey, ivBase64, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("keyBase64 must decode to 16, 24 or 32 bytes");
+        }
+
+        // IV sizes around the mandatory 12 bytes.
+        for (int bytes : new int[] {1, 11, 13, 16}) {
+            String badIv = standardBase64(new byte[bytes]);
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(
+                    new AesDecryptRequest(ciphertextBase64, keyBase64, badIv, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("ivBase64 must decode to exactly 12 bytes");
+        }
+
+        // Ciphertext payload sizes around the 16..8208-byte window (tag included).
+        for (int bytes : new int[] {1, 15, 8209}) {
+            String badCiphertext = standardBase64(new byte[bytes]);
+            assertThatThrownBy(() -> cryptoService.aesDecrypt(
+                    new AesDecryptRequest(badCiphertext, keyBase64, ivBase64, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("ciphertextBase64 must decode to between 16 and 8208 bytes");
+        }
+
+        // Blank / null fields are refused by the service guard as well as by bean validation.
+        assertThatThrownBy(() -> cryptoService.aesDecrypt(new AesDecryptRequest("  ", keyBase64, ivBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("ciphertextBase64 is required");
+        assertThatThrownBy(() -> cryptoService.aesDecrypt(new AesDecryptRequest(ciphertextBase64, null, ivBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("keyBase64 is required");
+        assertThatThrownBy(() -> cryptoService.aesDecrypt(new AesDecryptRequest(ciphertextBase64, keyBase64, "", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("ivBase64 is required");
+    }
+
+    @Test
+    @DisplayName("aes - should reject a caller-supplied IV, oversized plaintext/AAD and invalid decrypted UTF-8")
+    void aesGcmShouldRejectSuppliedIvOversizedInputsAndInvalidUtf8() throws Exception {
+        String keyBase64 = standardBase64(AES_KEY16);
+        String ivBase64 = standardBase64(new byte[12]);
+
+        // REQ-02: nonce reuse is refused at the service guard, not just by bean validation.
+        assertThatThrownBy(() -> cryptoService.aesEncrypt(
+                new AesEncryptRequest("payload", null, keyBase64, ivBase64)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("ivBase64 must not be supplied on encrypt: the server generates a fresh 12-byte IV for every call");
+        assertThatThrownBy(() -> cryptoService.aesEncrypt(
+                new AesEncryptRequest("payload", "aad", keyBase64, "")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("ivBase64 must not be supplied on encrypt: the server generates a fresh 12-byte IV for every call");
+
+        // The documented ceilings are inclusive: 8192 plaintext bytes and 4096 AAD bytes round-trip.
+        String atCapPlaintext = "a".repeat(8192);
+        String atCapAad = "b".repeat(4096);
+        AesEncryptResponse capped = cryptoService.aesEncrypt(
+                new AesEncryptRequest(atCapPlaintext, atCapAad, keyBase64, null));
+        assertThat(capped.aadBytes()).isEqualTo(4096);
+        assertThat(Base64.getDecoder().decode(capped.ciphertextBase64())).hasSize(8192 + 16);
+        assertThat(cryptoService.aesDecrypt(new AesDecryptRequest(
+                capped.ciphertextBase64(), keyBase64, capped.ivBase64(), atCapAad)).plaintext())
+                .isEqualTo(atCapPlaintext);
+
+        // One byte over each ceiling is refused.
+        assertThatThrownBy(() -> cryptoService.aesEncrypt(
+                new AesEncryptRequest("a".repeat(8193), null, keyBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("plaintext must be at most 8192 bytes");
+        assertThatThrownBy(() -> cryptoService.aesEncrypt(
+                new AesEncryptRequest("a", "b".repeat(4097), keyBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("aad must be at most 4096 bytes");
+        // 2731 three-byte code points is 8193 UTF-8 bytes inside a 2731-character string.
+        assertThatThrownBy(() -> cryptoService.aesEncrypt(
+                new AesEncryptRequest("\u2603".repeat(2731), null, keyBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("plaintext must be at most 8192 bytes");
+        // 1366 four-byte code points is 4097 AAD bytes but 1366 characters.
+        assertThatThrownBy(() -> cryptoService.aesEncrypt(
+                new AesEncryptRequest("a", "\ud834\udd1e".repeat(1366), keyBase64, null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("aad must be at most 4096 bytes");
+
+        // Invalid decrypted UTF-8: 0xC3 0x28 authenticates under the key but is not well-formed UTF-8.
+        byte[] invalidUtf8 = {(byte) 0xC3, 0x28};
+        byte[] iv = new byte[12];
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE,
+                new SecretKeySpec(AES_KEY16.getBytes(StandardCharsets.UTF_8), "AES"),
+                new GCMParameterSpec(128, iv));
+        String sealedInvalidUtf8 = standardBase64(cipher.doFinal(invalidUtf8));
+
+        assertThatThrownBy(() -> cryptoService.aesDecrypt(new AesDecryptRequest(
+                sealedInvalidUtf8, keyBase64, standardBase64(iv), null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("decrypted plaintext is not valid UTF-8");
     }
 }

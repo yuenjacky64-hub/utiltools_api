@@ -58,7 +58,7 @@ import java.util.UUID;
 public class AuditJournalService {
 
     private static final Set<String> SENSITIVE_FIELDS =
-            Set.of("secretkey", "secret", "password", "token", "authorization");
+            Set.of("secretkey", "secret", "password", "token", "authorization", "keybase64", "plaintext");
 
     private static final String REDACTED = "***";
 

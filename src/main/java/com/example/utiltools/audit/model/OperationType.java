@@ -42,6 +42,13 @@ public enum OperationType {
     // A TOTP step is wall-clock dependent (the default timestamp comes from the service clock), so a
     // journalled entry can never be replayed as if it were the same live evaluation.
     CRYPTO_TOTP(false),
+    // AES-GCM encryption draws a fresh 12-byte IV from SecureRandom on every call, so a journalled entry
+    // can never replay as if it were the same live evaluation (a replayed encrypt would also mint a
+    // second ciphertext the stored entry does not know about).
+    CRYPTO_AES_ENCRYPT(false),
+    // AES-GCM decryption is journalled for auditability only: replaying it would republish plaintext into
+    // the audit trail, so it is non-replayable.
+    CRYPTO_AES_DECRYPT(false),
     JSON_FORMAT(true),
     JSON_VALIDATE(true),
     JSON_QUERY(true),
