@@ -1,5 +1,6 @@
 package com.example.utiltools.common;
 
+import com.example.utiltools.bulkhead.BulkheadDrainConflictException;
 import com.example.utiltools.bulkhead.BulkheadQuarantineConflictException;
 import com.example.utiltools.bulkhead.BulkheadQuarantineNotFoundException;
 import com.example.utiltools.contact.ContactDispatchGateConflictException;
@@ -357,6 +358,19 @@ public class GlobalExceptionHandler {
         details.put("expectedConsecutiveFailures", ex.expectedConsecutiveFailures());
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
                 "BULKHEAD_QUARANTINE_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(BulkheadDrainConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleBulkheadDrainConflict(
+            BulkheadDrainConflictException ex) {
+        // Bounded scalars only: the refusal kind and the close instant of the still-active gate.
+        // The live drainId is deliberately never echoed, so a refused suspend cannot leak a token.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("kind", ex.kind() != null ? ex.kind().name() : null);
+        details.put("drainedAt", ex.drainedAt() != null ? ex.drainedAt().toString() : null);
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
+                BulkheadDrainConflictException.ERROR_CODE, details);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 

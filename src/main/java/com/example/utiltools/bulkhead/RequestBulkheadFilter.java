@@ -45,6 +45,7 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
 
     private static final String HEADER_RETRY_AFTER = "Retry-After";
     private static final int STATUS_TOO_MANY_REQUESTS = 429;
+    private static final int STATUS_SERVICE_UNAVAILABLE = 503;
 
     /** The read-only status endpoint is exempt: saturation must stay observable while full. */
     static final String STATUS_PATH = "/api/v1/utils/bulkhead/status";
@@ -54,6 +55,14 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
      * quarantines while the bulkhead is saturated or while their own client is quarantined.
      */
     static final String QUARANTINE_PATH = "/api/v1/utils/bulkhead/quarantine";
+
+    /**
+     * The drain control plane is exempt: an operator must stay able to read the gate, suspend it and
+     * resume it while the gate is closed (otherwise a drain would lock the operator out of their own
+     * resume). These routes stay rate limited, because {@code RateLimitFilter} is ordered ahead of
+     * this filter and its exempt list is untouched.
+     */
+    static final String DRAIN_PATH = "/api/v1/utils/bulkhead/drain";
 
     private final RequestBulkhead bulkhead;
     private final BulkheadProperties properties;
@@ -78,7 +87,9 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
                 || path.equals(STATUS_PATH)
                 || path.startsWith(STATUS_PATH + "/")
                 || path.equals(QUARANTINE_PATH)
-                || path.startsWith(QUARANTINE_PATH + "/");
+                || path.startsWith(QUARANTINE_PATH + "/")
+                || path.equals(DRAIN_PATH)
+                || path.startsWith(DRAIN_PATH + "/");
     }
 
     // shouldNotFilterAsyncDispatch() is deliberately left at its default (true): the ASYNC dispatch
@@ -111,6 +122,12 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
         if (admission.outcome() == RequestBulkhead.Admission.Outcome.CLIENT_QUARANTINED) {
             // Fast-fail: the attempt never enqueued a lane and never consumed a permit.
             rejectQuarantined(response, admission);
+            return;
+        }
+        if (admission.outcome() == RequestBulkhead.Admission.Outcome.DRAINING) {
+            // Operator fence, not capacity: refused before the chain and before the body-limit
+            // filter, and answered without Retry-After.
+            rejectDraining(response);
             return;
         }
         if (admission.outcome() != RequestBulkhead.Admission.Outcome.ADMITTED) {
@@ -170,6 +187,37 @@ public class RequestBulkheadFilter extends OncePerRequestFilter {
             log.warn("failed to write bulkhead rejection body: {}", ex.toString());
             if (!response.isCommitted()) {
                 response.sendError(STATUS_TOO_MANY_REQUESTS);
+            }
+        }
+    }
+
+    /**
+     * Writes the drain refusal: {@code 503} with the bounded code
+     * {@link RequestBulkhead#BULKHEAD_DRAINING} and details limited to {@code active} and
+     * {@code maxConcurrent}. No {@code Retry-After} header (a drain is an operator decision, not
+     * capacity), and no client key, request path, operator reason or other free text.
+     */
+    private void rejectDraining(HttpServletResponse response) throws IOException {
+        RequestBulkhead.Snapshot snapshot = bulkhead.snapshot();
+        Map<String, Object> details = new LinkedHashMap<>();
+        // Exactly two integer keys: bounded by construction and free of caller-supplied data.
+        details.put("active", snapshot.active());
+        details.put("maxConcurrent", snapshot.maxConcurrent());
+
+        response.setStatus(STATUS_SERVICE_UNAVAILABLE);
+        response.setContentType("application/json");
+        response.setCharacterEncoding("UTF-8");
+
+        try {
+            String body = objectMapper.writeValueAsString(
+                    ApiResponse.error("bulkhead is draining",
+                            RequestBulkhead.BULKHEAD_DRAINING, details));
+            response.getWriter().write(body);
+            response.getWriter().flush();
+        } catch (IOException | RuntimeException ex) {
+            log.warn("failed to write bulkhead drain rejection body: {}", ex.toString());
+            if (!response.isCommitted()) {
+                response.sendError(STATUS_SERVICE_UNAVAILABLE);
             }
         }
     }

@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1852%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1867%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1852 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1867 unit and integration tests)
 
 ---
 
@@ -290,6 +290,9 @@ utiltools_api/
 | `GET` | `/api/v1/utils/bulkhead/status` | Read-only inspection of the process-wide inbound request bulkhead |
 | `GET` | `/api/v1/utils/bulkhead/quarantine` | Read-only inspection of the per-client quarantine registry: the effective `threshold`/`cooldownMs`, the `quarantinedClients`/`halfOpenClients`/`trackedClients` aggregates, a bounded `entries` list keyed by opaque `quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen` — never the raw client key) and a bounded newest-first `transitions` log; reachable while the bulkhead is saturated |
 | `POST` | `/api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` | Operator reset of **exactly one** quarantined client: requires a body with `expectedState` (`OPEN`/`HALF_OPEN`/`CLOSED`) and the live `expectedConsecutiveFailures`, and is fenced on id, state, counter and any live `HALF_OPEN` probe; closes that entry to `CLOSED` and returns the reset `quarantineId`, `previousState`, `state` (`CLOSED`), `consecutiveFailures` (`0`), `operatorResetCount` and the reset instant `at`; `404` `BULKHEAD_QUARANTINE_NOT_FOUND` for an unknown id, `409` `BULKHEAD_QUARANTINE_CONFLICT` with `details.reason` `STATE_MISMATCH`/`COUNT_MISMATCH`/`LIVE_PROBE` when a fence refuses (nothing is mutated), and `400` `VALIDATION_ERROR` for a missing, `null` or negative `expectedConsecutiveFailures` — request validation precedes the `quarantineId` lookup, so a malformed body is never reported as `404`/`409`; reachable while the bulkhead is saturated |
+| `GET` | `/api/v1/utils/bulkhead/drain` | Read the process-wide operator drain gate: `draining`, `drainId` (while closed), `drainedAt` (`ISO-8601`, while closed), `reason` (while closed) plus the live `active`, `waiting` and `maxConcurrent` counts; read-only, so it mutates nothing, consumes no permit and grants none |
+| `POST` | `/api/v1/utils/bulkhead/drain/suspend` | Close the drain gate: requires a `reason` of `1..200` printable non-control characters (`400` `VALIDATION_ERROR` otherwise, mutating nothing); fails every parked waiter promptly with `DRAINING` without charging a quarantine failure, keeps the permits already granted valid, and returns the closed gate snapshot with its one-time `drainId`; `409` `BULKHEAD_DRAIN_CONFLICT` with `details.kind` `ALREADY_DRAINING` while a gate is already active |
+| `POST` | `/api/v1/utils/bulkhead/drain/resume` | Reopen the drain gate: requires the exact live one-time `drainId` (`1..64` printable non-control characters, `400` `VALIDATION_ERROR` otherwise); clears the gate and token without touching active permits, quarantine state or counters and reopens admission immediately; `409` `BULKHEAD_DRAIN_CONFLICT` with `details.kind` `NOT_DRAINING` when no gate is active and `TOKEN_MISMATCH` for a wrong or retired token, mutating nothing |
 
 ---
 
@@ -4831,6 +4834,32 @@ bulkhead is saturated, and neither exposes a raw client key. Reset request bodie
 before any `quarantineId` lookup: a body that omits `expectedConsecutiveFailures` or names it as
 `null` is a `400` `VALIDATION_ERROR` and mutates nothing.
 
+The operator drain gate quiesces the whole inbound bulkhead without disturbing in-flight work. It is
+read, closed and reopened through `GET /api/v1/utils/bulkhead/drain`,
+`POST /api/v1/utils/bulkhead/drain/suspend` and `POST /api/v1/utils/bulkhead/drain/resume` — three
+control routes the bulkhead filter exempts exactly like the status and quarantine routes (they stay
+reachable while the gate is closed and while the pool is saturated, and they are still rate limited).
+Suspend requires a `reason` of `1..200` printable non-control characters and returns the one-time
+`drainId`; resume requires that exact token, and both routes answer `400` `VALIDATION_ERROR` for a
+blank, oversize or control-character body without mutating anything. Repeating a suspend while a gate
+is active is `409` `BULKHEAD_DRAIN_CONFLICT` with `details.kind` `ALREADY_DRAINING`; resuming an open
+gate is `NOT_DRAINING` and a wrong or already retired token is `TOKEN_MISMATCH`, both under the same
+code with nothing mutated.
+
+While the gate is closed the gate is a plain field set of `RequestBulkhead` mutated only under the
+existing monitor (no second lock, no new collection, no new thread), and `DRAINING` is decided before
+quarantine, capacity and the wait lane. A winning suspend leaves `active` untouched, decrements
+`waiting` to `0`, removes every parked waiter from its lane and answers each of them `DRAINING`
+without touching the wait-loss quarantine path (so `consecutiveFailures` is unchanged and a
+`HALF_OPEN` probe waiter is restored to `OPEN` rather than being charged a failure), counting each
+cancelled waiter once in `rejectedTotal`. Permits granted before the suspend stay valid: releasing
+them while draining grants nothing new, and admission reopens immediately on resume. A request
+refused because of the gate is `503` `BULKHEAD_DRAINING` with **no** `Retry-After` (an operator
+decision is not capacity), `details` holding exactly `active` and `maxConcurrent` and nothing about
+the caller, and the refusal happens in the filter — before the controller and before the body-limit
+filter, so the request body is never read. `GET /api/v1/utils/bulkhead/status` reports the live gate
+as `draining`, `drainId`, `drainedAt` and `drainReason`.
+
 ### Request Body Limit Configuration (`application.properties`)
 
 `RequestBodyLimitFilter` is the last admission gate on the same `/api/v1/utils/*` requests, registered
@@ -5409,6 +5438,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Retry of a `QUEUED`/`RUNNING`/`CANCELLING`/`COMPLETED`/`CANCELLED` batch job, or of a `FAILED` job whose `attempt` already equals `maxAttempts` |
 | `409 CONFLICT` | `IDEMPOTENCY_CONFLICT` | Batch job idempotency key reused with a different request payload |
 | `409 CONFLICT` | `BULKHEAD_QUARANTINE_CONFLICT` | A fenced quarantine reset refuses because the entry moved since the operator read it: `details.reason` is `STATE_MISMATCH` (live state differs from `expectedState`), `COUNT_MISMATCH` (live `consecutiveFailures` differs from `expectedConsecutiveFailures`) or `LIVE_PROBE` (a `HALF_OPEN` probe is in flight); `details` also carries `quarantineId`, the live `state`/`consecutiveFailures` and the `expectedConsecutiveFailures`, and nothing is mutated |
+| `409 CONFLICT` | `BULKHEAD_DRAIN_CONFLICT` | `POST /api/v1/utils/bulkhead/drain/suspend` while a drain gate is already active (`details.kind` = `ALREADY_DRAINING`), `POST /api/v1/utils/bulkhead/drain/resume` while no gate is active (`NOT_DRAINING`), or a resume whose `drainId` is not the exact live one-time token (`TOKEN_MISMATCH`); `details` carries only `kind` and `drainedAt` (the instant the live gate was closed, `null` when nothing is draining), and a refused call mutates no gate, no token and no counter |
 | `409 CONFLICT` | `JOB_CANCELLATION_CONFLICT` | Cancellation attempted on a batch job that is `COMPLETED` or `FAILED` (a `QUEUED` or `RUNNING` job is cancelled: `CANCELLED` or `CANCELLING`) |
 | `413 PAYLOAD_TOO_LARGE` | `PAYLOAD_TOO_LARGE` | `/api/v1/utils/*` request body larger than `utiltools.http.max-request-body-bytes` (see [Request Body Limit](#request-body-limit-configuration-applicationproperties)): message `Request body exceeds the configured limit`, `details` carries only `limitBytes` and `observedBytes` (`observedBytes` is `0` for a header-only rejection), the body is never deserialized, no journal entry is appended and no controller runs; `X-Request-Id` still identifies the request |
 | `429 TOO_MANY_REQUESTS` | `QUEUE_FULL` | Batch job queue is saturated; retry after capacity frees |
@@ -5416,6 +5446,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `202`, then `FAILED` on poll (`data.error`) | `BATCH_ITEM_HASH_FAILED` | One or more items threw while hashing and not every item ended up durably hashed; the remaining items were still hashed, and `succeededItems` / `failedItems` carry the per-item outcome |
 | `429 TOO_MANY_REQUESTS` | `BULKHEAD_CLIENT_QUARANTINED` | The request's client key — `ClientKeyResolver.resolve(...)`, i.e. `request.getRemoteAddr()`, or the first well-formed `X-Forwarded-For` entry when `utiltools.ratelimit.trust-forwarded-header=true`, the same identity the rate limiter uses (the `X-Client-Fingerprint` header belongs to the circuit breaker and never names a bulkhead client) — is in bulkhead quarantine because it lost its bounded wait `utiltools.bulkhead.quarantine-threshold` times consecutively; the attempt fails fast without entering the wait lane or consuming a permit, `Retry-After` is the positive integer `retryAfterSeconds`, and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold` (never the client key) |
 | `429 TOO_MANY_REQUESTS` | `RATE_LIMITED` | Request budget for `/api/v1/utils/*` exhausted (see [Rate Limiting](#-rate-limiting)) |
+| `503 SERVICE_UNAVAILABLE` | `BULKHEAD_DRAINING` | The process-wide operator drain gate is closed, so no new admission is granted; the refusal comes from `RequestBulkheadFilter` before the controller and before the body-limit filter (no body byte is read), carries **no** `Retry-After` because a drain is an operator decision rather than capacity, and `details` holds exactly `active` and `maxConcurrent` — no client key, no path and no operator free text — while permits granted before the suspend stay valid and are released exactly once |
 | `500 INTERNAL_SERVER_ERROR` | `INTERNAL_SERVER_ERROR` | Unhandled runtime exception |
 
 ---
@@ -5502,6 +5533,7 @@ The project is built with Test-Driven Development (TDD) using JUnit 5, MockMvc, 
 - **`JsonQueryStaleFallbackTest`**: Service-level fallback proof — a warmed cache plus an `OPEN` breaker returns the cached result with `staleFallback=true`, the original `cachedAt` and a correct `cacheAgeMillis` while breaker state, counters and `resetAt` stay byte-identical; a miss, an expired TTL entry, a different `jsonPath` and `allowStaleFallback=false` all still raise the original `CIRCUIT_OPEN`; a live failure keeps the previous cached value; a fallback is never re-inserted; and an opt-in call appends a non-deterministic `JSON_QUERY_FALLBACK` entry that is rejected for replay with `NON_DETERMINISTIC`.
 - **`JsonQueryFingerprintIsolationTest`**: MockMvc proof that `X-Client-Fingerprint` reaches the breaker — `fp-a` tripped `OPEN` returns `503` `CIRCUIT_OPEN` while the same body under `fp-b` still returns `200` and the `/resilience` snapshot shows `fp-a` quarantined with `fp-b` and `default` `CLOSED`; an operator reset of `fp-a` recovers only `fp-a` and leaves `fp-b` state, counters and probe lease byte-identical; the `JSON_QUERY` entry stores only the normalised fingerprint (`" fp-a "` -> `fp-a`, a malformed header -> `default`, at most 64 characters); `JsonQueryRequest` keeps exactly `json`/`jsonPath`/`allowStaleFallback`; the one-arg `JsonService.query(request)` still targets the default machine; and replaying a `SUCCEEDED` query returns `VERIFIED` while its fingerprint is `OPEN`, with no breaker counter and no fallback-cache entry touched.
 - **`RequestBodyLimitFilterTest` / `RequestBodyLimitConfigTest` / `RequestBodyLimitBulkheadChainTest` / `RequestBodyLimitSideEffectTest`**: The `413 PAYLOAD_TOO_LARGE` body bound. `RequestBodyLimitFilterTest` proves the exact boundary (a body equal to the limit reaches the controller, one byte more is `413`), byte-for-byte replay of empty bodies, truthful `Content-Length`, `getInputStream()` and `getReader()`, zero body reads for a declared `Content-Length` over the limit, at most `limit + 1` bytes read for chunked/unknown-length and under-declared `Content-Length` bodies, and the envelope (`success=false`, error `PAYLOAD_TOO_LARGE`, message `Request body exceeds the configured limit`, `details` keys exactly `limitBytes` and `observedBytes`, JSON content type, `requestId` equal to the `X-Request-Id` header). `RequestBodyLimitConfigTest` pins the `utiltools.http.max-request-body-bytes` binding (default `8388608`, `1` and `67108864` accepted, `0`, `-1` and `67108865` failing startup with the property named), the single `FilterRegistrationBean<RequestBodyLimitFilter>` and its order after `RequestBulkheadFilter`. `RequestBodyLimitBulkheadChainTest` shows a rate-limited request keeps `429 RATE_LIMITED` and a bulkhead refusal keeps `429 BULKHEAD_FULL` with no body byte read, and that an oversized admitted request returns `413` only after bulkhead admission with `snapshot().active()` back to `0` and the next request acquiring the previously held permit. `RequestBodyLimitSideEffectTest` runs the real context: after a `413` no audit entry, batch job or contact submission exists, and the default `8388608` limit still accepts the 1,000,000-character text and JSON payloads end to end.
+- **`RequestBulkheadDrainTest` / `RequestBulkheadDrainStressTest` / `BulkheadDrainControllerTest` / `BulkheadDrainFilterTest`**: The process-wide operator drain gate. Unit proof that a suspend with `N` active permits and `M` parked waiters leaves `active == N`, `waiting == 0` and no queued grant, that every parked waiter gets `DRAINING` (counted once in `rejectedTotal`, never charged to quarantine and never appended as a timeout transition), that releasing all `N` permits while draining grants nothing, and that resume restores admission with `active + available == maxConcurrent` at every observation. A bounded concurrent stress test races admit/release/suspend/resume and proves that after each successful suspend no admission linearizes until resume, no permit is ever granted past `maxConcurrent`, and every granted permit is released exactly once. A quarantine regression test suspends while a `HALF_OPEN` probe waiter is parked, proves `consecutiveFailures` is unchanged and the entry returns to `OPEN`, then resumes and proves the client can still probe to `CLOSED` instead of being stuck. MockMvc coverage of `GET /api/v1/utils/bulkhead/drain`, `POST .../drain/suspend` and `POST .../drain/resume`, the `ALREADY_DRAINING` / `NOT_DRAINING` / `TOKEN_MISMATCH` `409 BULKHEAD_DRAIN_CONFLICT` kinds, blank/oversize/control-character validation of `reason` and `drainId`, and refusal responses that mutate nothing. Filter proof that the refusal is `503 BULKHEAD_DRAINING` with no `Retry-After` and only `active`/`maxConcurrent` in `details`, that it bypasses the controller and the body-limit filter, that the drain control routes stay reachable while draining, and that an async request admitted before the suspend keeps (and release-once reconciles) its permit across suspend, completion and resume.
 - **`UtiltoolsApiApplicationTests`**: Spring ApplicationContext loading verification.
 
 ---

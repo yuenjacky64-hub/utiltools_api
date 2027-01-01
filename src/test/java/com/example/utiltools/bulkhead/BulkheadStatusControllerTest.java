@@ -88,7 +88,8 @@ class BulkheadStatusControllerTest {
         assertThat(fields).containsExactlyInAnyOrder("enabled", "maxConcurrent", "maxWaitMs", "active",
                 "available", "waiting", "admittedTotal", "rejectedTotal", "waitingClients",
                 "perClientFairness", "quarantinedClients", "halfOpenClients", "trackedClients",
-                "operatorResetCount", "maxConcurrentPerClient");
+                "operatorResetCount", "maxConcurrentPerClient", "draining", "drainId", "drainedAt",
+                "drainReason");
 
         first.release();
         second.release();
@@ -217,7 +218,7 @@ class BulkheadStatusControllerTest {
         assertThat(fields).contains("waitingClients", "perClientFairness");
         assertThat(fields).contains("enabled", "maxConcurrent", "maxWaitMs", "active", "available",
                 "waiting", "admittedTotal", "rejectedTotal");
-        assertThat(data.size()).isEqualTo(15);
+        assertThat(data.size()).isEqualTo(19);
         assertThat(body).doesNotContain("203.0.113.5").doesNotContain("198.51.100.7");
 
         RequestBulkhead.Snapshot afterStatus = bulkhead.snapshot();

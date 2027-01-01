@@ -52,8 +52,42 @@ public class BulkheadStatusController {
                         snapshot.waitingClients(), snapshot.perClientFairness(),
                         snapshot.quarantinedClients(), snapshot.halfOpenClients(),
                         snapshot.trackedClients(), snapshot.operatorResetCount(),
-                        snapshot.maxConcurrentPerClient()),
+                        snapshot.maxConcurrentPerClient(), snapshot.draining(),
+                        snapshot.drainId(), snapshot.drainedAt(), snapshot.drainReason()),
                 "Bulkhead status retrieved");
+    }
+
+    @GetMapping("/bulkhead/drain")
+    @Operation(summary = "Read the operator drain gate",
+            description = "Returns draining, drainId, drainedAt and reason plus the live active, "
+                    + "waiting and maxConcurrent counts; read-only, so it mutates nothing, consumes "
+                    + "nothing and grants nothing")
+    public ApiResponse<BulkheadDrainGateResponse> drainGate() {
+        return ApiResponse.success(bulkhead.drainGate(), "Bulkhead drain gate retrieved");
+    }
+
+    @PostMapping("/bulkhead/drain/suspend")
+    @Operation(summary = "Close the operator drain gate",
+            description = "Requires a 1..200 printable non-control reason, fails every parked waiter "
+                    + "promptly and quarantine-safely, keeps active permits valid, and returns the "
+                    + "closed gate snapshot with its one-time drainId; 409 BULKHEAD_DRAIN_CONFLICT "
+                    + "with details.kind = ALREADY_DRAINING while a gate is active")
+    public ApiResponse<BulkheadDrainGateResponse> suspendDrain(
+            @Valid @RequestBody BulkheadDrainSuspendRequest request) {
+        return ApiResponse.success(bulkhead.suspendDrain(request.reason()),
+                "Bulkhead drain gate closed");
+    }
+
+    @PostMapping("/bulkhead/drain/resume")
+    @Operation(summary = "Reopen the operator drain gate",
+            description = "Requires the exact live one-time drainId; clears the gate and token without "
+                    + "touching active permits, quarantine state or counters, and reopens admission "
+                    + "immediately; 409 BULKHEAD_DRAIN_CONFLICT with details.kind = NOT_DRAINING when "
+                    + "no gate is active and TOKEN_MISMATCH for a wrong or retired token")
+    public ApiResponse<BulkheadDrainGateResponse> resumeDrain(
+            @Valid @RequestBody BulkheadDrainResumeRequest request) {
+        return ApiResponse.success(bulkhead.resumeDrain(request.drainId()),
+                "Bulkhead drain gate reopened");
     }
 
     @GetMapping("/bulkhead/quarantine")

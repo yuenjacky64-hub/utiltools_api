@@ -63,6 +63,13 @@ import com.example.utiltools.ratelimit.ClientKeyResolver;
  * entered a wait lane and lost its bounded wait (timeout or interrupt) advances the consecutive-timeout
  * counter; a capacity rejection does not, because it is not evidence about the caller. Every time
  * decision reads the injected {@link Clock}, so cooldown is deterministic under test.</p>
+ *
+ * <p>The operator drain gate (INV-DRAIN-1..4) is four plain fields of this class mutated only under
+ * the same monitor, so a suspend, a permit grant and the parked-waiter sweep share one
+ * linearization point and no second lock, collection or thread is introduced. While the gate is
+ * closed no admission is granted and no waiter is parked; permits granted before the suspend stay
+ * valid and release normally, and the sweep fails every parked waiter as {@code DRAINING} without
+ * manufacturing quarantine evidence.</p>
  */
 @Component
 public class RequestBulkhead {
@@ -74,6 +81,9 @@ public class RequestBulkhead {
 
     /** Stable error code published when the caller is quarantined after repeated wait losses. */
     public static final String BULKHEAD_CLIENT_QUARANTINED = "BULKHEAD_CLIENT_QUARANTINED";
+
+    /** Stable error code published on the 503 envelope while the operator drain gate is closed. */
+    public static final String BULKHEAD_DRAINING = "BULKHEAD_DRAINING";
 
     /**
      * Lane key used when per-client fairness is disabled: one arrival-ordered lane for every caller,
@@ -100,6 +110,15 @@ public class RequestBulkhead {
     private int active;
     private int waiting;
     private long operatorResetCount;
+    /**
+     * Operator drain gate (REQ-02): four plain fields, read and written only while {@link #lock} is
+     * held, so a suspend, a permit grant and a parked-waiter sweep share one linearization point.
+     * No new collection, no second lock: the gate is O(1) state independent of the client count.
+     */
+    private boolean draining;
+    private String drainId;
+    private Instant drainedAt;
+    private String drainReason;
     private final AtomicLong admittedTotal = new AtomicLong();
     private final AtomicLong rejectedTotal = new AtomicLong();
 
@@ -170,6 +189,13 @@ public class RequestBulkhead {
         Instant now = quarantineEnabled ? clock.instant() : null;
         lock.lock();
         try {
+            // INV-DRAIN-1: the drain gate is the FIRST statement after the monitor is taken, ahead of
+            // the quarantine lookup, the capacity decision and the wait lane. A closed gate therefore
+            // never grants a permit, never parks a waiter and never manufactures quarantine evidence.
+            if (draining) {
+                rejectedTotal.incrementAndGet();
+                return Admission.draining();
+            }
             QuarantineEntry entry = quarantineEnabled ? quarantine.get(quarantineKey) : null;
             boolean probeEligible = false;
             if (entry != null) {
@@ -224,6 +250,11 @@ public class RequestBulkhead {
                 if (waiter.state == State.GRANTED) {
                     return Admission.admitted(waiter.grantedPermit);
                 }
+                if (waiter.state == State.DRAINED) {
+                    // A suspend swept this waiter: it was already counted and signalled there, so the
+                    // wait-loss path (cancel/onWaitLoss) must not run a second time.
+                    return Admission.draining();
+                }
                 if (remainingNanos <= 0L) {
                     cancel(waiter);
                     return Admission.full();
@@ -235,6 +266,11 @@ public class RequestBulkhead {
                         // The grant won the race: the permit is ours, so never remove the waiter.
                         Thread.currentThread().interrupt();
                         return Admission.admitted(waiter.grantedPermit);
+                    }
+                    if (waiter.state == State.DRAINED) {
+                        // Same rule as above: the sweep owns the accounting for this waiter.
+                        Thread.currentThread().interrupt();
+                        return Admission.draining();
                     }
                     cancel(waiter);
                     Thread.currentThread().interrupt();
@@ -275,9 +311,134 @@ public class RequestBulkhead {
             return new Snapshot(properties.enabled(), maxConcurrent, properties.maxWaitMs(), active,
                     available, waiting, admittedTotal.get(), rejectedTotal.get(), lanes.size(),
                     perClientFairness, quarantinedClients, halfOpenClients, quarantine.size(),
-                    operatorResetCount, maxConcurrentPerClient);
+                    operatorResetCount, maxConcurrentPerClient, draining, drainId, drainedAt,
+                    drainReason);
         } finally {
             lock.unlock();
+        }
+    }
+
+    /**
+     * Read-only view of the operator drain gate plus the live admission counts (REQ-01).
+     *
+     * <p>Mutates nothing, consumes nothing and grants nothing, so the operator route is safe to poll
+     * during an incident.</p>
+     *
+     * @return the live gate ({@code draining}, {@code drainId}, {@code drainedAt}, {@code reason})
+     *         with {@code active}, {@code waiting} and {@code maxConcurrent}
+     */
+    public BulkheadDrainGateResponse drainGate() {
+        lock.lock();
+        try {
+            return gateResponse();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Closes the drain gate and fails every parked waiter quarantine-safely (REQ-02, REQ-03).
+     *
+     * <p>Under the one monitor: the gate is set, then every parked waiter is removed from its lane,
+     * counted once in {@code rejectedTotal} and signalled to return {@code DRAINING}. The wait-loss
+     * path is deliberately not called: a drain is an operator decision, not evidence about the
+     * caller, so no {@code consecutiveFailures} counter moves, no quarantine opens and no timeout
+     * transition is journalled. A waiter that had claimed the {@code HALF_OPEN} probe returns its
+     * entry to the exact pre-probe {@code OPEN} state.</p>
+     *
+     * @param reason the operator's reason, already validated as 1..200 printable characters
+     * @return the closed gate snapshot (with the one-time {@code drainId}) and the live counts
+     * @throws BulkheadDrainConflictException with {@code ALREADY_DRAINING} when a gate is active
+     */
+    public BulkheadDrainGateResponse suspendDrain(String reason) {
+        lock.lock();
+        try {
+            if (draining) {
+                throw BulkheadDrainConflictException.alreadyDraining(drainedAt);
+            }
+            draining = true;
+            drainId = UUID.randomUUID().toString();
+            drainedAt = clock.instant();
+            drainReason = reason;
+            // INV-DRAIN-3: the sweep empties every lane, so no waiter can be parked while closed.
+            // Draining the lane list head-first disturbs no surviving state: nothing survives.
+            while (!lanes.isEmpty()) {
+                Lane lane = lanes.pollFirst();
+                Waiter waiter;
+                while ((waiter = lane.queue.pollFirst()) != null) {
+                    waiter.state = State.DRAINED;
+                    waiting--;
+                    rejectedTotal.incrementAndGet();
+                    restoreProbeFence(waiter);
+                    waiter.signal.signal();
+                }
+            }
+            return gateResponse();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Reopens the drain gate with the one-time token handed out by {@link #suspendDrain(String)}
+     * (REQ-04).
+     *
+     * <p>The token is retired with the gate, so replaying it answers {@code NOT_DRAINING}; a resume
+     * that does not match the live token answers {@code TOKEN_MISMATCH}. Both refusals mutate
+     * nothing. A success clears the gate and touches neither the active permits, the quarantine
+     * registry nor any counter: admission reopens immediately.</p>
+     *
+     * @param drainId the live one-time token
+     * @return the released gate snapshot with the live counts
+     * @throws BulkheadDrainConflictException with {@code NOT_DRAINING} or {@code TOKEN_MISMATCH}
+     */
+    public BulkheadDrainGateResponse resumeDrain(String drainId) {
+        lock.lock();
+        try {
+            if (!draining) {
+                throw BulkheadDrainConflictException.notDraining();
+            }
+            if (drainId == null || this.drainId == null || !this.drainId.equals(drainId)) {
+                throw BulkheadDrainConflictException.tokenMismatch(drainedAt);
+            }
+            draining = false;
+            this.drainId = null;
+            drainedAt = null;
+            drainReason = null;
+            // Defensive: INV-DRAIN-3 guarantees no lane can be non-empty here, so this grants nothing.
+            drain();
+            return gateResponse();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** The gate projection; called only under {@link #lock}. */
+    private BulkheadDrainGateResponse gateResponse() {
+        return new BulkheadDrainGateResponse(draining, drainId, drainedAt, drainReason, active,
+                waiting, maxConcurrent);
+    }
+
+    /**
+     * Returns a swept {@code HALF_OPEN} probe waiter's entry to its exact pre-probe {@code OPEN}
+     * state: the probe generation is orphaned so its late outcome is ignored, while
+     * {@code quarantineId}, {@code openedAt}, {@code nextProbeAt} and {@code consecutiveFailures}
+     * stay byte-identical. Called only under {@link #lock} from the suspend sweep; no transition is
+     * journalled because a drain makes no quarantine decision.
+     */
+    private void restoreProbeFence(Waiter waiter) {
+        if (!quarantineEnabled || waiter.probeGeneration <= 0L) {
+            return;
+        }
+        QuarantineEntry entry = quarantine.get(waiter.quarantineKey);
+        if (entry == null) {
+            return;
+        }
+        if (entry.state == BulkheadQuarantineState.HALF_OPEN
+                && entry.halfOpenGeneration == waiter.probeGeneration) {
+            entry.state = BulkheadQuarantineState.OPEN;
+            entry.halfOpenGeneration = 0L;
+            entry.probeGeneration++;
         }
     }
 
@@ -453,6 +614,11 @@ public class RequestBulkhead {
      * place in the queue; the release that lowers the cap re-runs this method and admits it.</p>
      */
     private void drain() {
+        if (draining) {
+            // INV-DRAIN-2 defence only: INV-DRAIN-3 keeps every lane empty while the gate is closed,
+            // so a release during a drain grants nothing.
+            return;
+        }
         while (active < maxConcurrent && !lanes.isEmpty()) {
             int probeBudget = lanes.size();
             boolean granted = false;
@@ -704,7 +870,7 @@ public class RequestBulkhead {
     }
 
     private enum State {
-        WAITING, GRANTED, CANCELLED
+        WAITING, GRANTED, CANCELLED, DRAINED
     }
 
     /** One client's FIFO wait lane; exists in {@code lanes} only while its queue is non-empty. */
@@ -719,7 +885,9 @@ public class RequestBulkhead {
     }
 
     /**
-     * One queued admission attempt. {@code GRANTED} and {@code CANCELLED} are terminal.
+     * One queued admission attempt. {@code GRANTED}, {@code CANCELLED} and {@code DRAINED} are
+     * terminal; {@code DRAINED} is distinct from {@code CANCELLED} so the waiting thread can tell an
+     * operator drain from its own timeout or interrupt.
      *
      * <p>{@code probeGeneration} is {@code 0} for a normal attempt and the live probe generation for a
      * {@code HALF_OPEN} probe, so a late grant or a late loss can be fenced on
@@ -757,7 +925,8 @@ public class RequestBulkhead {
     /**
      * Why an admission attempt did or did not admit.
      *
-     * @param outcome           {@code ADMITTED}, {@code FULL} or {@code CLIENT_QUARANTINED}
+     * @param outcome           {@code ADMITTED}, {@code FULL}, {@code CLIENT_QUARANTINED} or
+     *                          {@code DRAINING}
      * @param permit            the granted permit, non-null iff {@code outcome == ADMITTED}
      * @param quarantineId      opaque quarantine id, populated iff {@code CLIENT_QUARANTINED}
      * @param retryAfterSeconds positive retry delay, populated iff {@code CLIENT_QUARANTINED}
@@ -773,7 +942,12 @@ public class RequestBulkhead {
             /** No permit was available within the bounded wait, or the pool does not queue. */
             FULL,
             /** The caller is quarantined: the attempt never enqueued a lane and never consumed a permit. */
-            CLIENT_QUARANTINED
+            CLIENT_QUARANTINED,
+            /**
+             * The operator drain gate is closed: no permit was granted and, for a swept waiter, no
+             * quarantine failure was charged.
+             */
+            DRAINING
         }
 
         static Admission admitted(Permit permit) {
@@ -787,6 +961,10 @@ public class RequestBulkhead {
         static Admission quarantined(String quarantineId, long retryAfterSeconds, int threshold) {
             return new Admission(Outcome.CLIENT_QUARANTINED, null, quarantineId,
                     retryAfterSeconds, threshold);
+        }
+
+        static Admission draining() {
+            return new Admission(Outcome.DRAINING, null, null, 0L, 0);
         }
     }
 
@@ -808,12 +986,17 @@ public class RequestBulkhead {
      * @param trackedClients   clients the quarantine registry currently tracks
      * @param operatorResetCount successful fenced operator resets since start-up
      * @param maxConcurrentPerClient configured per-client cap; 0 means no per-client cap
+     * @param draining         whether the operator drain gate is closed
+     * @param drainId          one-time release token; {@code null} while the gate is open
+     * @param drainedAt        when the gate was closed; {@code null} while the gate is open
+     * @param drainReason      the operator's reason; {@code null} while the gate is open
      */
     public record Snapshot(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
                            int available, int waiting, long admittedTotal, long rejectedTotal,
                            int waitingClients, boolean perClientFairness, int quarantinedClients,
                            int halfOpenClients, int trackedClients, long operatorResetCount,
-                           int maxConcurrentPerClient) {
+                           int maxConcurrentPerClient, boolean draining, String drainId,
+                           Instant drainedAt, String drainReason) {
     }
 
     /**

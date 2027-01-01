@@ -152,6 +152,9 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/bulkhead/status` → `BulkheadStatusResponse`, no journalled operation.
    - `GET /api/v1/utils/bulkhead/quarantine` → `BulkheadQuarantineListResponse`, no journalled operation.
    - `POST /api/v1/utils/bulkhead/quarantine/{quarantineId}/reset` → `BulkheadQuarantineResetResponse`, no journalled operation.
+   - `GET /api/v1/utils/bulkhead/drain` → `BulkheadDrainGateResponse`, no journalled operation.
+   - `POST /api/v1/utils/bulkhead/drain/suspend` → `BulkheadDrainGateResponse`, no journalled operation.
+   - `POST /api/v1/utils/bulkhead/drain/resume` → `BulkheadDrainGateResponse`, no journalled operation.
    - The inbound bulkhead filter rejects without a journalled operation and with the bounded codes
      `BULKHEAD_FULL` (429, server at capacity) and `BULKHEAD_CLIENT_QUARANTINED` (429, the caller key is
      quarantined for losing its bounded wait `threshold` times consecutively; `Retry-After` is the positive
@@ -494,6 +497,10 @@ com.example.utiltools/
 │   └── SlidingWindowRateLimiter.java
 ├── bulkhead/
 │   ├── BulkheadConfig.java
+│   ├── BulkheadDrainConflictException.java
+│   ├── BulkheadDrainGateResponse.java
+│   ├── BulkheadDrainResumeRequest.java
+│   ├── BulkheadDrainSuspendRequest.java
 │   ├── BulkheadProperties.java
 │   ├── BulkheadQuarantineConflictException.java
 │   ├── BulkheadQuarantineEntry.java
@@ -1078,6 +1085,9 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 139 | `POST /api/v1/utils/jobs/{jobId}/resume` | `BatchJobController.resume` | `@PostMapping("/{jobId}/resume")` | `JobResumeRequest` | `BatchHashJobResponse` | `—` |
 | 140 | `POST /api/v1/utils/audit/entries/{id}/replay/backoff/reset` | `AuditController.resetReplayBackoff` | `@PostMapping("/entries/{id}/replay/backoff/reset")` | `AuditReplayBackoffResetRequest` | `AuditEntry` | `AUDIT_REPLAY_BACKOFF_RESET` |
 | 141 | `GET /api/v1/utils/audit/replay-backoffs` | `AuditController.replayBackoffs` | `@GetMapping("/replay-backoffs")` | `—` | `List<ReplayBackoffResetRecord>` | `—` |
+| 142 | `GET /api/v1/utils/bulkhead/drain` | `BulkheadStatusController.drainGate` | `@GetMapping("/bulkhead/drain")` | `—` | `BulkheadDrainGateResponse` | `—` |
+| 143 | `POST /api/v1/utils/bulkhead/drain/suspend` | `BulkheadStatusController.suspendDrain` | `@PostMapping("/bulkhead/drain/suspend")` | `BulkheadDrainSuspendRequest` | `BulkheadDrainGateResponse` | `—` |
+| 144 | `POST /api/v1/utils/bulkhead/drain/resume` | `BulkheadStatusController.resumeDrain` | `@PostMapping("/bulkhead/drain/resume")` | `BulkheadDrainResumeRequest` | `BulkheadDrainGateResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
