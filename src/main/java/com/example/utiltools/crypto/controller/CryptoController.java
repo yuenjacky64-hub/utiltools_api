@@ -286,7 +286,9 @@ public class CryptoController {
             description = "RFC 9562 UUIDv3: MD5 over the 16 namespace bytes followed by the raw UTF-8 name "
                     + "bytes, with the version nibble set to 3 and the RFC 4122/9562 variant bits applied. "
                     + "namespace accepts canonical 8-4-4-4-12 or compact 32-hex form, case-insensitively, "
-                    + "trimmed; name is hashed as received (no trimming, no normalisation) and is capped at "
+                    + "trimmed, and is capped at 64 characters (as received, untrimmed) — an over-limit "
+                    + "namespace returns 400 VALIDATION_ERROR before the operation is journalled; name is "
+                    + "hashed as received (no trimming, no normalisation) and is capped at "
                     + "8192 characters. Deterministic: identical inputs always yield the same uuid. MD5 is "
                     + "collision-broken, so this route exists for RFC 9562 interoperability only — prefer "
                     + "UUIDv5 wherever collisions matter. Returns canonical (lowercase 8-4-4-4-12), compact "
@@ -301,7 +303,9 @@ public class CryptoController {
             description = "RFC 9562 UUIDv5: SHA-1 over the 16 namespace bytes followed by the raw UTF-8 name "
                     + "bytes, with the version nibble set to 5 and the RFC 4122/9562 variant bits applied. "
                     + "namespace accepts canonical 8-4-4-4-12 or compact 32-hex form, case-insensitively, "
-                    + "trimmed; name is hashed as received (no trimming, no normalisation) and is capped at "
+                    + "trimmed, and is capped at 64 characters (as received, untrimmed) — an over-limit "
+                    + "namespace returns 400 VALIDATION_ERROR before the operation is journalled; name is "
+                    + "hashed as received (no trimming, no normalisation) and is capped at "
                     + "8192 characters. Deterministic: identical inputs always yield the same uuid. Returns "
                     + "canonical (lowercase 8-4-4-4-12), compact (32 hex) and version \"V5\".")
     public ApiResponse<UuidV5Response> uuidV5(@Valid @RequestBody UuidV5Request request) {

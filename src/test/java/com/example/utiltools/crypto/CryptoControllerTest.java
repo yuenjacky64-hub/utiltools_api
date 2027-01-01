@@ -3344,6 +3344,61 @@ class CryptoControllerTest {
         assertThat(afterSucceeded).isEqualTo(beforeSucceeded);
     }
 
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v5 - should reject an overlong namespace before journalling")
+    void uuidV5ShouldRejectOverlongNamespaceBeforeJournalling() throws Exception {
+        String canonicalNamespace = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+        // 65 characters as received: one over the bound
+        String overlong = canonicalNamespace + " ".repeat(29);
+        assertThat(overlong).hasSize(65);
+        // 64 characters as received: still accepted, and still trims to the same UUID
+        String paddedAtBound = " ".repeat(14) + canonicalNamespace + " ".repeat(14);
+        assertThat(paddedAtBound).hasSize(64);
+
+        int beforeAllStates = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .count();
+
+        String overlongBody = "{\"namespace\":\"" + overlong + "\",\"name\":\"www.example.com\"}";
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(overlongBody))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details").value(org.hamcrest.Matchers.hasItem(
+                        "namespace must be at most 64 characters")));
+
+        // Bean Validation ran before AuditedOperations: no CRYPTO_UUID_V5 entry in ANY state
+        int afterAllStates = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V5)
+                .count();
+        assertThat(afterAllStates).isEqualTo(beforeAllStates);
+
+        // 64 characters as received still derives the RFC 9562 vector
+        String paddedBody = "{\"namespace\":\"" + paddedAtBound + "\",\"name\":\"www.example.com\"}";
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(paddedBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value("2ed6657d-e927-568b-95e1-2665a8aea6a2"))
+                .andExpect(jsonPath("$.data.compact").value("2ed6657de927568b95e12665a8aea6a2"))
+                .andExpect(jsonPath("$.data.version").value("V5"));
+
+        // a malformed short namespace keeps the service BAD_REQUEST path
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v5")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"not-a-uuid","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString(
+                        "namespace must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form")));
+    }
+
     private static final String UUID_V3_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
     private static final String UUID_V3_DNS_CANONICAL = "5df41881-3aed-3515-88a7-2f4a814cf09e";
     private static final String UUID_V3_DNS_COMPACT = "5df418813aed351588a72f4a814cf09e";
@@ -3490,6 +3545,60 @@ class CryptoControllerTest {
                 .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
                 .count();
         assertThat(afterSucceeded).isEqualTo(beforeSucceeded);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/uuid/v3 - should reject an overlong namespace before journalling")
+    void uuidV3ShouldRejectOverlongNamespaceBeforeJournalling() throws Exception {
+        // 65 characters as received: one over the bound
+        String overlong = UUID_V3_NAMESPACE_DNS + " ".repeat(29);
+        assertThat(overlong).hasSize(65);
+        // 64 characters as received: still accepted, and still trims to the same UUID
+        String paddedAtBound = " ".repeat(14) + UUID_V3_NAMESPACE_DNS + " ".repeat(14);
+        assertThat(paddedAtBound).hasSize(64);
+
+        int beforeAllStates = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
+                .count();
+
+        String overlongBody = "{\"namespace\":\"" + overlong + "\",\"name\":\"www.example.com\"}";
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(overlongBody))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details").value(org.hamcrest.Matchers.hasItem(
+                        "namespace must be at most 64 characters")));
+
+        // Bean Validation ran before AuditedOperations: no CRYPTO_UUID_V3 entry in ANY state
+        int afterAllStates = (int) journal.list(200, null).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_UUID_V3)
+                .count();
+        assertThat(afterAllStates).isEqualTo(beforeAllStates);
+
+        // 64 characters as received still derives the RFC 9562 v3 vector
+        String paddedBody = "{\"namespace\":\"" + paddedAtBound + "\",\"name\":\"www.example.com\"}";
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(paddedBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.canonical").value(UUID_V3_DNS_CANONICAL))
+                .andExpect(jsonPath("$.data.compact").value(UUID_V3_DNS_COMPACT))
+                .andExpect(jsonPath("$.data.version").value("V3"));
+
+        // a malformed short namespace keeps the service BAD_REQUEST path
+        mockMvc.perform(post("/api/v1/utils/crypto/uuid/v3")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"namespace":"not-a-uuid","name":"www.example.com"}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString(
+                        "namespace must be a valid UUID in canonical (8-4-4-4-12) or compact (32-hex) form")));
     }
 
     // --- POST /api/v1/utils/crypto/pbkdf2 ------------------------------------------------------
