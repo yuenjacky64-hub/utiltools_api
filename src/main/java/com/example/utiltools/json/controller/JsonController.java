@@ -2,6 +2,8 @@ package com.example.utiltools.json.controller;
 
 import com.example.utiltools.audit.service.AuditedOperations;
 import com.example.utiltools.common.ApiResponse;
+import com.example.utiltools.json.dto.JsonCanonicalizeRequest;
+import com.example.utiltools.json.dto.JsonCanonicalizeResponse;
 import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffRequest;
@@ -286,5 +288,24 @@ public class JsonController {
     public ApiResponse<JsonSummaryResponse> summary(@Valid @RequestBody JsonSummaryRequest request) {
         JsonSummaryResponse result = auditedOperations.summary(request);
         return ApiResponse.success(result, "JSON summarised successfully");
+    }
+
+    @PostMapping("/canonicalize")
+    @Operation(summary = "Canonicalize JSON per RFC 8785",
+            description = "Serializes one JSON document in the RFC 8785 JSON Canonicalization Scheme "
+                    + "form as canonicalJson, with sizeBytes its UTF-8 byte length: object member names "
+                    + "are sorted by UTF-16 code units, array order is preserved, no insignificant "
+                    + "whitespace is emitted, strings are minimally escaped (quote, backslash and "
+                    + "U+0000..U+001F only) and numbers use ECMAScript Number::toString formatting, so "
+                    + "the result is a stable byte sequence for signatures, checksums and equality "
+                    + "checks. Malformed JSON, trailing tokens, duplicate member names, unpaired UTF-16 "
+                    + "surrogates, numbers that overflow binary64, depth above 64 or more than 100000 "
+                    + "nodes are rejected with 400 BAD_REQUEST. Any root type (object, array, string, "
+                    + "number, boolean or null) is accepted. "
+                    + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
+    public ApiResponse<JsonCanonicalizeResponse> canonicalize(
+            @Valid @RequestBody JsonCanonicalizeRequest request) {
+        JsonCanonicalizeResponse result = auditedOperations.canonicalize(request);
+        return ApiResponse.success(result, "JSON canonicalized successfully");
     }
 }

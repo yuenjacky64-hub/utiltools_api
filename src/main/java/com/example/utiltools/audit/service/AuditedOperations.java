@@ -71,6 +71,8 @@ import com.example.utiltools.datetime.dto.DateTimeRangeResponse;
 import com.example.utiltools.datetime.dto.DateTimeShiftRequest;
 import com.example.utiltools.datetime.dto.DateTimeShiftResponse;
 import com.example.utiltools.datetime.service.DateTimeService;
+import com.example.utiltools.json.dto.JsonCanonicalizeRequest;
+import com.example.utiltools.json.dto.JsonCanonicalizeResponse;
 import com.example.utiltools.json.dto.JsonCsvRequest;
 import com.example.utiltools.json.dto.JsonCsvResponse;
 import com.example.utiltools.json.dto.JsonDiffRequest;
@@ -471,6 +473,10 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         return record(OperationType.JSON_SUMMARY, request, () -> jsonService.summary(request));
     }
 
+    public JsonCanonicalizeResponse canonicalize(JsonCanonicalizeRequest request) {
+        return record(OperationType.JSON_CANONICALIZE, request, () -> jsonService.canonicalize(request));
+    }
+
     public TextTransformResponse transform(TextTransformRequest request) {
         return record(OperationType.TEXT_TRANSFORM, request, () -> textService.transform(request));
     }
@@ -620,6 +626,8 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             case JSON_ESCAPE -> jsonService.escape((JsonEscapeRequest) request);
             case JSON_UNESCAPE -> jsonService.unescape((JsonUnescapeRequest) request);
             case JSON_SUMMARY -> jsonService.summary((JsonSummaryRequest) request);
+            case JSON_CANONICALIZE -> jsonService.canonicalize(
+                    (JsonCanonicalizeRequest) request);
             case TEXT_TRANSFORM -> textService.transform((TextTransformRequest) request);
             case TEXT_STATS -> textService.stats((TextStatsRequest) request);
             case TEXT_REPLACE -> textService.replace((TextReplaceRequest) request);

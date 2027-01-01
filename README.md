@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1770%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1799%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1770 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1799 unit and integration tests)
 
 ---
 
@@ -205,6 +205,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |
 | `POST` | `/api/v1/utils/json/unescape` | Decode exactly one JSON string token back into the original text, rejecting non-string values, malformed escapes and trailing tokens with 400 `BAD_REQUEST`, journalled as `JSON_UNESCAPE` |
 | `POST` | `/api/v1/utils/json/summary` | Report the structural shape of one document: `rootType`, `maxDepth` (root = 1), `totalNodes`, per-node-type counts, `leafCount` and `distinctKeys`; malformed JSON, depth above 64 or more than 100,000 nodes are rejected with 400 `BAD_REQUEST`, journalled as `JSON_SUMMARY` |
+| `POST` | `/api/v1/utils/json/canonicalize` | Produce the RFC 8785 JSON Canonicalization Scheme representation of `json` as `canonicalJson` with its UTF-8 byte length `sizeBytes`; member names sorted by UTF-16 code units, array order preserved, no insignificant whitespace, minimal string escaping and ECMAScript number formatting; malformed JSON, trailing tokens, duplicate member names, unpaired UTF-16 surrogates, numbers that overflow binary64, depth above 64 or more than 100,000 nodes are rejected with 400 `BAD_REQUEST`, journalled as `JSON_CANONICALIZE`; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/text/transform` | Apply a deterministic case/format operation (`UPPER`, `LOWER`, `TITLE`, `CAMEL`, `SNAKE`, `KEBAB`, `SLUG`, `SENTENCE_CASE`, `REVERSE`, `TOGGLE_CASE`) to a string; results over the 1,000,000-character bound (UTF-16 units) are rejected with `400 BAD_REQUEST`, message `transformed result exceeds 1000000 characters`; journalled as `TEXT_TRANSFORM` |
 | `POST` | `/api/v1/utils/text/normalize` | Compose or decompose Unicode text with `java.text.Normalizer` in form `NFC`, `NFD`, `NFKC` or `NFKD` (matched case-insensitively), echoing the form, the result, `changed` and the code-point `length`; a result that would exceed the 1,000,000-character bound is rejected with `400 BAD_REQUEST`; journalled as `TEXT_NORMALIZE` |
 | `POST` | `/api/v1/utils/text/stats` | Count characters, non-whitespace characters, words, lines and sentences (code-point aware); `text` is required, non-blank and bounded at 1,000,000 characters (`400 VALIDATION_ERROR` past it); journalled as `TEXT_STATS` |
@@ -2624,14 +2625,14 @@ curl -X POST http://localhost:8080/api/v1/utils/json/summary \
 
 ## 🧾 Operation Journal & Replay Verification
 
-All fifty-six journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
+All fifty-seven journalled utility operations — `datetime/convert`, `datetime/diff`, `datetime/current`,
 `datetime/shift`, `datetime/duration`, `datetime/business-days`, `datetime/business-days/between`, `datetime/range`,
 `datetime/overlap`, `datetime/cron-next`, `datetime/parse`, `crypto/hash`, `crypto/hmac/verify`,
 `crypto/base64`, `crypto/base32`, `crypto/base58`, `crypto/base85`, `crypto/base45`, `crypto/hex`, `crypto/checksum`, `crypto/url`, `crypto/url/parse`, `crypto/jwt/decode`, `crypto/jwt/verify`, `crypto/jwt/sign`, `crypto/uuid`, `crypto/uuid/v3`, `crypto/uuid/v5`, `json/format`,
 `json/validate`, `json/query`, `json/flatten`, `json/unflatten`, `json/merge-patch`, `json/pointer`,
 `json/escape`, `json/unescape`,
 `json/to-csv`, `json/from-csv`, `json/csv-to-json`, `json/to-ndjson`, `json/from-ndjson`, `json/diff`,
-`json/patch/generate`, `json/summary`,
+`json/patch/generate`, `json/summary`, `json/canonicalize`,
 `text/transform`, `text/stats`, `text/replace`, `text/html-entities`, `text/word-frequency`, `text/similarity`,
 `text/diff`, `text/matches`, `text/wrap`, `text/lines`, `text/pad` — are recorded in a **bounded
 in-memory journal** so a failed

@@ -7,7 +7,7 @@
 
 ## 1. Overview
 The **Util Tools API Server** is a lightweight, high-performance RESTful utility service built from scratch using
-**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **134 HTTP routes** under
+**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **137 HTTP routes** under
 `/api/v1/utils`, grouped into the tool families of §2. Every state-changing utility call is journalled through
 `AuditJournalService` (§4.4), every response uses the envelope of §4.1, and every route, DTO and operation type named
 below is verified against the shipped sources by `tools/check_design_spec.sh`.
@@ -71,6 +71,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/json/to-ndjson` → `JsonToNdjsonResponse`, journal `JSON_TO_NDJSON`.
    - `POST /api/v1/utils/json/from-ndjson` → `JsonFromNdjsonResponse`, journal `JSON_FROM_NDJSON`.
    - `POST /api/v1/utils/json/diff` → `JsonDiffResponse`, journal `JSON_DIFF`.
+   - `POST /api/v1/utils/json/canonicalize` → `JsonCanonicalizeResponse`, journal `JSON_CANONICALIZE`.
 
 4. **Text Processing (`/api/v1/utils/text`)**:
    - Line, word and regex work on raw text without leaving the shell pipeline.
@@ -317,6 +318,8 @@ com.example.utiltools/
 ├── json/
 │   ├── controller/JsonController.java
 │   ├── dto/
+│   │   ├── JsonCanonicalizeRequest.java
+│   │   ├── JsonCanonicalizeResponse.java
 │   │   ├── JsonCsvRequest.java
 │   │   ├── JsonCsvResponse.java
 │   │   ├── JsonDiffDetail.java
@@ -1060,6 +1063,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 134 | `POST /api/v1/utils/crypto/aes/decrypt` | `CryptoController.aesDecrypt` | `@PostMapping("/aes/decrypt")` | `AesDecryptRequest` | `AesDecryptResponse` | `CRYPTO_AES_DECRYPT` |
 | 135 | `POST /api/v1/utils/contact/submissions/{id}/deadline/extend` | `ContactController.extendDeadline` | `@PostMapping("/{id}/deadline/extend")` | `ContactDeadlineExtendRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
 | 136 | `GET /api/v1/utils/contact/submissions/deadline-extensions` | `ContactController.deadlineExtensions` | `@GetMapping("/deadline-extensions")` | `—` | `ContactDeadlineExtensionLogResponse` | `—` |
+| 137 | `POST /api/v1/utils/json/canonicalize` | `JsonController.canonicalize` | `@PostMapping("/canonicalize")` | `JsonCanonicalizeRequest` | `JsonCanonicalizeResponse` | `JSON_CANONICALIZE` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1142,6 +1146,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `JSON_DIFF` | true | `POST /api/v1/utils/json/diff` |
 | `JSON_POINTER` | true | `POST /api/v1/utils/json/pointer` |
 | `JSON_SUMMARY` | true | `POST /api/v1/utils/json/summary` |
+| `JSON_CANONICALIZE` | true | `POST /api/v1/utils/json/canonicalize` |
 | `JSON_PATCH_GENERATE` | true | `POST /api/v1/utils/json/patch/generate` |
 | `TEXT_TRANSFORM` | true | `POST /api/v1/utils/text/transform` |
 | `TEXT_STATS` | true | `POST /api/v1/utils/text/stats` |

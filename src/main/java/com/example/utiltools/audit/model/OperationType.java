@@ -69,6 +69,9 @@ public enum OperationType {
     JSON_ESCAPE(true),
     JSON_UNESCAPE(true),
     JSON_SUMMARY(true),
+    // A pure function of the retained request (no clock, no randomness, no secret): the JCS byte
+    // sequence replays identically, so a stored entry verifies as VERIFIED byte-for-byte.
+    JSON_CANONICALIZE(true),
     TEXT_TRANSFORM(true),
     TEXT_STATS(true),
     TEXT_REPLACE(true),
