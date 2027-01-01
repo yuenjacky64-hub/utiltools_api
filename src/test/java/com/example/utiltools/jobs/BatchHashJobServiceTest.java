@@ -2383,14 +2383,23 @@ class BatchHashJobServiceTest {
         }
     }
 
-    /** Snapshot of the {@code idempotencyIndex} (key -> jobId), read like {@link #registryKeys(String)}. */
+    /**
+     * Snapshot of the {@code idempotencyIndex}, projected to (caller-supplied key -> jobId).
+     *
+     * <p>UTILTOOLS-244: the live index is keyed by the composite {@code (client, key)} pair, so the
+     * projection drops the client component. Every caller of this helper is single-client, so the
+     * projection is lossless and the assertions keep their original meaning.
+     */
     private Map<String, String> idempotencyIndexView() {
         try {
             Field field = BatchHashJobService.class.getDeclaredField("idempotencyIndex");
             field.setAccessible(true);
             @SuppressWarnings("unchecked")
-            Map<String, String> map = (Map<String, String>) field.get(service);
-            return Map.copyOf(map);
+            Map<BatchHashJobService.ClientScopedKey, String> map =
+                    (Map<BatchHashJobService.ClientScopedKey, String>) field.get(service);
+            Map<String, String> byKey = new LinkedHashMap<>();
+            map.forEach((scoped, jobId) -> byKey.put(scoped.idempotencyKey(), jobId));
+            return Map.copyOf(byKey);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("Cannot read BatchHashJobService.idempotencyIndex", e);
         }
@@ -3076,8 +3085,16 @@ class BatchHashJobServiceTest {
             Field field = BatchHashJobService.class.getDeclaredField(fieldName);
             field.setAccessible(true);
             @SuppressWarnings("unchecked")
-            Map<String, ?> map = (Map<String, ?>) field.get(service);
-            return Set.copyOf(map.keySet());
+            Map<?, ?> map = (Map<?, ?>) field.get(service);
+            Set<String> keys = new HashSet<>();
+            for (Object key : map.keySet()) {
+                // UTILTOOLS-244: the idempotency index is keyed by the composite (client, key) pair;
+                // these single-client assertions read the caller key component.
+                keys.add("idempotencyIndex".equals(fieldName)
+                        ? ((BatchHashJobService.ClientScopedKey) key).idempotencyKey()
+                        : (String) key);
+            }
+            return Set.copyOf(keys);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("Cannot read BatchHashJobService." + fieldName, e);
         }

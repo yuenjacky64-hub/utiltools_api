@@ -54,7 +54,9 @@ public class BatchJobController {
                     + "deadline answers 409 IDEMPOTENCY_CONFLICT, while the same effective deadline (explicit or "
                     + "taken from the configured server default) still deduplicates to one job. When no deadline "
                     + "applies the response carries no deadlineAt and the pre-existing duplicate-submission "
-                    + "behaviour is unchanged")
+                    + "behaviour is unchanged. The idempotencyKey is scoped to the resolved caller identity, so the "
+                    + "same key submitted by a different client never replays, conflicts with or overwrites "
+                    + "another client's job")
     public ResponseEntity<ApiResponse<BatchHashJobResponse>> submit(@Valid @RequestBody BatchHashRequest request,
             HttpServletRequest httpServletRequest) {
         // The per-client admission quota is charged to the identity the rate limiter resolves, so a

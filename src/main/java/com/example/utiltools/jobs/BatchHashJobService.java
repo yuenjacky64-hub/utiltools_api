@@ -35,6 +35,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Map;
 import java.util.Set;
@@ -303,7 +304,13 @@ public class BatchHashJobService {
     private volatile AuditJournalService journal;
 
     private final ConcurrentHashMap<String, MutableJob> jobs = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> idempotencyIndex = new ConcurrentHashMap<>();
+    /**
+     * Idempotency mapping scoped to the caller identity (REQ-01). The key is a collision-free pair
+     * rather than a concatenated string, so two callers reusing the same raw key can never resolve
+     * to, conflict with or shadow each other's job.
+     */
+    private final ConcurrentHashMap<ClientScopedKey, String> idempotencyIndex =
+            new ConcurrentHashMap<>();
     private final Object registryLock = new Object();
 
     /**
@@ -841,6 +848,19 @@ public class BatchHashJobService {
     }
 
     /**
+     * Composite idempotency identity: (normalized client identity, caller-supplied key). Record
+     * equality is injective on the pair, so no delimiter can forge one caller's mapping from
+     * another's (REQ-01); the client component is the same normalized value the quota counter and
+     * admission gate are charged to (INV-CSK-1). Neither component is ever logged or echoed.
+     */
+    record ClientScopedKey(String clientKey, String idempotencyKey) {
+        ClientScopedKey {
+            Objects.requireNonNull(clientKey, "clientKey");
+            Objects.requireNonNull(idempotencyKey, "idempotencyKey");
+        }
+    }
+
+    /**
      * REQ-01: the live snapshot of the process-wide admission suspension gate. Read under
      * {@link #registryLock} so it can never observe a half-applied suspend or resume; the read
      * mutates nothing, gates nothing and opens and closes no journal entry (INV-AG-3).
@@ -1147,8 +1167,11 @@ public class BatchHashJobService {
                 effectiveDeadlineSeconds);
 
         synchronized (registryLock) {
-            if (key != null) {
-                String existingJobId = idempotencyIndex.get(key);
+            // REQ-01: looked up, registered and rolled back under the same composite, so the index
+            // is per client and the caller's own key stays the only thing that can hit its row.
+            ClientScopedKey scoped = scopedKey(quotaKey, key);
+            if (scoped != null) {
+                String existingJobId = idempotencyIndex.get(scoped);
                 if (existingJobId != null) {
                     MutableJob existing = jobs.get(existingJobId);
                     if (existing != null) {
@@ -1164,7 +1187,7 @@ public class BatchHashJobService {
                     // removal of its mapping, but a mapping can still outlive its row (a rollout, a
                     // legacy row). Drop it so this key starts exactly one new job instead of
                     // answering a 404-id snapshot forever.
-                    idempotencyIndex.remove(key, existingJobId);
+                    idempotencyIndex.remove(scoped, existingJobId);
                 }
             }
 
@@ -1204,8 +1227,8 @@ public class BatchHashJobService {
             activeJobsByClient.merge(quotaKey, 1, Integer::sum);
             reservedCapacity++; // one global capacity unit per accepted attempt (REQ-02)
             job.quotaReserved.set(true);
-            if (key != null) {
-                idempotencyIndex.put(key, job.jobId);
+            if (scoped != null) {
+                idempotencyIndex.put(scoped, job.jobId);
             }
             jobs.put(job.jobId, job);
 
@@ -1225,8 +1248,8 @@ public class BatchHashJobService {
                 // Rollback must undo BOTH registrations: the idempotency index stores job ids
                 // (String), so the conditional remove must be given the id, not the job object.
                 jobs.remove(job.jobId, job);
-                if (key != null) {
-                    idempotencyIndex.remove(key, job.jobId);
+                if (scoped != null) {
+                    idempotencyIndex.remove(scoped, job.jobId);
                 }
                 // A rejected submission never started, so it must leave no correlation behind either.
                 job.attemptRequestIds.remove(1);
@@ -1269,6 +1292,23 @@ public class BatchHashJobService {
 
     private static String normalizeClientKey(String clientKey) {
         return (clientKey == null || clientKey.isBlank()) ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
+    }
+
+    /**
+     * REQ-01: the qualified idempotency identity of a submission. The client component goes through
+     * {@link #normalizeClientKey(String)}, i.e. exactly the normalization the quota counter and the
+     * admission gate are charged to (INV-CSK-1), and a missing caller key still means "no
+     * idempotency" ({@code null}, never registered).
+     */
+    private static ClientScopedKey scopedKey(String clientKey, String idempotencyKey) {
+        return idempotencyKey == null
+                ? null
+                : new ClientScopedKey(normalizeClientKey(clientKey), idempotencyKey);
+    }
+
+    /** Row overload: the mapping this row owns, or {@code null} when it carries no key. */
+    private static ClientScopedKey scopedKey(MutableJob job) {
+        return scopedKey(job.clientKey, job.idempotencyKey);
     }
 
     /**
@@ -2764,8 +2804,11 @@ public class BatchHashJobService {
                             && job.completedAt.isBefore(cutoff);
                     if (evictable && jobs.remove(job.jobId, job)) {
                         evicted++;
-                        if (job.idempotencyKey != null) {
-                            idempotencyIndex.remove(job.idempotencyKey, job.jobId);
+                        // REQ-04: removal by the row's own composite and its own job id, so evicting
+                        // this client's row can never drop another client's mapping for the same key.
+                        ClientScopedKey scoped = scopedKey(job);
+                        if (scoped != null) {
+                            idempotencyIndex.remove(scoped, job.jobId);
                         }
                         // No quota release here on purpose: every terminal status above was written
                         // together with the reservation claim, so a terminal job holds no slot.
@@ -2832,10 +2875,11 @@ public class BatchHashJobService {
                 if (!isTerminal(victim.status) || !jobs.remove(victim.jobId, victim)) {
                     continue;
                 }
-                if (victim.idempotencyKey != null) {
+                ClientScopedKey scoped = scopedKey(victim);
+                if (scoped != null) {
                     // Conditional on purpose: a same-key resubmission may already have repointed the
                     // index at a newer job, and eviction must never drop that newer mapping.
-                    idempotencyIndex.remove(victim.idempotencyKey, victim.jobId);
+                    idempotencyIndex.remove(scoped, victim.jobId);
                 }
                 // No quota release, no surviving-job mutation: a terminal row holds no slot and the
                 // snapshots, attempt histories, checkpoints and audit entries of other rows stay put.

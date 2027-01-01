@@ -1018,9 +1018,19 @@ class ContactSubmissionServiceTest {
         return readField(service, "submissions");
     }
 
-    /** The live {@code idempotencyIndex}, so a purge test can assert the key really was released. */
+    /**
+     * The live {@code idempotencyIndex}, projected to (caller-supplied key -> submission id), so a
+     * purge test can assert the key really was released.
+     *
+     * <p>UTILTOOLS-244: the live index is keyed by the composite {@code (client, key)} pair; every
+     * caller of this helper is single-client, so dropping the client component is lossless.
+     */
     private Map<String, String> idempotencyIndex() {
-        return readField(service, "idempotencyIndex");
+        Map<ContactSubmissionService.ClientScopedKey, String> index =
+                readField(service, "idempotencyIndex");
+        Map<String, String> byKey = new LinkedHashMap<>();
+        index.forEach((scoped, submissionId) -> byKey.put(scoped.idempotencyKey(), submissionId));
+        return byKey;
     }
 
     /** Every row's observable state, so a purity assertion is a single map comparison. */
@@ -2091,9 +2101,9 @@ class ContactSubmissionServiceTest {
 
         assertThat(service.get(dead.id())).isEqualTo(before);
         Map<String, Object> submissions = readField(service, "submissions");
-        Map<String, String> index = readField(service, "idempotencyIndex");
         assertThat(submissions).containsKey(dead.id());
-        assertThat(index).containsEntry("k-rollback", dead.id());
+        // UTILTOOLS-244: the live index is keyed by the composite (client, key) pair.
+        assertThat(idempotencyIndex()).containsEntry("k-rollback", dead.id());
         assertThat((Object) readField(submissions.get(dead.id()), "redrives")).isEqualTo(0);
         assertThat((Object) readField(service, "pendingAttempts")).isEqualTo(2); // the fillers hold both slots
         // Let the fillers finish so their audit entries close as SUCCEEDED and the slots come back.

@@ -626,9 +626,16 @@ class ContactDispatchGateServiceTest {
         return readField(service, "submissions");
     }
 
-    /** The live {@code idempotencyIndex}. */
+    /**
+     * The live {@code idempotencyIndex}, projected to (caller-supplied key -> submission id). Every
+     * caller is single-client, so dropping the composite client component is lossless.
+     */
     private Map<String, String> idempotencyIndex() {
-        return readField(service, "idempotencyIndex");
+        Map<ContactSubmissionService.ClientScopedKey, String> index =
+                readField(service, "idempotencyIndex");
+        Map<String, String> byKey = new LinkedHashMap<>();
+        index.forEach((scoped, submissionId) -> byKey.put(scoped.idempotencyKey(), submissionId));
+        return byKey;
     }
 
     private Object rowOf(String id) {
