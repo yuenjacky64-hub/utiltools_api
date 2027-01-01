@@ -7,7 +7,7 @@
 
 ## 1. Overview
 The **Util Tools API Server** is a lightweight, high-performance RESTful utility service built from scratch using
-**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **137 HTTP routes** under
+**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **139 HTTP routes** under
 `/api/v1/utils`, grouped into the tool families of §2. Every state-changing utility call is journalled through
 `AuditJournalService` (§4.4), every response uses the envelope of §4.1, and every route, DTO and operation type named
 below is verified against the shipped sources by `tools/check_design_spec.sh`.
