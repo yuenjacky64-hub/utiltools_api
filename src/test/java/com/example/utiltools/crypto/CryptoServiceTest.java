@@ -216,11 +216,84 @@ class CryptoServiceTest {
     }
 
     @Test
+    @DisplayName("Should generate the NIST SHA-512/224 and SHA-512/256 vectors for 'abc' and canonicalise the aliases")
+    void hashSha512TruncatedKnownVectorsAndAliases() {
+        HashResponse sha512_224 = cryptoService.hash(new HashRequest("SHA-512/224", "abc", null));
+
+        assertThat(sha512_224.algorithm()).isEqualTo("SHA-512/224");
+        assertThat(sha512_224.isHmac()).isFalse();
+        assertThat(sha512_224.digest())
+                .isEqualTo("4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa")
+                .hasSize(56);
+
+        HashResponse sha512_256 = cryptoService.hash(new HashRequest("SHA-512/256", "abc", null));
+
+        assertThat(sha512_256.algorithm()).isEqualTo("SHA-512/256");
+        assertThat(sha512_256.isHmac()).isFalse();
+        assertThat(sha512_256.digest())
+                .isEqualTo("53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23")
+                .hasSize(64);
+
+        // SHA512/224 and sha-512/224 are the same algorithm as SHA-512/224 and report the canonical name.
+        HashResponse aliased224 = cryptoService.hash(new HashRequest("SHA512/224", "abc", null));
+        HashResponse lowerCased224 = cryptoService.hash(new HashRequest("sha-512/224", "abc", null));
+
+        assertThat(aliased224.algorithm()).isEqualTo("SHA-512/224");
+        assertThat(aliased224.isHmac()).isFalse();
+        assertThat(aliased224.digest()).isEqualTo(sha512_224.digest());
+        assertThat(lowerCased224.algorithm()).isEqualTo("SHA-512/224");
+        assertThat(lowerCased224.digest()).isEqualTo(sha512_224.digest());
+
+        // SHA512/256 and sha512/256 are the same algorithm as SHA-512/256.
+        HashResponse aliased256 = cryptoService.hash(new HashRequest("SHA512/256", "abc", null));
+        HashResponse lowerCased256 = cryptoService.hash(new HashRequest("sha512/256", "abc", null));
+
+        assertThat(aliased256.algorithm()).isEqualTo("SHA-512/256");
+        assertThat(aliased256.isHmac()).isFalse();
+        assertThat(aliased256.digest()).isEqualTo(sha512_256.digest());
+        assertThat(lowerCased256.algorithm()).isEqualTo("SHA-512/256");
+        assertThat(lowerCased256.digest()).isEqualTo(sha512_256.digest());
+    }
+
+    @Test
+    @DisplayName("Should report HmacSHA512/224 and HmacSHA512/256 and match the JDK Mac reference byte for byte")
+    void sha512TruncatedHmacMatchesJdkReference() throws Exception {
+        String[][] cases = {
+                {"SHA512/224", "HmacSHA512/224",
+                        "f5f48b642f50a49ac54b963fc6ed8e5c9163a2e5e1124a95675c6ee3"},
+                {"SHA-512/256", "HmacSHA512/256",
+                        "f5ed9d4a4ddbfa7e4068e252a4fb4cca842b3a269a495118c841a1b430451dac"}
+        };
+
+        for (String[] testCase : cases) {
+            HashResponse hmac = cryptoService.hash(new HashRequest(testCase[0], "abc", "secret-key"));
+
+            assertThat(hmac.algorithm()).isEqualTo(testCase[1]);
+            assertThat(hmac.isHmac()).isTrue();
+            assertThat(hmac.digest()).isEqualTo(testCase[2]);
+
+            // Independent JDK reference: a fresh Mac over the same UTF-8 content and key.
+            Mac reference = Mac.getInstance(testCase[1]);
+            reference.init(new SecretKeySpec("secret-key".getBytes(StandardCharsets.UTF_8), testCase[1]));
+            String expected = java.util.HexFormat.of()
+                    .formatHex(reference.doFinal("abc".getBytes(StandardCharsets.UTF_8)));
+
+            assertThat(hmac.digest()).isEqualTo(expected);
+
+            // The verify path reuses the same canonicalisation and HMAC name.
+            HmacVerifyResponse verdict =
+                    cryptoService.hmacVerify(new HmacVerifyRequest(testCase[0], "abc", "secret-key", expected));
+            assertThat(verdict.algorithm()).isEqualTo(testCase[1]);
+            assertThat(verdict.valid()).isTrue();
+        }
+    }
+
+    @Test
     @DisplayName("Should reject an unsupported hash algorithm")
     void rejectUnsupportedAlgorithm() {
         assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA-512X", "abc", null)))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Unsupported hash algorithm: SHA-512X. Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1.");
+                .hasMessage("Unsupported hash algorithm: SHA-512X. Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224, SHA-512/256, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1.");
         assertThatThrownBy(() -> cryptoService.hash(new HashRequest("SHA3-224", "abc", null)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unsupported hash algorithm");

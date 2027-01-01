@@ -348,7 +348,8 @@ public class CryptoService {
      * Verifies a presented HMAC signature over {@code content} in constant time.
      *
      * <p>Reuses {@link #hash} algorithm normalisation, so the accepted aliases are identical: {@code SHA-256},
-     * {@code SHA256}, {@code SHA-224}, {@code SHA224}, {@code SHA-384}, {@code SHA-512}, {@code SHA-1},
+     * {@code SHA256}, {@code SHA-224}, {@code SHA224}, {@code SHA-384}, {@code SHA-512}, {@code SHA512/224},
+     * {@code SHA-512/224}, {@code SHA512/256}, {@code SHA-512/256}, {@code SHA-1},
      * {@code MD5}. The digest is {@code HmacS...} over the UTF-8 {@code content} keyed with the UTF-8
      * {@code secretKey}; the hex {@code signature} (trimmed, case-insensitive, even length) is decoded
      * strictly and compared with {@link MessageDigest#isEqual(byte[], byte[])} — never with
@@ -2227,12 +2228,14 @@ public class CryptoService {
             case "SHA256", "SHA-256" -> "SHA-256";
             case "SHA384", "SHA-384" -> "SHA-384";
             case "SHA512", "SHA-512" -> "SHA-512";
+            case "SHA512/224", "SHA-512/224" -> "SHA-512/224";
+            case "SHA512/256", "SHA-512/256" -> "SHA-512/256";
             case "SHA1", "SHA-1" -> "SHA-1";
             case "MD5" -> "MD5";
             case "SHA3-256" -> "SHA3-256";
             case "SHA3-384" -> "SHA3-384";
             case "SHA3-512" -> "SHA3-512";
-            default -> throw new IllegalArgumentException("Unsupported hash algorithm: " + raw + ". Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1.");
+            default -> throw new IllegalArgumentException("Unsupported hash algorithm: " + raw + ". Supported: SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224, SHA-512/256, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1.");
         };
     }
 
@@ -2241,13 +2244,17 @@ public class CryptoService {
      *
      * <p>The SHA-3 family keeps its hyphen in the JCE name ({@code HmacSHA3-256}, {@code HmacSHA3-384},
      * {@code HmacSHA3-512}); the historical hyphen-stripping expression would produce the invalid
-     * {@code HmacSHA3256}. Every other algorithm reproduces that expression's output byte-for-byte.
+     * {@code HmacSHA3256}. The truncated SHA-512 digests keep their slash in the JCE name
+     * ({@code HmacSHA512/224}, {@code HmacSHA512/256}) and are pinned here for the same reason.
+     * Every other algorithm reproduces that expression's output byte-for-byte.
      */
     private static String hmacAlgorithmFor(String standardAlgorithm) {
         return switch (standardAlgorithm) {
             case "SHA3-256" -> "HmacSHA3-256";
             case "SHA3-384" -> "HmacSHA3-384";
             case "SHA3-512" -> "HmacSHA3-512";
+            case "SHA-512/224" -> "HmacSHA512/224";
+            case "SHA-512/256" -> "HmacSHA512/256";
             default -> "Hmac" + standardAlgorithm.replace("-", "");
         };
     }

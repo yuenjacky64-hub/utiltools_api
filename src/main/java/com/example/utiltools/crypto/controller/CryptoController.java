@@ -73,14 +73,14 @@ public class CryptoController {
     }
 
     @PostMapping("/hash")
-    @Operation(summary = "Generate cryptographic hash digest", description = "Computes SHA-224, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1 or HMAC digests")
+    @Operation(summary = "Generate cryptographic hash digest", description = "Computes SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224, SHA-512/256, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1 or HMAC digests")
     public ApiResponse<HashResponse> hash(@Valid @RequestBody HashRequest request) {
         HashResponse result = auditedOperations.hash(request);
         return ApiResponse.success(result, "Hash generated successfully");
     }
 
     @PostMapping("/hmac/verify")
-    @Operation(summary = "Verify an HMAC signature in constant time", description = "Computes HmacSHA-224/256/384/512, HmacSHA3-256/384/512, HmacSHA-1 or HmacMD5 over the UTF-8 content with the UTF-8 secretKey and compares it to the presented hex signature with MessageDigest.isEqual; answers valid=true only on an exact match")
+    @Operation(summary = "Verify an HMAC signature in constant time", description = "Computes HmacSHA-224/256/384/512, HmacSHA512/224/256, HmacSHA3-256/384/512, HmacSHA-1 or HmacMD5 over the UTF-8 content with the UTF-8 secretKey and compares it to the presented hex signature with MessageDigest.isEqual; answers valid=true only on an exact match")
     public ApiResponse<HmacVerifyResponse> hmacVerify(@Valid @RequestBody HmacVerifyRequest request) {
         HmacVerifyResponse result = auditedOperations.hmacVerify(request);
         return ApiResponse.success(result, "HMAC verification complete");
