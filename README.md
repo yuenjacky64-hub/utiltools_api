@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1867%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1875%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1867 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1875 unit and integration tests)
 
 ---
 
@@ -198,8 +198,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/csv-to-json` | Import CSV into a JSON array of objects with an optional `delimiter` and optional `headerMapping` header renames; first record supplies the keys, malformed CSV returns 400; journalled as `JSON_CSV_TO_JSON` |
 | `POST` | `/api/v1/utils/json/to-csv` | Export a flat-object JSON array as RFC 4180 CSV/TSV: first-seen header union, CRLF-separated records and quoted cells; rejects nested values |
 | `POST` | `/api/v1/utils/json/from-csv` | Import RFC 4180 CSV/TSV into a string-valued JSON array; hasHeader defaults to true, a UTF-8 BOM is tolerated and malformed text is rejected |
-| `POST` | `/api/v1/utils/json/flatten` | Collapse a JSON object tree into separator-joined dot-path keys in insertion order; reports leaf count and depth, rejecting keys that already carry the separator; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
-| `POST` | `/api/v1/utils/json/unflatten` | Rebuild a nested object from separator-joined keys; rejects conflicting paths such as a with a.b, depth above 64 and more than 10000 keys; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/flatten` | Collapse a JSON object tree into separator-joined dot-path keys in insertion order; reports leaf count and depth, rejecting keys that already carry the separator; the optional `separator` defaults to `.`, is at most 8 characters, and a blank or over-8-character `separator` fails with `400 VALIDATION_ERROR` before the call is journalled; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/unflatten` | Rebuild a nested object from separator-joined keys; rejects conflicting paths such as a with a.b, depth above 64 and more than 10000 keys; the optional `separator` defaults to `.`, is at most 8 characters, and a blank or over-8-character `separator` fails with `400 VALIDATION_ERROR` before the call is journalled; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/diff` | Compare two JSON documents and report `added`, `removed` and `changed` paths (with old/new values and a pinned `summary`) at any nesting level, journalled as `JSON_DIFF`; `jsonA` and `jsonB` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/pointer` | Resolve one RFC 6901 JSON Pointer (`/a/b/0`, `~1` = `/`, `~0` = `~`, `""` = whole document) and report the addressed node with its `valueType`, journalled as `JSON_POINTER`; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/escape` | Turn arbitrary text into a complete, quoted JSON string literal (`escaped` includes the surrounding quotes) with its code-point `length`, journalled as `JSON_ESCAPE` |

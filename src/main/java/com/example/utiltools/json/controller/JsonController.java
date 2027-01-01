@@ -102,6 +102,8 @@ public class JsonController {
     @Operation(summary = "Flatten JSON into dot-path keys", description = "Collapses an object tree into separator-joined key/value pairs while preserving insertion order. "
             + "Arrays and empty objects stay untouched leaf values, keyCount counts leaves and maxDepth counts path segments; "
             + "a key that already contains the separator is rejected so the result can always be unflattened back. "
+            + "The optional separator defaults to '.', is limited to 8 characters, and a blank or over-8-character "
+            + "separator is rejected with 400 VALIDATION_ERROR before the call is journalled. "
             + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonFlattenResponse> flatten(@Valid @RequestBody JsonFlattenRequest request) {
         JsonFlattenResponse result = auditedOperations.flatten(request);
@@ -110,7 +112,9 @@ public class JsonController {
 
     @PostMapping("/unflatten")
     @Operation(summary = "Unflatten dot-path keys into JSON", description = "Rebuilds a nested object from separator-joined keys. "
-            + "Blank or overlong separators, empty path segments, non-object roots, conflicting paths such as 'a' together with 'a.b', "
+            + "The optional separator defaults to '.', is limited to 8 characters, and a blank or over-8-character "
+            + "separator is rejected with 400 VALIDATION_ERROR before the call is journalled. "
+            + "Empty path segments, non-object roots, conflicting paths such as 'a' together with 'a.b', "
             + "depth above 64 and more than 10000 keys are rejected with 400 BAD_REQUEST. "
             + "A json field longer than 1000000 characters is rejected with 400 VALIDATION_ERROR.")
     public ApiResponse<JsonUnflattenResponse> unflatten(@Valid @RequestBody JsonUnflattenRequest request) {
