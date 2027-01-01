@@ -205,6 +205,81 @@ public class BatchJobController {
                 "Job force-cancelled"));
     }
 
+    @PostMapping("/{jobId}/pause")
+    @Operation(summary = "Pause a batch hash job",
+            description = "Operator-fenced pause of one job: it preserves the checkpoint prefix and the per-item "
+                    + "success/failure indices, clears the execution lease and heartbeat, releases the global "
+                    + "reserved-capacity unit and the per-client running slot exactly once and keeps the per-client "
+                    + "quota charge. A QUEUED job answers 202 with status PAUSED immediately: its lane entry is "
+                    + "withdrawn and its capacity released. A RUNNING job answers 202 with status PAUSING and its "
+                    + "worker stops at the next item boundary before hashing another item, then moves "
+                    + "PAUSING -> PAUSED; completion, failure, deadline expiry, cancellation and the drain may each "
+                    + "still win from PAUSING. The body carries expectedAttempt (the attempt the operator observed, "
+                    + "1-based) and a reason of 1..200 printable characters; the reason is validated and never "
+                    + "stored, journalled or echoed. 400 VALIDATION_ERROR for an absent, null or non-positive "
+                    + "expectedAttempt or an absent, blank, oversized or control-bearing reason, 404 JOB_NOT_FOUND "
+                    + "for an unknown or evicted id, and 409 JOB_PAUSE_CONFLICT for a stale expectedAttempt "
+                    + "(checked first) or a job that is neither QUEUED nor RUNNING; every refusal leaves the "
+                    + "snapshot, the checkpoint, the quota counters and the audit journal unchanged")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "202",
+                    description = "PAUSING (RUNNING job, worker stops at the next item boundary) or PAUSED "
+                            + "(QUEUED job, paused immediately) with the current job snapshot"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                    description = "VALIDATION_ERROR - expectedAttempt is missing, null or below 1, or reason is "
+                            + "missing, blank, longer than 200 characters or contains a control character"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                    description = "JOB_NOT_FOUND - unknown or already evicted job id"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                    description = "JOB_PAUSE_CONFLICT - stale expectedAttempt or a job that is neither QUEUED "
+                            + "nor RUNNING; nothing is mutated")
+    })
+    public ResponseEntity<ApiResponse<BatchHashJobResponse>> pause(@PathVariable String jobId,
+            @Valid @RequestBody JobPauseRequest request) {
+        // 202, not 200: pause is not terminal, and a RUNNING job is only PAUSING until its worker reaches
+        // the item boundary.
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(ApiResponse.success(
+                jobService.pause(jobId, request.expectedAttempt(), request.reason()),
+                "Job pause accepted"));
+    }
+
+    @PostMapping("/{jobId}/resume")
+    @Operation(summary = "Resume a paused batch hash job",
+            description = "Operator-fenced resume of a PAUSED job: under the registry lock the existing global "
+                    + "and per-client admission gates are re-checked and one global reserved-capacity unit is "
+                    + "reserved, then the same attempt (attempt number unchanged) is re-enqueued into the same "
+                    + "client lane as QUEUED and deadlineAt is shifted by the paused duration. The body carries "
+                    + "expectedAttempt (1-based) and a reason of 1..200 printable characters; the reason is "
+                    + "validated and never stored, journalled or echoed. 400 VALIDATION_ERROR on the same terms as "
+                    + "pause, 404 JOB_NOT_FOUND for an unknown or evicted id, 409 JOB_PAUSE_CONFLICT for a stale "
+                    + "expectedAttempt (checked first) or a job that is not PAUSED, 409 JOB_ADMISSION_SUSPENDED "
+                    + "when the global or the relevant per-client admission gate is closed, and 429 QUEUE_FULL "
+                    + "when the reserved-capacity bound or the lane refuses the admission; every refusal leaves "
+                    + "the job PAUSED with identical snapshot, pausedAt, deadlineAt, checkpoint, quota and no "
+                    + "leaked lane entry or capacity reservation")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "202",
+                    description = "QUEUED at the same attempt in the same client lane, with deadlineAt shifted "
+                            + "by the paused duration and pausedAt cleared"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                    description = "VALIDATION_ERROR - expectedAttempt is missing, null or below 1, or reason is "
+                            + "missing, blank, longer than 200 characters or contains a control character"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                    description = "JOB_NOT_FOUND - unknown or already evicted job id"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                    description = "JOB_PAUSE_CONFLICT - stale expectedAttempt or a job that is not PAUSED; "
+                            + "JOB_ADMISSION_SUSPENDED - the global or per-client admission gate is closed"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                    description = "QUEUE_FULL - the reserved-capacity bound or the client lane refused the "
+                            + "admission; the job stays PAUSED")
+    })
+    public ResponseEntity<ApiResponse<BatchHashJobResponse>> resume(@PathVariable String jobId,
+            @Valid @RequestBody JobResumeRequest request) {
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(ApiResponse.success(
+                jobService.resume(jobId, request.expectedAttempt(), request.reason()),
+                "Job resume accepted"));
+    }
+
     @DeleteMapping("/{jobId}")
     @Operation(summary = "Cancel a batch hash job",
             description = "Cancellation is cooperative. A QUEUED job is withdrawn immediately (QUEUED -> CANCELLED); "

@@ -239,7 +239,10 @@ final class MaintenancePassTimeoutTest {
                 () -> guard.run(MaintenancePass.CONTACT_REAP_SCHEDULED,
                         otherCalls::incrementAndGet),
                 Instant.now().plusMillis(1));
-        awaitTrue(() -> otherCalls.get() == 1,
+        // the body increments the counter before the guard records the success row, so wait for
+        // both: polling only the counter races the guard's own bookkeeping under load
+        awaitTrue(() -> otherCalls.get() == 1
+                        && row(guard, MaintenancePass.CONTACT_REAP_SCHEDULED).succeeded() == 1,
                 "the second pass completed while the abandoned body was still blocked");
 
         assertThat(row(guard, MaintenancePass.CONTACT_REAP_SCHEDULED).succeeded()).isEqualTo(1);

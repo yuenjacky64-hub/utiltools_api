@@ -1344,6 +1344,172 @@ class BatchJobControllerTest {
     }
 
     /**
+     * DOD-17 / REQ-02: both new routes are proven end to end against a real service - the accepted
+     * 202 bodies (PAUSING, then QUEUED at the same attempt with {@code pausedAt} cleared), every 400
+     * VALIDATION_ERROR shape, 404 JOB_NOT_FOUND, 409 JOB_PAUSE_CONFLICT, 409 JOB_ADMISSION_SUSPENDED
+     * and a 429 QUEUE_FULL that succeeds once the reserved-capacity bound is freed again.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/pause and /resume - should serve both routes with every contract")
+    void pauseAndResumeRouteContracts() throws Exception {
+        GatedCryptoService crypto = new GatedCryptoService("pause-a", "pause-b", "pause-c");
+        TestClock clock = new TestClock(Instant.parse("2026-11-11T03:00:00Z"));
+        // One worker plus one queue slot: the reserved-capacity bound is two admitted jobs.
+        BatchHashJobService local = new BatchHashJobService(crypto, 1, 1, 300, 3, 30, 5000, 10,
+                1000, 3600L, 1000, 0, 0, clock);
+        doAnswer(invocation -> local.pause(invocation.getArgument(0), invocation.getArgument(1),
+                        invocation.getArgument(2)))
+                .when(jobService).pause(anyString(), anyInt(), anyString());
+        doAnswer(invocation -> local.resume(invocation.getArgument(0), invocation.getArgument(1),
+                        invocation.getArgument(2)))
+                .when(jobService).resume(anyString(), anyInt(), anyString());
+        try {
+            // 400: the record is validated before the service; none of these bodies reaches it.
+            for (String body : new String[] {
+                    "{}",
+                    """
+                            {"expectedAttempt": 0, "reason": "operator hold"}
+                            """,
+                    """
+                            {"expectedAttempt": 1, "reason": ""}
+                            """,
+                    """
+                            {"expectedAttempt": 1}
+                            """,
+                    "{\"expectedAttempt\": 1, \"reason\": \"" + "r".repeat(201) + "\"}",
+                    "{\"expectedAttempt\": 1, \"reason\": \"bad\\u0001char\"}"
+            }) {
+                mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/pause", "job-pause-contract")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+                mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/resume", "job-resume-contract")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+            }
+
+            // 404: an unknown id is the pre-existing JOB_NOT_FOUND, raised by the real service.
+            for (String route : new String[] {"pause", "resume"}) {
+                mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/" + route, "does-not-exist")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("""
+                                        {"expectedAttempt": 1, "reason": "operator hold"}
+                                        """))
+                        .andExpect(status().isNotFound())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("JOB_NOT_FOUND"));
+            }
+
+            // Accepted pause: a real RUNNING job parked inside the gate stops at the item boundary.
+            String jobId = local.submit(new BatchHashRequest("SHA-256",
+                            List.of("pause-a", "pause-b"), null, "contract-pause-key"),
+                    "198.51.100.9").jobId();
+            assertThat(crypto.awaitEntered("pause-a"))
+                    .as("the worker must park inside the gated first item")
+                    .isTrue();
+            awaitStatus(local, jobId, JobStatus.RUNNING);
+
+            mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/pause", jobId)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1, "reason": "operator hold"}
+                                    """))
+                    .andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message").value("Job pause accepted"))
+                    .andExpect(jsonPath("$.data.jobId").value(jobId))
+                    .andExpect(jsonPath("$.data.status").value("PAUSING"))
+                    .andExpect(jsonPath("$.data.pausedAt").isNotEmpty());
+
+            crypto.release("pause-a");
+            awaitStatus(local, jobId, JobStatus.PAUSED);
+            // A positive paused duration so the later resume shifts deadlineAt measurably.
+            clock.advanceSeconds(30);
+
+            // 409 JOB_PAUSE_CONFLICT: PAUSED is an illegal pause source, and a stale fence loses too.
+            for (String body : new String[] {
+                    """
+                            {"expectedAttempt": 1, "reason": "again"}
+                            """,
+                    """
+                            {"expectedAttempt": 2, "reason": "again"}
+                            """
+            }) {
+                mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/pause", jobId)
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isConflict())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("JOB_PAUSE_CONFLICT"));
+            }
+
+            // 409 JOB_ADMISSION_SUSPENDED: the global gate is closed while the job is PAUSED.
+            JobAdmissionGateResponse gate = local.suspendAdmission("maintenance window");
+            mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/resume", jobId)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1, "reason": "operator go"}
+                                    """))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("JOB_ADMISSION_SUSPENDED"));
+            local.resumeAdmission(gate.suspensionId());
+
+            // 429 QUEUE_FULL: one RUNNING and one QUEUED job fill the two-unit capacity bound.
+            String runningId = local.submit(new BatchHashRequest("SHA-256",
+                    List.of("pause-c", "pause-c-tail"), null, null), "198.51.100.10").jobId();
+            assertThat(crypto.awaitEntered("pause-c"))
+                    .as("the second admitted job must hold the worker")
+                    .isTrue();
+            String queuedId = local.submit(new BatchHashRequest("SHA-256", List.of("c-only"),
+                    null, null), "198.51.100.11").jobId();
+            BatchHashJobResponse beforeRefusal = local.getJob(jobId);
+
+            mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/resume", jobId)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1, "reason": "operator go"}
+                                    """))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
+
+            // The refusal leaves the job PAUSED with its paused markers intact.
+            BatchHashJobResponse afterRefusal = local.getJob(jobId);
+            assertThat(afterRefusal.status()).isEqualTo(JobStatus.PAUSED);
+            assertThat(afterRefusal.pausedAt()).isEqualTo(beforeRefusal.pausedAt());
+            assertThat(afterRefusal.deadlineAt()).isEqualTo(beforeRefusal.deadlineAt());
+            assertThat(afterRefusal.completedItems()).isEqualTo(beforeRefusal.completedItems());
+
+            // Once the bound is free, the same admission succeeds: QUEUED at the same attempt,
+            // pausedAt cleared, deadline shifted by the paused duration.
+            crypto.release("pause-c");
+            awaitStatus(local, runningId, JobStatus.COMPLETED);
+            awaitStatus(local, queuedId, JobStatus.COMPLETED);
+            Instant resumedDeadline = local.getJob(jobId).deadlineAt();
+            mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/resume", jobId)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"expectedAttempt": 1, "reason": "operator go"}
+                                    """))
+                    .andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message").value("Job resume accepted"))
+                    .andExpect(jsonPath("$.data.jobId").value(jobId))
+                    .andExpect(jsonPath("$.data.status").value("QUEUED"))
+                    .andExpect(jsonPath("$.data.attempt").value(1))
+                    .andExpect(jsonPath("$.data.pausedAt").doesNotExist());
+            assertThat(local.getJob(jobId).deadlineAt()).isAfter(resumedDeadline);
+        } finally {
+            local.shutdown();
+        }
+    }
+
+    /**
      * DOD-10 / REQ-03 (429): a queue-full refusal is answered by the real service, so the rolled-back
      * FAILED snapshot - attempt, maxAttempts, redrives, failedItems, checkpoint, lease, deadline,
      * error and completedAt - is the persisted one, and no redrive record was appended.
