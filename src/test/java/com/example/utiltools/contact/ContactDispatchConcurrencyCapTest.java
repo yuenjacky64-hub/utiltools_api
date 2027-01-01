@@ -452,8 +452,15 @@ class ContactDispatchConcurrencyCapTest {
 
         // Two worker slots are still free and client-b is uncapped, so BOTH of client-b's eligible
         // submissions must be handed off: the capped lane can neither consume client-b's turns nor
-        // park the dispatcher with idle workers (REQ-03 / REQ-04).
-        awaitCondition(() -> held.dispatchOrder().contains(b2.id() + "@1"));
+        // park the dispatcher with idle workers (REQ-03 / REQ-04). Each hand-off is recorded by its
+        // own pool thread, so the whole four-element set is awaited before its membership is
+        // asserted - waiting on b2 alone could observe the set a few microseconds before b1's
+        // worker thread records its hand-off.
+        awaitCondition(() -> {
+            List<String> order = held.dispatchOrder();
+            return order.contains(a1.id() + "@1") && order.contains(a2.id() + "@1")
+                    && order.contains(b1.id() + "@1") && order.contains(b2.id() + "@1");
+        });
         assertThat(held.dispatchOrder()).containsExactlyInAnyOrder(a1.id() + "@1", b1.id() + "@1",
                 a2.id() + "@1", b2.id() + "@1");
         // The cap is per client: client-a's third submission and client-b's third submission are
