@@ -1,0 +1,22 @@
+package com.example.utiltools.bulkhead;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+
+/**
+ * Body of {@code POST /api/v1/utils/bulkhead/drain/suspend} (REQ-01): the operator's reason,
+ * 1..200 characters. A missing, blank, oversized or control-character reason is rejected as
+ * {@code 400 VALIDATION_ERROR} before the gate is touched, so a refused suspend never closes the
+ * gate and never burns a rejection counter.
+ */
+public record BulkheadDrainSuspendRequest(
+        @NotBlank(message = "reason is required")
+        @Size(max = 200, message = "reason must be 1..200 characters")
+        @Pattern(regexp = PRINTABLE, message = "reason must be 1..200 printable characters")
+        String reason
+) {
+
+    /** No ISO control characters (REQ-01): {@code \p{Cntrl}} covers {@code 0x00-0x1F} and {@code 0x7F}. */
+    static final String PRINTABLE = "[^\\p{Cntrl}]*";
+}

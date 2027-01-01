@@ -1,5 +1,7 @@
 package com.example.utiltools.bulkhead;
 
+import java.time.Instant;
+
 /**
  * Read-only snapshot of the process-wide request bulkhead.
  *
@@ -21,11 +23,17 @@ package com.example.utiltools.bulkhead;
  * @param trackedClients   clients the quarantine registry currently tracks
  * @param operatorResetCount successful fenced operator resets since start-up
  * @param maxConcurrentPerClient configured per-client cap; 0 means no per-client cap
+ * @param draining      whether the operator drain gate is closed
+ * @param drainId       one-time drain release token; {@code null} while the gate is open
+ * @param drainedAt     when the gate was closed; {@code null} while the gate is open
+ * @param drainReason   the operator's reason; {@code null} while the gate is open
  */
 public record BulkheadStatusResponse(boolean enabled, int maxConcurrent, long maxWaitMs, int active,
                                      int available, int waiting, long admittedTotal,
                                      long rejectedTotal, int waitingClients,
                                      boolean perClientFairness, int quarantinedClients,
                                      int halfOpenClients, int trackedClients,
-                                     long operatorResetCount, int maxConcurrentPerClient) {
+                                     long operatorResetCount, int maxConcurrentPerClient,
+                                     boolean draining, String drainId, Instant drainedAt,
+                                     String drainReason) {
 }
