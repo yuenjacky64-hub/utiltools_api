@@ -2275,4 +2275,285 @@ class DateTimeControllerTest {
 
         assertThat(auditJournal.size()).isEqualTo(before);
     }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/diff - should reject a 257-character start and end with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitDiffRequestFields() throws Exception {
+        String[] bodies = {
+                """
+                {"start": "%s", "end": "2026-01-03T12:30:00Z"}
+                """.formatted("x".repeat(257)),
+                """
+                {"start": "2026-01-01T00:00:00Z", "end": "%s"}
+                """.formatted("x".repeat(257))
+        };
+        String[] messages = {
+                "start must be at most 256 characters",
+                "end must be at most 256 characters"
+        };
+
+        int before = auditJournal.size();
+
+        for (int i = 0; i < bodies.length; i++) {
+            mockMvc.perform(post("/api/v1/utils/datetime/diff")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodies[i]))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details[0]").value(messages[i]));
+        }
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/overlap - should reject 257-character interval bounds with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitOverlapRequestFields() throws Exception {
+        String[] bodies = {
+                """
+                {"startA": "%s", "endA": "2024-10-03T00:00:00Z",
+                 "startB": "2024-10-02T00:00:00Z", "endB": "2024-10-04T00:00:00Z"}
+                """.formatted("x".repeat(257)),
+                """
+                {"startA": "2024-10-01T00:00:00Z", "endA": "%s",
+                 "startB": "2024-10-02T00:00:00Z", "endB": "2024-10-04T00:00:00Z"}
+                """.formatted("x".repeat(257)),
+                """
+                {"startA": "2024-10-01T00:00:00Z", "endA": "2024-10-03T00:00:00Z",
+                 "startB": "%s", "endB": "2024-10-04T00:00:00Z"}
+                """.formatted("x".repeat(257)),
+                """
+                {"startA": "2024-10-01T00:00:00Z", "endA": "2024-10-03T00:00:00Z",
+                 "startB": "2024-10-02T00:00:00Z", "endB": "%s"}
+                """.formatted("x".repeat(257))
+        };
+        String[] messages = {
+                "startA must be at most 256 characters",
+                "endA must be at most 256 characters",
+                "startB must be at most 256 characters",
+                "endB must be at most 256 characters"
+        };
+
+        int before = auditJournal.size();
+
+        for (int i = 0; i < bodies.length; i++) {
+            mockMvc.perform(post("/api/v1/utils/datetime/overlap")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodies[i]))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details[0]").value(messages[i]));
+        }
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/shift - should reject over-limit input, targetTimeZone and customPattern with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitShiftRequestFields() throws Exception {
+        String[] bodies = {
+                """
+                {"input": "%s", "amount": 1, "unit": "DAYS"}
+                """.formatted("x".repeat(257)),
+                """
+                {"input": "1735689600000", "targetTimeZone": "%s", "amount": 1, "unit": "DAYS"}
+                """.formatted("Z".repeat(65)),
+                """
+                {"input": "1735689600000", "customPattern": "%s", "amount": 1, "unit": "DAYS"}
+                """.formatted("y".repeat(129))
+        };
+        String[] messages = {
+                "input must be at most 256 characters",
+                "targetTimeZone must be at most 64 characters",
+                "customPattern must be at most 128 characters"
+        };
+
+        int before = auditJournal.size();
+
+        for (int i = 0; i < bodies.length; i++) {
+            mockMvc.perform(post("/api/v1/utils/datetime/shift")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodies[i]))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details[0]").value(messages[i]));
+        }
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days - should reject over-limit input, targetTimeZone and customPattern with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitBusinessDaysRequestFields() throws Exception {
+        String[] bodies = {
+                """
+                {"input": "%s", "amount": 1}
+                """.formatted("x".repeat(257)),
+                """
+                {"input": "1735689600000", "targetTimeZone": "%s", "amount": 1}
+                """.formatted("Z".repeat(65)),
+                """
+                {"input": "1735689600000", "customPattern": "%s", "amount": 1}
+                """.formatted("y".repeat(129))
+        };
+        String[] messages = {
+                "input must be at most 256 characters",
+                "targetTimeZone must be at most 64 characters",
+                "customPattern must be at most 128 characters"
+        };
+
+        int before = auditJournal.size();
+
+        for (int i = 0; i < bodies.length; i++) {
+            mockMvc.perform(post("/api/v1/utils/datetime/business-days")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodies[i]))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details[0]").value(messages[i]));
+        }
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/cron/next - should reject a 257-character from and a 65-character timeZone with 400 VALIDATION_ERROR")
+    void shouldRejectOverLimitCronRequestFields() throws Exception {
+        String[] bodies = {
+                """
+                {"expression": "0 0 12 * * *", "from": "%s"}
+                """.formatted("x".repeat(257)),
+                """
+                {"expression": "0 0 12 * * *", "from": "2026-01-01T00:00:00Z", "timeZone": "%s"}
+                """.formatted("Z".repeat(65))
+        };
+        String[] messages = {
+                "from must be at most 256 characters",
+                "timeZone must be at most 64 characters"
+        };
+
+        int before = auditJournal.size();
+
+        for (int i = 0; i < bodies.length; i++) {
+            mockMvc.perform(post("/api/v1/utils/datetime/cron/next")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(bodies[i]))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                    .andExpect(jsonPath("$.details[0]").value(messages[i]));
+        }
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/diff - should accept at-limit 256-character start and end")
+    void shouldAcceptBoundaryLengthDiffRequest() throws Exception {
+        String body = """
+                {"start": "%s", "end": "%s"}
+                """.formatted("2026-01-01T00:00:00Z" + " ".repeat(236),
+                "2026-01-03T12:30:00Z" + " ".repeat(236));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/diff")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.error").doesNotExist());
+
+        assertThat(auditJournal.size()).isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/overlap - should accept at-limit 256-character interval bounds")
+    void shouldAcceptBoundaryLengthOverlapRequest() throws Exception {
+        String body = """
+                {"startA": "%s", "endA": "%s", "startB": "%s", "endB": "%s"}
+                """.formatted("2024-10-01T00:00:00Z" + " ".repeat(236),
+                "2024-10-03T00:00:00Z" + " ".repeat(236),
+                "2024-10-02T00:00:00Z" + " ".repeat(236),
+                "2024-10-04T00:00:00Z" + " ".repeat(236));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/overlap")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.error").doesNotExist())
+                .andExpect(jsonPath("$.data.overlap").value(true));
+
+        assertThat(auditJournal.size()).isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/shift - should accept at-limit 256/64/128 character fields")
+    void shouldAcceptBoundaryLengthShiftRequest() throws Exception {
+        String body = """
+                {"input": "%s", "targetTimeZone": "%s", "customPattern": "%s", "amount": 1, "unit": "DAYS"}
+                """.formatted("1735689600000" + " ".repeat(243),
+                "Asia/Tokyo" + " ".repeat(54),
+                "'" + "x".repeat(126) + "'");
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/shift")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.error").doesNotExist());
+
+        assertThat(auditJournal.size()).isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/business-days - should accept at-limit 256/64/128 character fields")
+    void shouldAcceptBoundaryLengthBusinessDaysRequest() throws Exception {
+        String body = """
+                {"input": "%s", "targetTimeZone": "%s", "customPattern": "%s", "amount": 1}
+                """.formatted("1735689600000" + " ".repeat(243),
+                "Asia/Tokyo" + " ".repeat(54),
+                "'" + "x".repeat(126) + "'");
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/business-days")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.error").doesNotExist());
+
+        assertThat(auditJournal.size()).isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/cron/next - should accept at-limit 256/64 character from and timeZone")
+    void shouldAcceptBoundaryLengthCronRequest() throws Exception {
+        String body = """
+                {"expression": "0 0 12 * * *", "from": "%s", "timeZone": "%s", "count": 3}
+                """.formatted("2026-01-01T00:00:00Z" + " ".repeat(236),
+                "Asia/Tokyo" + " ".repeat(54));
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/cron/next")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.error").doesNotExist())
+                .andExpect(jsonPath("$.data.runs.length()").value(3));
+
+        assertThat(auditJournal.size()).isEqualTo(before + 1);
+    }
 }
