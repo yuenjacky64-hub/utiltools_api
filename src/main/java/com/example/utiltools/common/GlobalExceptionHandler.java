@@ -15,6 +15,7 @@ import com.example.utiltools.jobs.JobAdmissionGateConflictException;
 import com.example.utiltools.jobs.JobAdmissionSuspendedException;
 import com.example.utiltools.jobs.JobCancellationConflictException;
 import com.example.utiltools.jobs.JobNotFoundException;
+import com.example.utiltools.jobs.JobPauseConflictException;
 import com.example.utiltools.jobs.JobQueueFullException;
 import com.example.utiltools.jobs.JobQuotaExceededException;
 import com.example.utiltools.jobs.JobRetryConflictException;
@@ -181,6 +182,19 @@ public class GlobalExceptionHandler {
         details.put("attempt", ex.attempt());
         details.put("maxAttempts", ex.maxAttempts());
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "JOB_RETRY_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(JobPauseConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleJobPauseConflict(JobPauseConflictException ex) {
+        // Bounded scalars only: jobId, the observed status and the observed attempt. No clientKey,
+        // secretKey, fingerprint, item payload or operator reason is surfaced by a refused pause or
+        // resume (REQ-02).
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("jobId", ex.jobId());
+        details.put("status", ex.status() != null ? ex.status().name() : null);
+        details.put("attempt", ex.attempt());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "JOB_PAUSE_CONFLICT", details);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 

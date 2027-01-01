@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
+import java.time.Duration;
 import com.example.utiltools.scheduling.MaintenancePassGuard;
 import com.example.utiltools.scheduling.MaintenancePass;
 import java.time.Instant;
@@ -1227,6 +1228,7 @@ public class BatchHashJobService {
             activeJobsByClient.merge(quotaKey, 1, Integer::sum);
             reservedCapacity++; // one global capacity unit per accepted attempt (REQ-02)
             job.quotaReserved.set(true);
+            job.capacityReserved.set(true);
             if (scoped != null) {
                 idempotencyIndex.put(scoped, job.jobId);
             }
@@ -1256,6 +1258,7 @@ public class BatchHashJobService {
                 // REQ-07: undo the reservation in the same section, so a rejected submission can
                 // never leave a client looking busier than it is.
                 job.quotaReserved.set(false);
+                job.capacityReserved.set(false);
                 decrementQuotaLocked(quotaKey);
                 // REQ-02: the global capacity unit is returned with the quota claim, exactly once,
                 // and the lane never saw the attempt (enqueue refused it), so no orphan entry exists.
@@ -1356,14 +1359,71 @@ public class BatchHashJobService {
     private void releaseQuota(String clientKey) {
         synchronized (registryLock) {
             decrementQuotaLocked(clientKey);
-            releaseCapacityLocked();
         }
     }
 
     /**
-     * Returns one global capacity unit. Always paired with a quota release in the same
-     * {@code registryLock} section, and always guarded by the caller's claim-once
-     * {@code quotaReserved} CAS, so a slot can never be returned twice (REQ-02).
+     * Releases the quota slot and the global capacity unit of an admission attempt that was refused
+     * before it could become a transition (retry, retry-failed, redrive rollback, {@code REQ-02}).
+     * The mask-based {@link #releaseReservation(MutableJob, int)} covers every transition writer;
+     * this is its rollback sibling and keeps the two counters in one {@code registryLock} section.
+     */
+    private void releaseQuotaAndCapacity(String clientKey) {
+        synchronized (registryLock) {
+            decrementQuotaLocked(clientKey);
+            releaseCapacityLocked();
+        }
+    }
+
+    /** Reservation claim bit: the per-client quota slot ({@code REQ-04}). */
+    private static final int CLAIM_QUOTA = 1;
+    /** Reservation claim bit: the global reserved-capacity unit ({@code REQ-02}/{@code REQ-05}). */
+    private static final int CLAIM_CAPACITY = 2;
+
+    /**
+     * Claims whichever reservations {@code job} still holds, exactly once ({@code REQ-04/REQ-05}).
+     *
+     * <p>Called inside the monitor section that writes the terminal (or {@code PAUSED}) status, so
+     * exactly one writer can ever succeed. {@code PAUSED} keeps the per-client quota charge and
+     * returns only the global capacity unit, which is why the two claims are separate bits: a
+     * claimed bit is cleared atomically, so a later claim (or a later eviction) returns nothing and
+     * no counter can be released twice. The mask is handed to
+     * {@link #releaseReservation(MutableJob, int)} <em>after</em> the monitor section.</p>
+     */
+    private static int claimReservation(MutableJob job) {
+        int mask = 0;
+        if (job.quotaReserved.compareAndSet(true, false)) {
+            mask |= CLAIM_QUOTA;
+        }
+        if (job.capacityReserved.compareAndSet(true, false)) {
+            mask |= CLAIM_CAPACITY;
+        }
+        return mask;
+    }
+
+    /**
+     * Returns the reservations claimed by {@link #claimReservation(MutableJob)}. Always called
+     * <em>after</em> the job-monitor block, so {@code registryLock} is never acquired while a job
+     * monitor is held. Each half is released only when its bit is set, so neither the quota slot nor
+     * the capacity unit can be returned twice ({@code REQ-04}/{@code REQ-05}).
+     */
+    private void releaseReservation(MutableJob job, int mask) {
+        synchronized (registryLock) {
+            if ((mask & CLAIM_QUOTA) != 0) {
+                decrementQuotaLocked(job.clientKey);
+            }
+            if ((mask & CLAIM_CAPACITY) != 0) {
+                releaseCapacityLocked();
+            }
+        }
+    }
+
+    /**
+     * Returns one global capacity unit. Always guarded by the caller's claim-once
+     * {@code capacityReserved} CAS and always called inside the {@code registryLock} section that
+     * {@link #releaseReservation(MutableJob, int)} opens, so a slot can never be returned twice
+     * (REQ-02). A {@code PAUSED} job returns its capacity unit while keeping its quota slot
+     * (REQ-03), which is why the two are claimed separately.
      */
     private void releaseCapacityLocked() {
         if (reservedCapacity > 0) {
@@ -1918,6 +1978,7 @@ public class BatchHashJobService {
             int failedLeaseExpired = 0;
             int queued = 0;
             int redriveExhausted = 0;
+            int paused = 0;
             for (MutableJob job : jobs.values()) {
                 synchronized (job) { // registryLock -> job monitor is the only legal order
                     boolean terminal = job.status == JobStatus.COMPLETED
@@ -1937,11 +1998,16 @@ public class BatchHashJobService {
                     if (job.status == JobStatus.QUEUED) {
                         queued++;
                     }
+                    // REQ-05: a paused/pausing row is neither queued nor terminal, so it is counted
+                    // on its own line inside this single registryLock section (INV-QS-J1).
+                    if (job.status == JobStatus.PAUSING || job.status == JobStatus.PAUSED) {
+                        paused++;
+                    }
                 }
             }
             return new JobsQuarantineStatusResponse(maxAutoFailovers, maxAutoFailovers > 0,
                     autoFailoverExhausted, failedLeaseExpired, queued, jobs.size(), maxRedrives,
-                    redriveExhausted);
+                    redriveExhausted, paused);
         }
     }
 
@@ -2032,7 +2098,8 @@ public class BatchHashJobService {
                 // A refused (409/404/429) retry must restore the client's count: the claim is
                 // dropped and the decrement runs here, outside every job monitor (REQ-08).
                 job.quotaReserved.set(false);
-                releaseQuota(job.clientKey);
+                job.capacityReserved.set(false);
+                releaseQuotaAndCapacity(job.clientKey);
             }
         }
     }
@@ -2130,7 +2197,8 @@ public class BatchHashJobService {
                 // A refused (404/409/429) rehash must restore the client's count: the claim is dropped
                 // and the decrement runs here, outside every job monitor.
                 job.quotaReserved.set(false);
-                releaseQuota(job.clientKey);
+                job.capacityReserved.set(false);
+                releaseQuotaAndCapacity(job.clientKey);
             }
         }
     }
@@ -2259,7 +2327,8 @@ public class BatchHashJobService {
                 // A refused (404/409/429) redrive must restore the client's count: the claim is dropped
                 // and the decrement runs here, outside every job monitor.
                 job.quotaReserved.set(false);
-                releaseQuota(job.clientKey);
+                job.capacityReserved.set(false);
+                releaseQuotaAndCapacity(job.clientKey);
             }
         }
     }
@@ -2277,6 +2346,220 @@ public class BatchHashJobService {
                 && job.attempt == expectedAttempt // stale fence
                 && job.attempt >= job.maxAttempts // attempt budget must be spent
                 && job.redrives < maxRedrives; // redrive budget left (0 = disabled)
+    }
+
+    /**
+     * The pause admission predicate ({@code REQ-01}). Pure: callers evaluate it under the job
+     * monitor, so an ineligible job is never mutated. Only {@code QUEUED} and {@code RUNNING} may be
+     * paused - {@code PAUSING}/{@code PAUSED} and both terminal states answer 409 - and the fence is
+     * checked first, so a stale operator view is never answered with an accepted transition.
+     */
+    private boolean pauseEligible(MutableJob job, int expectedAttempt) {
+        return (job.status == JobStatus.QUEUED || job.status == JobStatus.RUNNING)
+                && job.attempt == expectedAttempt;
+    }
+
+    /**
+     * The resume admission predicate ({@code REQ-02}). Pure, like {@link #pauseEligible}: only a
+     * {@code PAUSED} row at the operator's observed attempt can be resumed, and the attempt number
+     * is not incremented by a resume ({@code REQ-04}).
+     */
+    private boolean resumeEligible(MutableJob job, int expectedAttempt) {
+        return job.status == JobStatus.PAUSED
+                && job.attempt == expectedAttempt;
+    }
+
+    /**
+     * Operator-fenced pause ({@code REQ-01}/{@code REQ-02}/{@code REQ-03}).
+     *
+     * <p>{@code QUEUED -> PAUSED} happens outright: the lane entry is withdrawn in the same monitor
+     * section as the status write (so no dispatcher can hand the attempt off afterwards), the global
+     * capacity unit and the per-client running slot are released once, and the per-client quota
+     * charge is <em>retained</em> - the job is still the client's live job. {@code RUNNING ->
+     * PAUSING} only records the request: the worker honours it at the next item boundary and
+     * releases its lease, slot and capacity unit there, so nothing is released here.</p>
+     *
+     * <p>{@code reason} is validated and never stored: it is not written onto the job, snapshotted,
+     * journalled or echoed, matching the force-cancel/redrive precedent.</p>
+     *
+     * @throws JobNotFoundException       when the id is unknown or was already evicted
+     * @throws JobPauseConflictException  when the fence is stale or the status is not pauseable
+     */
+    public BatchHashJobResponse pause(String jobId, int expectedAttempt, String reason) {
+        MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404)
+        if (!forceCancelBodyValid(expectedAttempt, reason)) {
+            throw new IllegalArgumentException(
+                    "expectedAttempt must be >= 1 and reason must be 1..200 printable characters");
+        }
+        int released = 0;
+        boolean runningReleased = false;
+        BatchHashJobResponse paused;
+        synchronized (job) {
+            // Registry membership, fence and state are all checked before a single field is written.
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId);
+            }
+            if (!pauseEligible(job, expectedAttempt)) {
+                throw new JobPauseConflictException(job.jobId, job.status, job.attempt);
+            }
+            if (job.status == JobStatus.RUNNING) {
+                // REQ-03: only the request is recorded - the worker still owns its lease, heartbeat,
+                // running slot and capacity unit and releases them at its item boundary.
+                job.status = JobStatus.PAUSING;
+                job.pausedAt = Instant.now(clock);
+                return snapshot(job);
+            }
+            job.status = JobStatus.PAUSED;
+            job.pausedAt = Instant.now(clock);
+            // Same monitor section as the status write: the pending lane entry cannot be dispatched
+            // after the pause is visible, and the capacity unit is returned below by the claim-once CAS
+            // rather than by the purge. The quota charge is deliberately not claimed (REQ-03).
+            purgeLaneEntries(job, job.attempt);
+            if (job.capacityReserved.compareAndSet(true, false)) {
+                released = CLAIM_CAPACITY;
+            }
+            // A QUEUED job holds no counted running slot, so this is a no-op; a handed-off attempt
+            // that was never admitted still owns one and must give it back here ({@code REQ-03}).
+            runningReleased = claimRunningSlotLocked(job, job.attempt);
+            paused = snapshot(job);
+        }
+        if (released != 0) {
+            releaseReservation(job, released); // after the monitor block (REQ-08)
+        }
+        if (runningReleased) {
+            releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
+        }
+        return paused;
+    }
+
+    /**
+     * Writes the single {@code PAUSING -> PAUSED} transition at a worker's item boundary
+     * ({@code REQ-03}).
+     *
+     * <p>Under the job monitor the status and generation are re-checked, so a concurrent {@code
+     * DELETE}, reaper or drain that already won is never overwritten. The checkpoint prefix, the
+     * per-item success/failure indices, the attempt number, the deadline and the quota charge are all
+     * preserved; the execution lease and heartbeat are cleared, the attempt-history row is upserted
+     * in place as {@code PAUSED}, and the global capacity unit and the client's running slot are
+     * claimed once and released after the monitor section. The attempt's {@code BATCH_HASH} audit
+     * entry is deliberately left open, so the resumed attempt reuses it instead of opening a
+     * second one.</p>
+     *
+     * @return {@code true} when this call wrote {@code PAUSED}, {@code false} when another writer had
+     *         already settled the attempt
+     */
+    private boolean finalizePaused(MutableJob job, int generation) {
+        int released;
+        boolean runningReleased;
+        synchronized (job) {
+            if (job.status != JobStatus.PAUSING || job.attempt != generation) {
+                return false; // cancellation, completion, the reaper or a drain already won
+            }
+            job.status = JobStatus.PAUSED;
+            job.lastHeartbeatAt = null; // no live execution is projected while paused
+            job.executionLeaseExpiresAt = null;
+            // In-place upsert of this attempt's only history row: RUNNING -> PAUSED, completedAt and
+            // error stay null, so the snapshot and its history row can never disagree.
+            recordAttempt(job, generation, JobStatus.PAUSED, job.startedAt, null, null);
+            // REQ-03: capacity and running slot go back here, the quota charge stays with the job.
+            released = job.capacityReserved.compareAndSet(true, false) ? CLAIM_CAPACITY : 0;
+            runningReleased = claimRunningSlotLocked(job, generation);
+        }
+        if (released != 0) {
+            releaseReservation(job, released); // after the monitor block (REQ-08)
+        }
+        if (runningReleased) {
+            releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
+        }
+        return true;
+    }
+
+    /**
+     * Operator-fenced resume of a {@code PAUSED} job ({@code REQ-04}), mirroring {@link #redrive}
+     * line for line: cheap fail-fast under the monitor, the admission reservation under
+     * {@code registryLock}, then the re-check, the mutation and the enqueue under the monitor with a
+     * rollback in the {@code finally} outside it.
+     *
+     * <p>The quota charge is retained across the pause, so a resume neither re-checks nor re-charges
+     * the per-client quota; the global admission gate and the per-client gate are re-checked, and one
+     * capacity unit is reserved, so a resume is a fresh fenced admission. On refusal the job stays
+     * {@code PAUSED} byte-identical (status, {@code pausedAt}, checkpoint, {@code deadlineAt},
+     * {@code reservedCapacity}) and leaves no lane entry behind. On success the deadline is credited
+     * by exactly the paused duration, {@code pausedAt} is cleared, and the same attempt - the attempt
+     * number is not incremented - re-enters the same client lane as {@code QUEUED}.</p>
+     *
+     * @throws JobNotFoundException              when the id is unknown or was already evicted
+     * @throws JobPauseConflictException         when the fence is stale or the job is not PAUSED
+     * @throws JobAdmissionSuspendedException    when the global or per-client admission gate is closed
+     * @throws JobQueueFullException             when no capacity unit is free or the lane refuses it
+     */
+    public BatchHashJobResponse resume(String jobId, int expectedAttempt, String reason) {
+        String requestId = RequestContext.get();
+        MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404)
+        if (!forceCancelBodyValid(expectedAttempt, reason)) {
+            throw new IllegalArgumentException(
+                    "expectedAttempt must be >= 1 and reason must be 1..200 printable characters");
+        }
+        // Cheap fail-fast before the reservation, mirroring redrive: a resume that cannot succeed
+        // must not briefly expose a spurious 429 window to concurrent submissions by the same client.
+        synchronized (job) {
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId);
+            }
+            if (!resumeEligible(job, expectedAttempt)) {
+                throw new JobPauseConflictException(job.jobId, job.status, job.attempt);
+            }
+        }
+        // Fresh fenced admission under registryLock: 409 JOB_ADMISSION_SUSPENDED, 429 QUEUE_FULL or a
+        // 409 conflict, with no job field written at this point.
+        reserveCapacityForResume(job);
+        boolean keepReservation = false;
+        try {
+            synchronized (job) {
+                // Re-checked under the monitor: an eviction or a concurrent resume/pause that
+                // acquired the monitor first must not be overwritten here.
+                if (jobs.get(job.jobId) != job) {
+                    throw new JobNotFoundException(job.jobId);
+                }
+                if (!resumeEligible(job, expectedAttempt)) {
+                    throw new JobPauseConflictException(job.jobId, job.status, job.attempt);
+                }
+                FailedState before = FailedState.of(job);
+                Instant now = Instant.now(clock);
+                job.status = JobStatus.QUEUED;
+                // REQ-04: the deadline clock was frozen for exactly the paused duration, so the bound
+                // is credited by it; an unbounded job keeps its null deadline.
+                if (job.deadlineAt != null && job.pausedAt != null) {
+                    job.deadlineAt = job.deadlineAt.plus(Duration.between(job.pausedAt, now));
+                }
+                job.pausedAt = null;
+                job.startedAt = null; // the attempt re-enters the lane: admission re-stamps startedAt
+                job.completedAt = null;
+                job.error = null;
+                // Correlated to the resume caller, exactly as retry/redrive are. The attempt number is
+                // deliberately not incremented, so the fence value and the history row stay the same
+                // and the retained checkpoint is the resume point.
+                job.attemptRequestIds.put(job.attempt, requestId);
+                if (!enqueue(job, job.attempt)) {
+                    // REQ-04: the refusal restores pausedAt, deadlineAt and every other field byte for
+                    // byte and leaves no lane entry behind.
+                    before.restore(job);
+                    throw jobQueueFull();
+                }
+                keepReservation = true; // only an accepted resume keeps the re-reserved unit
+                return snapshot(job); // QUEUED, pausedAt null, deadline credited
+            }
+        } finally {
+            if (!keepReservation) {
+                // A refused (404/409/429) resume must hand the capacity unit back here, outside every
+                // job monitor; the retained quota charge is untouched.
+                if (job.capacityReserved.compareAndSet(true, false)) {
+                    synchronized (registryLock) {
+                        releaseCapacityLocked();
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -2355,7 +2638,7 @@ public class BatchHashJobService {
      */
     public BatchHashJobResponse forceCancel(String jobId, int expectedAttempt, String reason) {
         MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404 JOB_NOT_FOUND)
-        boolean released;
+        int released;
         boolean runningReleased;
         BatchHashJobResponse forced;
         synchronized (job) {
@@ -2397,8 +2680,8 @@ public class BatchHashJobService {
                     job.status, job.redrives, job.autoFailovers, reason, job.completedAt));
             forced = snapshot(job);
         }
-        if (released) {
-            releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+        if (released != 0) {
+            releaseReservation(job, released); // after the monitor block (REQ-08)
             enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor, never reverse
         }
         if (runningReleased) {
@@ -2505,6 +2788,58 @@ public class BatchHashJobService {
             }
             activeJobsByClient.merge(job.clientKey, 1, Integer::sum);
             reservedCapacity++;
+            job.capacityReserved.set(true);
+        }
+    }
+
+    /**
+     * Reserves one capacity unit for the resume of a {@code PAUSED} job ({@code REQ-04}).
+     *
+     * <p>Runs under {@code registryLock} before the job monitor is taken, so a resume racing another
+     * resume, a suspend or a submission cannot both be admitted. The admission gate, the quota slot
+     * (already charged and retained while paused) and the job's own claim are re-checked in the same
+     * section: a refused resume throws {@link JobAdmissionSuspendedException} (409) or the queue-full
+     * exception (429) and leaves the job, the lane and every counter byte-identical.</p>
+     *
+     * @throws JobNotFoundException              when the id is unknown or was already evicted
+     * @throws JobAdmissionSuspendedException    when the global or the per-client gate is closed
+     * @throws JobPauseConflictException         when the job is not {@code PAUSED} or already reserved
+     * @throws JobQueueFullException             when the global capacity bound is reached
+     */
+    private void reserveCapacityForResume(MutableJob job) {
+        synchronized (registryLock) {
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId);
+            }
+            if (!job.capacityReserved.compareAndSet(false, true)) {
+                JobStatus observed;
+                int observedAttempt;
+                synchronized (job) { // registryLock -> job monitor is the only legal order
+                    observed = job.status;
+                    observedAttempt = job.attempt;
+                }
+                throw new JobPauseConflictException(job.jobId, observed, observedAttempt);
+            }
+            Instant closedGateAt = closedAdmissionGateLocked(job.clientKey);
+            if (closedGateAt != null) {
+                job.capacityReserved.set(false); // nothing was reserved, so give the claim back
+                throw JobAdmissionSuspendedException.suspended(closedGateAt);
+            }
+            if (reservedCapacity >= workerCount + queueCapacity) {
+                job.capacityReserved.set(false); // nothing was reserved, so give the claim back
+                throw jobQueueFull();
+            }
+            JobStatus observed;
+            int observedAttempt;
+            synchronized (job) { // registryLock -> job monitor is the only legal order
+                observed = job.status;
+                observedAttempt = job.attempt;
+            }
+            if (observed != JobStatus.PAUSED) {
+                job.capacityReserved.set(false);
+                throw new JobPauseConflictException(job.jobId, observed, observedAttempt);
+            }
+            reservedCapacity++;
         }
     }
 
@@ -2529,22 +2864,27 @@ public class BatchHashJobService {
      */
     public BatchHashJobResponse cancel(String jobId) {
         MutableJob job = requireJob(jobId);
-        boolean released = false;
+        int released = 0;
         boolean runningReleased = false;
         BatchHashJobResponse cancelled;
         synchronized (job) {
             if (job.status == JobStatus.CANCELLING || job.status == JobStatus.CANCELLED) {
                 return snapshot(job); // idempotent: nothing is written
             }
-            if (job.status == JobStatus.RUNNING) {
+            if (job.status == JobStatus.RUNNING || job.status == JobStatus.PAUSING) {
                 // Records the request only: the worker (or the reaper / drain, if it stalls) still has
                 // to write the terminal CANCELLED, so the reservation and the lease stay untouched.
+                // REQ-05: a PAUSING job is still worker-owned, so DELETE wins from it the same way it
+                // wins from RUNNING, and that worker's boundary finalizes CANCELLED (not PAUSED).
                 job.status = JobStatus.CANCELLING;
                 return snapshot(job);
             }
-            if (job.status != JobStatus.QUEUED) {
+            if (job.status != JobStatus.QUEUED && job.status != JobStatus.PAUSED) {
                 throw new JobCancellationConflictException(job.jobId, job.status);
             }
+            // REQ-05: a PAUSED job is withdrawn outright like a QUEUED one - its attempt-history row
+            // already exists, so it is carried to CANCELLED below instead of being left as PAUSED.
+            boolean wasPaused = job.status == JobStatus.PAUSED;
             job.status = JobStatus.CANCELLED;
             job.completedAt = Instant.now(clock);
             job.results = null; // explicit: nothing was hashed
@@ -2558,6 +2898,10 @@ public class BatchHashJobService {
             job.error = null;
             job.lastHeartbeatAt = null;
             job.executionLeaseExpiresAt = null;
+            job.pausedAt = null; // a withdrawn job is no longer paused (REQ-05)
+            if (wasPaused) {
+                recordAttempt(job, job.attempt, JobStatus.CANCELLED, job.startedAt, job.completedAt, null);
+            }
             // REQ-02/REQ-03: the pending lane entry is withdrawn in the same monitor section as the
             // terminal write, so a queued job that was just cancelled can never be dispatched (the
             // worker's status fence would reject it anyway), and its capacity unit is returned once
@@ -2565,15 +2909,15 @@ public class BatchHashJobService {
             purgeLaneEntries(job, job.attempt);
             // Same monitor section as the terminal write: exactly one caller can claim the
             // reservation, so a repeated cancel (or a later eviction) cannot release it again.
-            released = job.quotaReserved.compareAndSet(true, false);
+            released = claimReservation(job);
             // REQ-04: a QUEUED job whose attempt was already handed to a worker still owns its
             // client's running slot, so the same claim-once CAS takes it here; a job that is still
             // sitting in its lane holds no slot and the claim is a no-op.
             runningReleased = claimRunningSlotLocked(job, job.attempt);
             cancelled = snapshot(job);
         }
-        if (released) {
-            releaseQuota(job.clientKey);
+        if (released != 0) {
+            releaseReservation(job, released);
             // Bounded retention on the terminal write itself: a fast submit/complete churn would
             // otherwise let terminal rows pile up between two scheduled cleanup passes.
             enforceRetainedJobCap();
@@ -2594,10 +2938,10 @@ public class BatchHashJobService {
      * failure: a retry resumes an empty prefix, exactly as {@code QUEUED -> CANCELLED} does, and no
      * partial digest survives in memory.</p>
      *
-     * @return {@code true} when this call claimed the quota reservation; the caller releases the slot
-     *         after leaving the monitor section
+     * @return the claim mask of the reservations this call took ({@code 0} when another writer had
+     *         already claimed them); the caller releases exactly those after leaving the monitor
      */
-    private boolean finalizeCancelledLocked(MutableJob job, int generation) {
+    private int finalizeCancelledLocked(MutableJob job, int generation) {
         job.status = JobStatus.CANCELLED;
         job.completedAt = Instant.now(clock);
         job.results = null; // explicit: a cancelled batch never publishes results
@@ -2610,21 +2954,23 @@ public class BatchHashJobService {
         job.error = null;
         job.lastHeartbeatAt = null;
         job.executionLeaseExpiresAt = null;
+        job.pausedAt = null; // a withdrawn job is no longer paused (REQ-05)
         recordAttempt(job, generation, JobStatus.CANCELLED, job.startedAt, job.completedAt, null);
         // Closes the entry the attempt opened and drops its id, so the worker's own outcome and every
         // recovery path find nothing left to close and the row is journalled exactly once.
         succeedQuietly(job, generation, "CANCELLED");
-        return job.quotaReserved.compareAndSet(true, false);
+        return claimReservation(job);
     }
 
     /**
-     * Terminalizes a CANCELLING job outside the monitor, releasing the quota slot after the section.
+     * Terminalizes a CANCELLING job outside the monitor, releasing the claimed reservations after the
+     * section.
      *
      * @return {@code true} when this call wrote the terminal status, {@code false} when another writer
      *         had already terminalized the attempt
      */
     private boolean finalizeCancelled(MutableJob job, int generation) {
-        boolean released;
+        int released;
         boolean runningReleased;
         synchronized (job) {
             if (job.status != JobStatus.CANCELLING) {
@@ -2635,8 +2981,8 @@ public class BatchHashJobService {
             // claim-once CAS is what releases it - once, by the single writer that got here.
             runningReleased = claimRunningSlotLocked(job, generation);
         }
-        if (released) {
-            releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+        if (released != 0) {
+            releaseReservation(job, released); // after the monitor block (REQ-08)
             enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor, never reverse
         }
         if (runningReleased) {
@@ -2671,10 +3017,10 @@ public class BatchHashJobService {
      * alone (a retry resumes at that index) while {@code results} stays null, so a job that ran out of
      * time never publishes a partial digest. The lease is cleared because the attempt is over.</p>
      *
-     * @return {@code true} when this call claimed the quota reservation; the caller releases the slot
-     *         after leaving the monitor section
+     * @return the claim mask of the reservations this call took ({@code 0} when another writer had
+     *         already claimed them); the caller releases exactly those after leaving the monitor
      */
-    private boolean failDeadlineLocked(MutableJob job, int generation, Instant now) {
+    private int failDeadlineLocked(MutableJob job, int generation, Instant now) {
         // A QUEUED generation was never admitted, so no worker is carrying its request id any more:
         // drop the mapping here so a job that expired in the queue retains no correlation ids of
         // generations that can never run (a RUNNING generation is cleaned by its own worker exit).
@@ -2691,11 +3037,12 @@ public class BatchHashJobService {
         job.results = null; // no partial digest is ever published for a job that ran out of time
         job.executionLeaseExpiresAt = null;
         job.lastHeartbeatAt = null;
+        job.pausedAt = null; // a terminal job is no longer paused (REQ-05)
         recordAttempt(job, generation, JobStatus.FAILED, job.startedAt, now, JOB_DEADLINE_EXCEEDED);
         // Closes the entry this attempt opened (a no-op for a QUEUED job that never admitted) and drops
         // its id, so the worker's own late outcome finds nothing left to close: one journal row.
         failQuietly(job, generation, JOB_DEADLINE_EXCEEDED);
-        return job.quotaReserved.compareAndSet(true, false);
+        return claimReservation(job);
     }
 
     /**
@@ -2706,7 +3053,7 @@ public class BatchHashJobService {
      *         already settled (or is CANCELLING, whose withdrawal keeps priority)
      */
     private boolean finalizeDeadline(MutableJob job, int generation) {
-        boolean released;
+        int released;
         boolean runningReleased;
         synchronized (job) {
             if (job.attempt != generation || job.status != JobStatus.RUNNING) {
@@ -2716,8 +3063,8 @@ public class BatchHashJobService {
             // REQ-04: the deadline write ends the attempt, so its running slot goes back exactly once.
             runningReleased = claimRunningSlotLocked(job, generation);
         }
-        if (released) {
-            releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+        if (released != 0) {
+            releaseReservation(job, released); // after the monitor block (REQ-08)
         }
         if (runningReleased) {
             releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
@@ -2941,7 +3288,7 @@ public class BatchHashJobService {
                 // registryLock re-entrantly, so no release happens across an order boundary and nothing
                 // deadlocks. The latch is one job iteration of scalar writes, and a job can no longer be
                 // evicted between the registry sweep and its monitor section.
-                boolean released = false;
+                int released = 0;
                 boolean runningReleased = false;
                 // REQ-04: a successful auto-failover leaves a non-terminal row behind, so the retained-row
                 // cap pass below is skipped for that iteration only.
@@ -2957,7 +3304,11 @@ public class BatchHashJobService {
                         // REQ-04: CANCELLING kept its running slot; the terminal write releases it once.
                         runningReleased = claimRunningSlotLocked(job, job.attempt);
                         reaped++;
-                    } else if (job.status == JobStatus.RUNNING) {
+                    } else if (job.status == JobStatus.RUNNING || job.status == JobStatus.PAUSING) {
+                        // REQ-05: a PAUSING job is still a live execution - it holds its lease, its
+                        // running slot and its capacity unit until its worker reaches the item
+                        // boundary - so deadline expiry and lapsed-lease failure may win from it,
+                        // exactly as they do from RUNNING.
                         if (deadlinePassed(job, now)) {
                             // Total-execution bound reached: this wins over a still-live lease, because a
                             // worker that renews forever would otherwise hash the batch indefinitely.
@@ -2977,7 +3328,11 @@ public class BatchHashJobService {
                             // attempt row, the journal entry closed once, and exactly one quota, one
                             // capacity and one running-slot release — no attempt increment, no
                             // autoFailovers increment and no requeue.
-                            boolean failover = autoFailoverEligible(job, now)
+                            // REQ-05: an automatic failover re-enqueues the job as QUEUED, which
+                            // would silently drop an operator's pause request, so a PAUSING row is
+                            // only ever terminalized here (FAILED / EXECUTION_LEASE_EXPIRED).
+                            boolean failover = job.status == JobStatus.RUNNING
+                                    && autoFailoverEligible(job, now)
                                     && admissionSuspension == null
                                     && !clientAdmissionSuspendedLocked(job.clientKey);
                             int lapsedAttempt = job.attempt;
@@ -2991,6 +3346,7 @@ public class BatchHashJobService {
                             job.results = null;
                             job.executionLeaseExpiresAt = null;
                             job.lastHeartbeatAt = null;
+                            job.pausedAt = null; // terminal: no pause projection survives (REQ-05)
                             recordAttempt(job, lapsedAttempt, JobStatus.FAILED, job.startedAt, now,
                                     EXECUTION_LEASE_EXPIRED);
                             // Close the audit entry the stalled worker opened: the fence keeps that worker
@@ -3030,12 +3386,12 @@ public class BatchHashJobService {
                                     // synthetic correlation id and leave the budget unconsumed.
                                     job.attemptRequestIds.remove(job.attempt);
                                     before.restore(job);
-                                    released = job.quotaReserved.compareAndSet(true, false);
+                                    released = claimReservation(job);
                                 }
                             } else {
                                 // Claimed in the same section as the terminal write; a late worker fenced by
                                 // this reap never reaches its own claim, so the slot is released exactly once.
-                                released = job.quotaReserved.compareAndSet(true, false);
+                                released = claimReservation(job);
                             }
                             reaped++;
                         }
@@ -3052,11 +3408,15 @@ public class BatchHashJobService {
                         runningReleased = claimRunningSlotLocked(job, job.attempt);
                         reaped++;
                     } else {
-                        continue; // terminal jobs are already settled
+                        // REQ-05: a PAUSED job is skipped outright - it holds no lease, no heartbeat,
+                        // no running slot and no capacity unit, so neither bound can fire, and its
+                        // deadline clock is frozen until a resume credits the paused duration. Terminal
+                        // jobs are already settled.
+                        continue;
                     }
                 }
-                if (released) {
-                    releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+                if (released != 0) {
+                    releaseReservation(job, released); // after the monitor block (REQ-08)
                 }
                 if (runningReleased) {
                     releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
@@ -3181,7 +3541,7 @@ public class BatchHashJobService {
     private int failNonTerminalJobs(String error) {
         int failed = 0;
         for (MutableJob job : jobs.values()) {
-            boolean released = false;
+            int released = 0;
             boolean runningReleased = false;
             synchronized (job) {
                 if (job.status == JobStatus.CANCELLING) {
@@ -3191,9 +3551,13 @@ public class BatchHashJobService {
                     // REQ-04: the drain's terminal writes are the last owner of the running slot.
                     runningReleased = claimRunningSlotLocked(job, job.attempt);
                     failed++;
-                } else if (job.status == JobStatus.QUEUED || job.status == JobStatus.RUNNING) {
+                } else if (job.status == JobStatus.QUEUED || job.status == JobStatus.RUNNING
+                        || job.status == JobStatus.PAUSING || job.status == JobStatus.PAUSED) {
+                    // REQ-05: a paused or pausing job is terminalized by the drain too - it is the
+                    // only terminal path that owns a row no worker will ever finish, so it must
+                    // release the retained quota charge and the capacity unit exactly once.
                     Instant now = Instant.now(clock);
-                    if (job.status == JobStatus.QUEUED) {
+                    if (job.status != JobStatus.RUNNING) {
                         // Defensive: the dispatcher was stopped (and its lanes dropped) before this
                         // sweep, so this is a no-op unless a hand-off was still in flight.
                         purgeLaneEntries(job, job.attempt);
@@ -3204,13 +3568,14 @@ public class BatchHashJobService {
                     job.results = null; // unpublished results are never published by a drain
                     job.executionLeaseExpiresAt = null;
                     job.lastHeartbeatAt = null;
+                    job.pausedAt = null; // terminal: no pause projection survives (REQ-05)
                     // The checkpoint prefix is deliberately kept: it is the evidence a retry resumes from.
                     recordAttempt(job, job.attempt, JobStatus.FAILED, job.startedAt, now, error);
                     // Closes the entry this attempt opened and drops its id, so a late worker's own
                     // close finds nothing and a second drain cannot close the row again.
                     failQuietly(job, job.attempt, error);
                     // Claimed in the same section as the terminal write: the slot is released exactly once.
-                    released = job.quotaReserved.compareAndSet(true, false);
+                    released = claimReservation(job);
                     // REQ-04/REQ-08: forced shutdown releases the client's running slot exactly once
                     // too, so the ceiling is back at zero when the service is torn down.
                     runningReleased = claimRunningSlotLocked(job, job.attempt);
@@ -3219,8 +3584,8 @@ public class BatchHashJobService {
                     continue; // terminal jobs (including one that completed inside the grace) untouched
                 }
             }
-            if (released) {
-                releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+            if (released != 0) {
+                releaseReservation(job, released); // after the monitor block (REQ-08)
             }
             if (runningReleased) {
                 releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
@@ -3267,7 +3632,12 @@ public class BatchHashJobService {
                     job.autoFailovers, // additive (REQ-07): 0 until an automatic redrive succeeded
                     // Additive (REQ-01): the job's consumed operator redrives and the effective
                     // budget, so a caller can tell an exhausted row from a recoverable one.
-                    job.redrives, maxRedrives);
+                    job.redrives, maxRedrives,
+                    // Additive (REQ-01): projected only while PAUSING/PAUSED, so the field is a
+                    // property of the pause state alone and never leaks onto a terminal snapshot.
+                    job.status == JobStatus.PAUSING || job.status == JobStatus.PAUSED
+                            ? job.pausedAt
+                            : null);
         }
     }
 
@@ -3287,7 +3657,7 @@ public class BatchHashJobService {
         boolean fencedSlotRelease = false;
         try {
             boolean deadlineExpired = false;
-            boolean admissionReleased = false;
+            int admissionReleased = 0;
             boolean runningReleased = false;
             synchronized (job) {
                 if (job.status != JobStatus.QUEUED || job.attempt != generation) {
@@ -3320,18 +3690,22 @@ public class BatchHashJobService {
                     job.attemptResumedFrom.put(generation, resumedFrom);
                     // Admission is the moment the attempt "starts": install the submitter's
                     // correlation id on this (possibly reused) pool thread and open exactly one audit
-                    // entry here.
+                    // entry here. REQ-03: an attempt that was only paused keeps the entry the earlier
+                    // admission opened (left open by finalizePaused), so a resume never opens a
+                    // second row for the same attempt.
                     RequestContext.set(job.attemptRequestIds.get(generation));
-                    String entryId = beginQuietly(job, generation);
-                    if (entryId != null) {
-                        job.attemptAuditEntryIds.put(generation, entryId);
+                    if (!job.attemptAuditEntryIds.containsKey(generation)) {
+                        String entryId = beginQuietly(job, generation);
+                        if (entryId != null) {
+                            job.attemptAuditEntryIds.put(generation, entryId);
+                        }
                     }
                     recordAttempt(job, generation, JobStatus.RUNNING, job.startedAt, null, null);
                 }
             }
             if (deadlineExpired) {
-                if (admissionReleased) {
-                    releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+                if (admissionReleased != 0) {
+                    releaseReservation(job, admissionReleased); // after the monitor block (REQ-08)
                 }
                 if (runningReleased) {
                     releaseRunningSlot(job.clientKey); // after the monitor block (INV-EXF-1)
@@ -3363,7 +3737,7 @@ public class BatchHashJobService {
                         return; // fenced mid-hash: nothing is written, not even the item just hashed
                     }
                 }
-                boolean released;
+                int released;
                 synchronized (job) {
                     if (job.attempt != generation) {
                         // The generation half covers an attempt superseded by retry.
@@ -3376,11 +3750,14 @@ public class BatchHashJobService {
                         // REQ-04: CANCELLING kept its running slot; the CANCELLED write releases it.
                         runningReleased = claimRunningSlotLocked(job, generation);
                     } else {
-                        if (job.status != JobStatus.RUNNING) {
+                        if (job.status != JobStatus.RUNNING && job.status != JobStatus.PAUSING) {
                             // Load-bearing: a reaped attempt keeps its attempt number but is FAILED, so
                             // the status half of this fence is what stops a late COMPLETED write.
                             return; // fenced: the attempt was reaped while hashing
                         }
+                        // REQ-01/REQ-05: a PAUSING job that reached this point has no unprocessed item
+                        // left (the loop honours a pause before hashing another one), so completion -
+                        // or the item-failure outcome below - wins over the pause.
                         Instant now = Instant.now(clock);
                         if (deadlinePassed(job, now)) {
                             // The bound wins over a last-item completion: the committed prefix stays as
@@ -3398,6 +3775,7 @@ public class BatchHashJobService {
                                 job.completedAt = Instant.now(clock);
                                 job.lastHeartbeatAt = null;
                                 job.executionLeaseExpiresAt = null;
+                                job.pausedAt = null; // terminal: no pause projection survives (REQ-05)
                                 recordAttempt(job, generation, JobStatus.COMPLETED, job.startedAt,
                                         job.completedAt, null);
                                 // Same section that wrote the terminal status: the audit outcome can never
@@ -3405,7 +3783,7 @@ public class BatchHashJobService {
                                 succeedQuietly(job, generation, "COMPLETED");
                                 // Claimed in the same section as the terminal write: the slot covering this
                                 // attempt is released exactly once, by the writer that terminated it.
-                                released = job.quotaReserved.compareAndSet(true, false);
+                                released = claimReservation(job);
                                 runningReleased = claimRunningSlotLocked(job, generation);
                             } else {
                                 // INV-PI-6: at least one item failed. results stay null (a partial list is
@@ -3419,18 +3797,19 @@ public class BatchHashJobService {
                                 job.completedAt = Instant.now(clock);
                                 job.lastHeartbeatAt = null;
                                 job.executionLeaseExpiresAt = null;
+                                job.pausedAt = null; // terminal: no pause projection survives (REQ-05)
                                 recordAttempt(job, generation, JobStatus.FAILED, job.startedAt,
                                         job.completedAt, job.error);
                                 failQuietly(job, generation, job.error,
                                         itemOutcomePayload(job, generation, "FAILED"));
-                                released = job.quotaReserved.compareAndSet(true, false);
+                                released = claimReservation(job);
                                 runningReleased = claimRunningSlotLocked(job, generation);
                             }
                         }
                     }
                 }
-                if (released) {
-                    releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+                if (released != 0) {
+                    releaseReservation(job, released); // after the monitor block (REQ-08)
                     enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor
                 }
                 if (runningReleased) {
@@ -3438,7 +3817,7 @@ public class BatchHashJobService {
                 }
             } catch (Throwable t) {
                 // Intentional: an Error must not wedge the pool, later jobs still run.
-                boolean released = false;
+                int released = 0;
                 synchronized (job) {
                     if (job.attempt != generation) {
                         // A stale failure must not overwrite an attempt superseded by retry.
@@ -3459,7 +3838,7 @@ public class BatchHashJobService {
                         recordAttempt(job, generation, JobStatus.FAILED, job.startedAt, job.completedAt,
                                 job.error);
                         failQuietly(job, generation, job.error);
-                        released = job.quotaReserved.compareAndSet(true, false);
+                        released = claimReservation(job);
                         runningReleased = claimRunningSlotLocked(job, generation);
                     } else {
                         // Load-bearing, same reasoning as the COMPLETED fence above: a stale failure
@@ -3467,8 +3846,8 @@ public class BatchHashJobService {
                         return; // fenced: a superseded failure must not overwrite the reaped attempt
                     }
                 }
-                if (released) {
-                    releaseQuota(job.clientKey); // after the monitor block (REQ-08)
+                if (released != 0) {
+                    releaseReservation(job, released); // after the monitor block (REQ-08)
                     enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor
                 }
                 if (runningReleased) {
@@ -3503,6 +3882,7 @@ public class BatchHashJobService {
      */
     private boolean renewLease(MutableJob job, int generation) {
         boolean cancelPending = false;
+        boolean pausePending = false;
         boolean deadlinePending = false;
         synchronized (job) {
             if (job.attempt != generation) {
@@ -3510,6 +3890,10 @@ public class BatchHashJobService {
             }
             if (job.status == JobStatus.CANCELLING) {
                 cancelPending = true; // terminalized below, outside this monitor section
+            } else if (job.status == JobStatus.PAUSING) {
+                // REQ-03: the item boundary a pause is honoured at. Nothing is hashed after it, and
+                // the PAUSED write happens below, outside this monitor section.
+                pausePending = true;
             } else if (job.status != JobStatus.RUNNING) {
                 return false;
             } else if (deadlinePassed(job, Instant.now(clock))) {
@@ -3524,6 +3908,8 @@ public class BatchHashJobService {
         }
         if (cancelPending) {
             finalizeCancelled(job, generation);
+        } else if (pausePending) {
+            finalizePaused(job, generation);
         } else if (deadlinePending) {
             finalizeDeadline(job, generation);
         }
@@ -3549,12 +3935,21 @@ public class BatchHashJobService {
      */
     private boolean commitCheckpoint(MutableJob job, int generation, int index, HashResponse hashed) {
         boolean cancelPending = false;
+        boolean pausePending = false;
         synchronized (job) {
             if (job.attempt != generation) {
                 return false; // fenced, cancelled, reaped or superseded
             }
             if (job.status == JobStatus.CANCELLING) {
                 cancelPending = true; // terminalized below, outside this monitor section
+            } else if (job.status == JobStatus.PAUSING) {
+                // REQ-03: the item already hashed is still committed - a pause preserves the prefix,
+                // it does not withdraw it - and the boundary finalizes the pause below.
+                if (!job.checkpoint.containsKey(index) && !job.failedItems.get(index)) {
+                    job.checkpoint.put(index, hashed);
+                    attemptSucceeded(job, generation).set(index);
+                }
+                pausePending = true;
             } else if (job.status != JobStatus.RUNNING) {
                 return false; // fenced, reaped or superseded
             } else if (job.checkpoint.containsKey(index) || job.failedItems.get(index)) {
@@ -3567,6 +3962,8 @@ public class BatchHashJobService {
         }
         if (cancelPending) {
             finalizeCancelled(job, generation);
+        } else if (pausePending) {
+            finalizePaused(job, generation);
         }
         return false;
     }
@@ -3585,12 +3982,20 @@ public class BatchHashJobService {
     private boolean recordItemFailure(MutableJob job, int generation, int index,
             RuntimeException failure) {
         boolean cancelPending = false;
+        boolean pausePending = false;
         synchronized (job) {
             if (job.attempt != generation) {
                 return false; // fenced, cancelled, reaped or superseded
             }
             if (job.status == JobStatus.CANCELLING) {
                 cancelPending = true; // terminalized below, outside this monitor section
+            } else if (job.status == JobStatus.PAUSING) {
+                // REQ-03: the failure of the item in flight is part of the preserved per-item state,
+                // so it is recorded before the pause is finalized at this boundary.
+                job.failedItems.set(index);
+                job.itemErrors.put(index, describeItemFailure(failure));
+                attemptFailed(job, generation).set(index);
+                pausePending = true;
             } else if (job.status != JobStatus.RUNNING) {
                 return false; // fenced, reaped or superseded
             } else {
@@ -3604,6 +4009,8 @@ public class BatchHashJobService {
         }
         if (cancelPending) {
             finalizeCancelled(job, generation);
+        } else if (pausePending) {
+            finalizePaused(job, generation);
         }
         return false;
     }
@@ -3913,13 +4320,17 @@ public class BatchHashJobService {
         private final Instant executionLeaseExpiresAt;
         private final Instant deadlineAt;
         private final int autoFailovers;
+        /** Status at capture time: a refused redrive restores FAILED, a refused resume PAUSED. */
+        private final JobStatus status;
+        /** Pause anchor at capture time ({@code REQ-04}): a refused resume restores it unchanged. */
+        private final Instant pausedAt;
 
         private FailedState(int attempt, int maxAttempts, int redrives, Instant startedAt,
                 Instant completedAt, String error,
                 List<HashResponse> results, SortedMap<Integer, HashResponse> checkpoint,
                 BitSet failedItems, Map<Integer, String> itemErrors,
                 Instant lastHeartbeatAt, Instant executionLeaseExpiresAt, Instant deadlineAt,
-                int autoFailovers) {
+                int autoFailovers, JobStatus status, Instant pausedAt) {
             this.attempt = attempt;
             this.maxAttempts = maxAttempts;
             this.redrives = redrives;
@@ -3934,6 +4345,8 @@ public class BatchHashJobService {
             this.executionLeaseExpiresAt = executionLeaseExpiresAt;
             this.deadlineAt = deadlineAt;
             this.autoFailovers = autoFailovers;
+            this.status = status;
+            this.pausedAt = pausedAt;
         }
 
         private static FailedState of(MutableJob job) {
@@ -3941,14 +4354,15 @@ public class BatchHashJobService {
                     job.completedAt, job.error, job.results,
                     new TreeMap<>(job.checkpoint), (BitSet) job.failedItems.clone(),
                     new HashMap<>(job.itemErrors), job.lastHeartbeatAt, job.executionLeaseExpiresAt,
-                    job.deadlineAt, job.autoFailovers);
+                    job.deadlineAt, job.autoFailovers, job.status, job.pausedAt);
         }
 
         private void restore(MutableJob job) {
             job.attempt = attempt;
             job.maxAttempts = maxAttempts; // a refused redrive must not leave the extended budget in place
             job.redrives = redrives; // nor consume a redrive
-            job.status = JobStatus.FAILED;
+            job.status = status; // the captured status, not a hardcoded FAILED (REQ-04 resume rollback)
+            job.pausedAt = pausedAt; // a refused resume leaves the pause anchor byte-identical
             job.startedAt = startedAt;
             job.completedAt = completedAt;
             job.error = error;
@@ -4054,6 +4468,14 @@ public class BatchHashJobService {
          */
         private final AtomicBoolean quotaReserved = new AtomicBoolean(false);
         /**
+         * True while this job holds a global reserved-capacity unit. Claimed and returned
+         * independently of {@link #quotaReserved}: a {@code PAUSED} job returns its capacity unit and
+         * its per-client running slot while keeping the quota charge ({@code REQ-03}); a
+         * {@code PAUSING} job keeps both until the transition completes. Deliberately not part of
+         * {@code FailedState}: a requeue neither acquires nor releases a unit (REQ-05).
+         */
+        private final AtomicBoolean capacityReserved = new AtomicBoolean(false);
+        /**
          * Generation that currently owns this job's one counted {@code RUNNING} slot (REQ-02),
          * {@code 0} when it holds none. Written by the dispatcher at hand-off
          * ({@code compareAndSet(0, generation)}) and claimed once by the terminal writer
@@ -4110,6 +4532,15 @@ public class BatchHashJobService {
          * at retry. {@code null} when the job is unbounded, so no deadline check ever fires.
          */
         private Instant deadlineAt;
+        /**
+         * Instant the operator pause was accepted ({@code REQ-01}/{@code REQ-04}); {@code null} while
+         * the job is not {@code PAUSING}/{@code PAUSED}. It is the anchor the deadline credit on
+         * resume is measured from ({@code deadlineAt += now - pausedAt}) and the value the snapshot
+         * projects; every terminal write clears it. Deliberately not part of {@code FailedState} for
+         * the retry/redrive paths (they never see a paused row) - the resume rollback captures and
+         * restores it through {@code FailedState.pausedAt}.
+         */
+        private Instant pausedAt;
         private List<HashResponse> results;
         private String error;
 

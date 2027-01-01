@@ -26,6 +26,12 @@ package com.example.utiltools.jobs;
  * spent ({@code attempt >= maxAttempts}) and the redrive budget spent
  * ({@code redrives >= maxRedrives}). Both are additive primitives after {@code retainedJobCount}, so
  * the previous 6-component shape still compiles and reports the default budget with a zero count.</p>
+ *
+ * <p>{@code pausedCount} is additive after {@code redriveExhaustedCount} and counts the rows an
+ * operator pause is holding: {@code PAUSING} plus {@code PAUSED} ({@code REQ-05}). It is computed
+ * inside the same single {@code registryLock} section ({@code INV-QS-J1}) and carries no job id,
+ * reason or timestamp, so the previous 8-component shape still compiles and reports zero paused
+ * rows.</p>
  */
 public record JobsQuarantineStatusResponse(
         int maxAutoFailovers,
@@ -35,7 +41,19 @@ public record JobsQuarantineStatusResponse(
         int queuedCount,
         int retainedJobCount,
         int maxRedrives,
-        int redriveExhaustedCount) {
+        int redriveExhaustedCount,
+        int pausedCount) {
+
+    /**
+     * Backward-compatible constructor for callers compiled against the 8-component shape: such a
+     * caller cannot express a paused row, so no row is counted as paused.
+     */
+    public JobsQuarantineStatusResponse(int maxAutoFailovers, boolean autoFailoverEnabled,
+            int autoFailoverExhaustedCount, int failedLeaseExpiredCount, int queuedCount,
+            int retainedJobCount, int maxRedrives, int redriveExhaustedCount) {
+        this(maxAutoFailovers, autoFailoverEnabled, autoFailoverExhaustedCount, failedLeaseExpiredCount,
+                queuedCount, retainedJobCount, maxRedrives, redriveExhaustedCount, 0);
+    }
 
     /**
      * Backward-compatible constructor for callers compiled against the 6-component shape: such a
@@ -46,6 +64,6 @@ public record JobsQuarantineStatusResponse(
             int autoFailoverExhaustedCount, int failedLeaseExpiredCount, int queuedCount,
             int retainedJobCount) {
         this(maxAutoFailovers, autoFailoverEnabled, autoFailoverExhaustedCount, failedLeaseExpiredCount,
-                queuedCount, retainedJobCount, BatchHashJobService.DEFAULT_MAX_REDRIVES, 0);
+                queuedCount, retainedJobCount, BatchHashJobService.DEFAULT_MAX_REDRIVES, 0, 0);
     }
 }
