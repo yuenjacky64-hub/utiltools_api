@@ -30,6 +30,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -4170,12 +4171,12 @@ class BatchHashJobServiceTest {
 
     /**
      * DOD-07 / REQ-04: journal begin/succeed/fail faults never change job status or result, and a
-     * failed {@code begin} simply leaves the attempt unjournalled.
+     * failed {@code tryBegin} simply leaves the attempt unjournalled.
      */
     @Test
     @DisplayName("audit - journal faults are isolated from job status, result and error text")
     void shouldKeepJobStatusWhenJournalFails() throws Exception {
-        // begin() throws: the attempt still runs and completes, it just has no entry id.
+        // tryBegin() throws: the attempt still runs and completes, it just has no entry id.
         service = new BatchHashJobService(new CryptoService(), 1, 10, 300, 3, LEASE_SECONDS, 5000,
                 Clock.systemUTC(), new FailingJournal(true));
         BatchHashJobResponse noEntry = awaitStatus(service.submit(
@@ -5523,8 +5524,9 @@ class BatchHashJobServiceTest {
     }
 
     /**
-     * Journal stub for the fault-isolation test: optionally throws from {@code begin}, and always
-     * throws from {@code succeed}/{@code fail} once an entry exists.
+     * Journal stub for the fault-isolation test: optionally throws from {@code tryBegin} (the
+     * capacity-aware admission the job service calls, which {@code begin} now delegates to), and
+     * always throws from {@code succeed}/{@code fail} once an entry exists.
      */
     private static final class FailingJournal extends AuditJournalService {
 
@@ -5536,11 +5538,12 @@ class BatchHashJobServiceTest {
         }
 
         @Override
-        public AuditEntry begin(OperationType operation, Object request, String requestId) {
+        public Optional<AuditEntry> tryBegin(OperationType operation, Object request,
+                String requestId) {
             if (failBegin) {
                 throw new IllegalStateException("journal begin unavailable");
             }
-            return super.begin(operation, request, requestId);
+            return super.tryBegin(operation, request, requestId);
         }
 
         @Override
