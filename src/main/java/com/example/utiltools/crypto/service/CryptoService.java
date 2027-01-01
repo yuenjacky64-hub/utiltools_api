@@ -2,6 +2,10 @@ package com.example.utiltools.crypto.service;
 
 import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
+import com.example.utiltools.crypto.dto.AesDecryptRequest;
+import com.example.utiltools.crypto.dto.AesDecryptResponse;
+import com.example.utiltools.crypto.dto.AesEncryptRequest;
+import com.example.utiltools.crypto.dto.AesEncryptResponse;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base45Request;
@@ -50,8 +54,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.stereotype.Service;
 
+import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
@@ -187,6 +193,27 @@ public class CryptoService {
     private static final int TOTP_MAX_WINDOW_STEPS = 10;
     private static final int TOTP_DEFAULT_WINDOW_STEPS = 1;
     private static final int TOTP_COUNTER_BYTES = 8;
+
+    // AES-GCM bounds. Every one mirrors the corresponding bean-validation constraint on
+    // AesEncryptRequest / AesDecryptRequest, so a direct (non-HTTP) caller gets the identical rejection
+    // instead of an unbounded decode or cipher allocation. The ciphertext ceiling is the UTF-8 plaintext
+    // ceiling plus the 16-byte GCM tag, and the floor is the tag alone (the encryption of the empty
+    // plaintext).
+    private static final int AES_PLAINTEXT_MAX_BYTES = CRYPTO_MAX_CONTENT_LENGTH;
+    private static final int AES_AAD_MAX_BYTES = 4096;
+    private static final int AES_IV_BYTES = 12;
+    private static final int AES_TAG_BITS = 128;
+    private static final int AES_TAG_BYTES = 16;
+    private static final int AES_MIN_CIPHERTEXT_BYTES = AES_TAG_BYTES;
+    private static final int AES_MAX_CIPHERTEXT_BYTES = AES_PLAINTEXT_MAX_BYTES + AES_TAG_BYTES;
+    private static final String AES_TRANSFORMATION = "AES/GCM/NoPadding";
+    // One normalized message for every authentication failure. A message that separated "bad tag" from
+    // "bad key" from "bad IV" would turn the decrypt route into an authentication oracle, so no branch may
+    // name which input was wrong and no key, ciphertext or plaintext byte may appear in it.
+    private static final String AES_AUTH_FAILURE =
+            "AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect";
+    private static final String AES_IV_SUPPLIED_ON_ENCRYPT =
+            "ivBase64 must not be supplied on encrypt: the server generates a fresh 12-byte IV for every call";
 
     // Bounded random-byte generation. The cap is enforced before the byte[] is allocated, so a direct
     // (non-HTTP) caller cannot ask for an unbounded allocation; the three encodings are the only ones the
@@ -470,6 +497,166 @@ public class CryptoService {
      */
     protected SecretKeyFactory factoryFor(String jceAlgorithm) throws NoSuchAlgorithmException {
         return SecretKeyFactory.getInstance(jceAlgorithm);
+    }
+
+    /**
+     * AES-GCM authenticated encryption ({@code AES/GCM/NoPadding}, 128-bit tag, fresh 12-byte IV).
+     *
+     * <p>The key is standard Base64 decoding to exactly 16, 24 or 32 bytes and the effective algorithm is
+     * derived from the decoded length ({@code AES-128-GCM}, {@code AES-192-GCM}, {@code AES-256-GCM}).
+     * The IV is always 12 fresh bytes from the JVM's single {@link SecureRandom} ({@code RANDOM_SOURCE}):
+     * a caller-supplied {@code ivBase64} is refused before any crypto work, because nonce reuse is
+     * catastrophic for GCM. {@code plaintext} is UTF-8 (at most 8192 bytes, the empty string included) and
+     * {@code aad} is optional UTF-8 (at most 4096 bytes); JCE appends the 16-byte tag to the ciphertext, so
+     * the returned {@code ciphertextBase64} is the ciphertext followed by the tag.
+     *
+     * <p>Neither the key nor the plaintext is echoed in the response, and every rejection message names a
+     * field rather than a value.
+     *
+     * @param request UTF-8 plaintext, optional AAD and the Base64 key; must not carry an IV
+     * @return the fresh IV, ciphertext plus tag, effective algorithm, key size, tag size and AAD length
+     */
+    public AesEncryptResponse aesEncrypt(AesEncryptRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        String plaintext = request.plaintext();
+        if (plaintext == null) {
+            throw new IllegalArgumentException("plaintext is required");
+        }
+        if (request.ivBase64() != null) {
+            throw new IllegalArgumentException(AES_IV_SUPPLIED_ON_ENCRYPT);
+        }
+        byte[] plaintextBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        if (plaintextBytes.length > AES_PLAINTEXT_MAX_BYTES) {
+            throw new IllegalArgumentException(
+                    "plaintext must be at most " + AES_PLAINTEXT_MAX_BYTES + " bytes");
+        }
+        byte[] aadBytes = aesAadBytes(request.aad());
+        byte[] key = aesKey(decodeStrictBase64(request.keyBase64(), "keyBase64"));
+        int keyBits = key.length * 8;
+        byte[] iv = new byte[AES_IV_BYTES];
+        RANDOM_SOURCE.nextBytes(iv);
+        byte[] sealed;
+        try {
+            Cipher cipher = Cipher.getInstance(AES_TRANSFORMATION);
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"),
+                    new GCMParameterSpec(AES_TAG_BITS, iv));
+            if (aadBytes.length > 0) {
+                cipher.updateAAD(aadBytes);
+            }
+            sealed = cipher.doFinal(plaintextBytes);
+        } catch (GeneralSecurityException e) {
+            // Unreachable for AES/GCM/NoPadding on any supported JDK: a broken JCE is an internal error,
+            // not a caller fault, so it must not surface as a 400 — and the cause stays out of the message.
+            throw new IllegalStateException("AES-GCM encryption failed", e);
+        }
+        return new AesEncryptResponse(
+                Base64.getEncoder().encodeToString(iv),
+                Base64.getEncoder().encodeToString(sealed),
+                aesAlgorithm(keyBits),
+                keyBits,
+                AES_TAG_BITS,
+                aadBytes.length);
+    }
+
+    /**
+     * AES-GCM authenticated decryption ({@code AES/GCM/NoPadding}, 128-bit tag, 12-byte IV).
+     *
+     * <p>All three Base64 fields are decoded with the strict RFC 4648 decoder, then guarded before any
+     * cipher work: the key must decode to 16, 24 or 32 bytes, the IV to exactly 12 bytes and the ciphertext
+     * payload (ciphertext followed by the tag) to between 16 and 8208 bytes. {@code aad} must repeat the
+     * exact AAD used on encrypt.
+     *
+     * <p>Every authentication failure — tampered ciphertext, tag, IV or AAD, a wrong key, a truncated tag —
+     * collapses to one {@link IllegalArgumentException} carrying {@code AES-AUTH-FAILURE} so the route
+     * cannot act as an oracle. UTF-8 validation runs only <em>after</em> authentication succeeded, so it
+     * leaks nothing about the key or tag. The plaintext is decoded with {@code CodingErrorAction.REPORT},
+     * never a lossy {@code new String(bytes, UTF_8)}.
+     *
+     * @param request the ciphertext plus tag, the Base64 key, the 12-byte IV and the optional AAD
+     * @return the decrypted UTF-8 plaintext, effective algorithm, key size, canonical IV and AAD length
+     */
+    public AesDecryptResponse aesDecrypt(AesDecryptRequest request) {
+        if (request == null) {
+            throw new IllegalArgumentException("request is required");
+        }
+        byte[] ciphertext = decodeStrictBase64(request.ciphertextBase64(), "ciphertextBase64");
+        byte[] key = decodeStrictBase64(request.keyBase64(), "keyBase64");
+        byte[] iv = decodeStrictBase64(request.ivBase64(), "ivBase64");
+        if (key.length != 16 && key.length != 24 && key.length != 32) {
+            throw new IllegalArgumentException("keyBase64 must decode to 16, 24 or 32 bytes");
+        }
+        if (iv.length != AES_IV_BYTES) {
+            throw new IllegalArgumentException(
+                    "ivBase64 must decode to exactly " + AES_IV_BYTES + " bytes");
+        }
+        if (ciphertext.length < AES_MIN_CIPHERTEXT_BYTES || ciphertext.length > AES_MAX_CIPHERTEXT_BYTES) {
+            throw new IllegalArgumentException("ciphertextBase64 must decode to between "
+                    + AES_MIN_CIPHERTEXT_BYTES + " and " + AES_MAX_CIPHERTEXT_BYTES + " bytes");
+        }
+        byte[] aadBytes = aesAadBytes(request.aad());
+        byte[] plaintext;
+        try {
+            Cipher cipher = Cipher.getInstance(AES_TRANSFORMATION);
+            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"),
+                    new GCMParameterSpec(AES_TAG_BITS, iv));
+            if (aadBytes.length > 0) {
+                cipher.updateAAD(aadBytes);
+            }
+            plaintext = cipher.doFinal(ciphertext);
+        } catch (GeneralSecurityException e) {
+            // AEADBadTagException and every other authentication failure collapse onto one message; the
+            // cause is deliberately not interpolated so nothing about the key, tag or ciphertext leaks.
+            throw new IllegalArgumentException(AES_AUTH_FAILURE, e);
+        }
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        String decoded;
+        try {
+            decoded = decoder.decode(ByteBuffer.wrap(plaintext)).toString();
+        } catch (CharacterCodingException e) {
+            // Reachable only after a successful authentication, so this message distinguishes no key.
+            throw new IllegalArgumentException("decrypted plaintext is not valid UTF-8", e);
+        }
+        int keyBits = key.length * 8;
+        return new AesDecryptResponse(
+                decoded,
+                aesAlgorithm(keyBits),
+                keyBits,
+                Base64.getEncoder().encodeToString(iv),
+                aadBytes.length);
+    }
+
+    private byte[] decodeStrictBase64(String value, String fieldName) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(fieldName + " is required");
+        }
+        try {
+            return Base64.getDecoder().decode(value);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(fieldName + " is not valid standard Base64", e);
+        }
+    }
+
+    private byte[] aesKey(byte[] key) {
+        if (key.length != 16 && key.length != 24 && key.length != 32) {
+            throw new IllegalArgumentException("keyBase64 must decode to 16, 24 or 32 bytes");
+        }
+        return key;
+    }
+
+    private byte[] aesAadBytes(String aad) {
+        byte[] bytes = aad == null ? new byte[0] : aad.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > AES_AAD_MAX_BYTES) {
+            throw new IllegalArgumentException("aad must be at most " + AES_AAD_MAX_BYTES + " bytes");
+        }
+        return bytes;
+    }
+
+    private String aesAlgorithm(int keyBits) {
+        return "AES-" + keyBits + "-GCM";
     }
 
     /**

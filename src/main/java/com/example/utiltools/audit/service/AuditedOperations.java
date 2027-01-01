@@ -7,6 +7,10 @@ import com.example.utiltools.common.RequestContext;
 import com.example.utiltools.common.ReplayConflictException;
 import com.example.utiltools.crypto.dto.Base32Request;
 import com.example.utiltools.crypto.dto.Base32Response;
+import com.example.utiltools.crypto.dto.AesDecryptRequest;
+import com.example.utiltools.crypto.dto.AesDecryptResponse;
+import com.example.utiltools.crypto.dto.AesEncryptRequest;
+import com.example.utiltools.crypto.dto.AesEncryptResponse;
 import com.example.utiltools.crypto.dto.Base58Request;
 import com.example.utiltools.crypto.dto.Base58Response;
 import com.example.utiltools.crypto.dto.Base45Request;
@@ -256,6 +260,27 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
     // step is non-deterministic.
     public TotpResponse totp(TotpRequest request) {
         return record(OperationType.CRYPTO_TOTP, request, () -> cryptoService.totp(request));
+    }
+
+    /**
+     * AES-GCM authenticated encryption. The request is journalled as-is, so the {@code keybase64} and
+     * {@code plaintext} entries added to {@code AuditJournalService.SENSITIVE_FIELDS} hide the key and the
+     * message from the served entry, while the deterministic flag is {@code false} so replay refuses the
+     * entry instead of minting a second IV and ciphertext.
+     */
+    public AesEncryptResponse aesEncrypt(AesEncryptRequest request) {
+        return record(OperationType.CRYPTO_AES_ENCRYPT, request, () -> cryptoService.aesEncrypt(request));
+    }
+
+    /**
+     * AES-GCM authenticated decryption. The caller receives the real plaintext, while the journal stores
+     * the masked projection ({@link AesDecryptResponse#journalView()}) so decrypted data never reaches the
+     * audit read API; the retained request still keeps {@code ciphertextBase64}, {@code ivBase64} and the
+     * redacted key/metadata for auditability. Non-replayable.
+     */
+    public AesDecryptResponse aesDecrypt(AesDecryptRequest request) {
+        return record(OperationType.CRYPTO_AES_DECRYPT, request, () -> cryptoService.aesDecrypt(request),
+                AesDecryptResponse::journalView);
     }
 
     public Base32Response base32(Base32Request request) {
@@ -568,6 +593,10 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             // operation, and this arm is the defence-in-depth refusal behind it.
             case CRYPTO_TOTP -> throw new ReplayConflictException(null,
                     "a TOTP step is wall-clock dependent and non-replayable");
+            case CRYPTO_AES_ENCRYPT -> throw new ReplayConflictException(null,
+                    "an AES-GCM encryption draws a fresh IV per call and is non-replayable");
+            case CRYPTO_AES_DECRYPT -> throw new ReplayConflictException(null,
+                    "an AES-GCM decryption is journalled for auditability only and is non-replayable");
             case JSON_FORMAT -> jsonService.format((JsonFormatRequest) request);
             case JSON_VALIDATE -> jsonService.validate((JsonValidateRequest) request);
             // liveOnly() strips the opt-in flag: replaying a stored opt-in request must never serve

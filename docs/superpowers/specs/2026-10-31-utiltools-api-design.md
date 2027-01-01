@@ -7,7 +7,7 @@
 
 ## 1. Overview
 The **Util Tools API Server** is a lightweight, high-performance RESTful utility service built from scratch using
-**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **110 HTTP routes** under
+**Java 21** and **Spring Boot 4**. It ships **13 feature packages**, **11 controllers** and **134 HTTP routes** under
 `/api/v1/utils`, grouped into the tool families of §2. Every state-changing utility call is journalled through
 `AuditJournalService` (§4.4), every response uses the envelope of §4.1, and every route, DTO and operation type named
 below is verified against the shipped sources by `tools/check_design_spec.sh`.
@@ -51,6 +51,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/crypto/uuid/inspect` → `UuidInspectResponse`, no journalled operation.
    - `GET /api/v1/utils/crypto/random` → `RandomResponse`, no journalled operation.
    - `POST /api/v1/utils/crypto/pbkdf2` → `Pbkdf2Response`, journal `CRYPTO_PBKDF2`.
+   - `POST /api/v1/utils/crypto/aes/encrypt` → `AesEncryptResponse`, journal `CRYPTO_AES_ENCRYPT` (AES-GCM, `AES/GCM/NoPadding`, server-generated 12-byte IV, 128-bit tag; UTF-8 `plaintext` ≤ 8192 bytes, optional UTF-8 `aad` ≤ 4096 bytes, standard-Base64 key of 16, 24 or 32 bytes reported as `AES-128-GCM`/`AES-192-GCM`/`AES-256-GCM`; non-replayable).
+   - `POST /api/v1/utils/crypto/aes/decrypt` → `AesDecryptResponse`, journal `CRYPTO_AES_DECRYPT` (verifies the AES-GCM tag before strictly decoding UTF-8 plaintext and collapses every tamper, wrong-IV, wrong-AAD or wrong-key case into one `AES-GCM authentication failed: …` message; non-replayable).
 
 3. **JSON & Data Processor (`/api/v1/utils/json`)**:
    - Vital for API debugging, log processing, and webhook payload inspection.
@@ -234,6 +236,10 @@ com.example.utiltools/
 ├── crypto/
 │   ├── controller/CryptoController.java
 │   ├── dto/
+│   │   ├── AesDecryptRequest.java
+│   │   ├── AesDecryptResponse.java
+│   │   ├── AesEncryptRequest.java
+│   │   ├── AesEncryptResponse.java
 │   │   ├── Base32Request.java
 │   │   ├── Base32Response.java
 │   │   ├── Base45Request.java
@@ -1024,6 +1030,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 130 | `POST /api/v1/utils/contact/submissions/{id}/purge` | `ContactController.purge` | `@PostMapping("/{id}/purge")` | `ContactPurgeRequest` | `ContactPurgeRecord` | `—` |
 | 131 | `GET /api/v1/utils/contact/submissions/aborts` | `ContactController.abortLog` | `@GetMapping("/aborts")` | `—` | `ContactAbortLogResponse` | `—` |
 | 132 | `GET /api/v1/utils/datetime/leap-year` | `DateTimeController.leapYear` | `@GetMapping("/leap-year")` | `—` | `DateTimeLeapYearResponse` | `—` |
+| 133 | `POST /api/v1/utils/crypto/aes/encrypt` | `CryptoController.aesEncrypt` | `@PostMapping("/aes/encrypt")` | `AesEncryptRequest` | `AesEncryptResponse` | `CRYPTO_AES_ENCRYPT` |
+| 134 | `POST /api/v1/utils/crypto/aes/decrypt` | `CryptoController.aesDecrypt` | `@PostMapping("/aes/decrypt")` | `AesDecryptRequest` | `AesDecryptResponse` | `CRYPTO_AES_DECRYPT` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1089,6 +1097,8 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `CRYPTO_UUID` | false | `GET /api/v1/utils/crypto/uuid` |
 | `CRYPTO_TOTP` | false | `POST /api/v1/utils/crypto/totp` |
 | `CRYPTO_PBKDF2` | true | `POST /api/v1/utils/crypto/pbkdf2` |
+| `CRYPTO_AES_ENCRYPT` | false | `POST /api/v1/utils/crypto/aes/encrypt` |
+| `CRYPTO_AES_DECRYPT` | false | `POST /api/v1/utils/crypto/aes/decrypt` |
 | `JSON_FORMAT` | true | `POST /api/v1/utils/json/format` |
 | `JSON_VALIDATE` | true | `POST /api/v1/utils/json/validate` |
 | `JSON_QUERY` | true | `POST /api/v1/utils/json/query` |
