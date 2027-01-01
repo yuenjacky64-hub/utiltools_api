@@ -168,6 +168,10 @@ class JobClientAdmissionGateServiceTest {
         BatchHashJobResponse otherClient = awaitStatus(
                 service.submit(request(List.of("b-retry")), CLIENT_B).jobId(), JobStatus.FAILED);
 
+        // A FAILED status is published under the job monitor while the attempt's quota slot and
+        // global capacity unit are returned just after it, so the baseline snapshots below are
+        // taken once every terminal job has settled its reservations.
+        awaitNoReservations();
         List<BatchHashJobResponse> jobsBefore = service.listJobs(null, 100);
         List<AuditEntry> journalBefore = journal.list(500, null);
         assertThat(journalBefore).isNotEmpty();
@@ -466,6 +470,19 @@ class JobClientAdmissionGateServiceTest {
         }
         throw new AssertionError("job " + jobId + " did not reach " + expected + "; last="
                 + service.getJob(jobId));
+    }
+
+    /** Waits until every terminal job has returned its running slot and reserved capacity unit. */
+    private void awaitNoReservations() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS);
+        while (System.nanoTime() < deadline) {
+            if (service.runningJobsTotalForTests() == 0 && service.reservedCapacityForTests() == 0) {
+                return;
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("running slots=" + service.runningJobsTotalForTests()
+                + ", reserved capacity=" + service.reservedCapacityForTests() + ", expected 0/0");
     }
 
     /**
