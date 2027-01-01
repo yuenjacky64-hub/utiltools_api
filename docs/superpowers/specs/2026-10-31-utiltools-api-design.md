@@ -103,6 +103,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/jobs/{jobId}/redrive` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `GET /api/v1/utils/jobs/force-cancels` → `List<JobForceCancelRecord>`, no journalled operation.
    - `POST /api/v1/utils/jobs/{jobId}/force-cancel` → `BatchHashJobResponse`, no journalled operation.
+   - `POST /api/v1/utils/jobs/{jobId}/pause` → `BatchHashJobResponse`, no journalled operation.
+   - `POST /api/v1/utils/jobs/{jobId}/resume` → `BatchHashJobResponse`, no journalled operation.
    - `POST /api/v1/utils/jobs/admission-gate/clients` → `JobClientAdmissionGateResponse`, no journalled operation.
    - `GET /api/v1/utils/jobs/admission-gate/clients` → `List<JobClientAdmissionGateResponse>`, no journalled operation.
    - `POST /api/v1/utils/jobs/admission-gate/clients/{suspensionId}/resume` → `JobClientAdmissionGateResponse`, no journalled operation.
@@ -417,10 +419,13 @@ com.example.utiltools/
 │   ├── JobForceCancelRecord.java
 │   ├── JobForceCancelRequest.java
 │   ├── JobNotFoundException.java
+│   ├── JobPauseConflictException.java
+│   ├── JobPauseRequest.java
 │   ├── JobQueueFullException.java
 │   ├── JobQuotaExceededException.java
 │   ├── JobRedriveRecord.java
 │   ├── JobRedriveRequest.java
+│   ├── JobResumeRequest.java
 │   ├── JobRetryConflictException.java
 │   ├── JobRetryFailedItemsRequest.java
 │   ├── JobStatus.java
@@ -1064,6 +1069,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 135 | `POST /api/v1/utils/contact/submissions/{id}/deadline/extend` | `ContactController.extendDeadline` | `@PostMapping("/{id}/deadline/extend")` | `ContactDeadlineExtendRequest` | `ContactSubmissionResponse` | `CONTACT_SUBMIT` |
 | 136 | `GET /api/v1/utils/contact/submissions/deadline-extensions` | `ContactController.deadlineExtensions` | `@GetMapping("/deadline-extensions")` | `—` | `ContactDeadlineExtensionLogResponse` | `—` |
 | 137 | `POST /api/v1/utils/json/canonicalize` | `JsonController.canonicalize` | `@PostMapping("/canonicalize")` | `JsonCanonicalizeRequest` | `JsonCanonicalizeResponse` | `JSON_CANONICALIZE` |
+| 138 | `POST /api/v1/utils/jobs/{jobId}/pause` | `BatchJobController.pause` | `@PostMapping("/{jobId}/pause")` | `JobPauseRequest` | `BatchHashJobResponse` | `—` |
+| 139 | `POST /api/v1/utils/jobs/{jobId}/resume` | `BatchJobController.resume` | `@PostMapping("/{jobId}/resume")` | `JobResumeRequest` | `BatchHashJobResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
