@@ -588,6 +588,43 @@ class BatchHashJobServiceTest {
     }
 
     @Test
+    @DisplayName("submit - SHA512/224 and SHA-512/224 share one idempotency fingerprint")
+    void sha512TruncatedAliasesShareOneIdempotencyFingerprint() {
+        service = new BatchHashJobService(new CryptoService(), 2, 10, 300, 3);
+
+        // SHA-512/224 and the SHA512/224 alias share one fingerprint: one job, one execution.
+        BatchHashJobResponse canonical = service.submit(
+                new BatchHashRequest("SHA-512/224", List.of("abc"), null, "sha512-224-key"));
+        BatchHashJobResponse aliased = service.submit(
+                new BatchHashRequest("SHA512/224", List.of("abc"), null, "sha512-224-key"));
+
+        assertThat(aliased.jobId()).isEqualTo(canonical.jobId());
+        BatchHashJobResponse completed = awaitStatus(canonical.jobId(), JobStatus.COMPLETED);
+        assertThat(completed.results()).hasSize(1);
+        assertThat(completed.results().get(0).algorithm()).isEqualTo("SHA-512/224");
+        assertThat(completed.results().get(0).digest())
+                .isEqualTo("4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa");
+
+        // Same for the SHA-512/256 pair.
+        BatchHashJobResponse canonical256 = service.submit(
+                new BatchHashRequest("SHA-512/256", List.of("abc"), null, "sha512-256-key"));
+        BatchHashJobResponse aliased256 = service.submit(
+                new BatchHashRequest("sha512/256", List.of("abc"), null, "sha512-256-key"));
+
+        assertThat(aliased256.jobId()).isEqualTo(canonical256.jobId());
+        BatchHashJobResponse completed256 = awaitStatus(canonical256.jobId(), JobStatus.COMPLETED);
+        assertThat(completed256.results()).hasSize(1);
+        assertThat(completed256.results().get(0).algorithm()).isEqualTo("SHA-512/256");
+        assertThat(completed256.results().get(0).digest())
+                .isEqualTo("53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
+
+        // A different truncated algorithm under the same key still conflicts on the payload.
+        assertThatThrownBy(() -> service.submit(
+                        new BatchHashRequest("SHA-512/256", List.of("abc"), null, "sha512-224-key")))
+                .isInstanceOf(IdempotencyConflictException.class);
+    }
+
+    @Test
     @DisplayName("submit - SHA3-256 job completes with digests in input order")
     void batchHashSha3AlgorithmCompletes() {
         service = new BatchHashJobService(new CryptoService(), 2, 10, 300, 3);

@@ -4444,6 +4444,8 @@ public class BatchHashJobService {
             case "SHA256", "SHA-256" -> "SHA-256";
             case "SHA384", "SHA-384" -> "SHA-384";
             case "SHA512", "SHA-512" -> "SHA-512";
+            case "SHA512/224", "SHA-512/224" -> "SHA-512/224";
+            case "SHA512/256", "SHA-512/256" -> "SHA-512/256";
             case "SHA1", "SHA-1" -> "SHA-1";
             case "MD5" -> "MD5";
             default -> upper;
