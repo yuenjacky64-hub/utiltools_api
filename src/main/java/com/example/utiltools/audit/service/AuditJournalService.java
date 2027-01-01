@@ -45,7 +45,10 @@ import java.util.UUID;
  *
  * <p>Entries follow exactly {@code PENDING -> SUCCEEDED} or {@code PENDING -> FAILED};
  * any other transition raises {@link IllegalStateException}. Entries are evicted
- * oldest-first once {@code utiltools.audit.max-entries} is reached. The original
+ * oldest-<em>unprotected</em>-first once {@code utiltools.audit.max-entries} is reached: a record
+ * holding a live or suspended replay claim, or a {@code REPLAY_LEASE_QUARANTINED} record that still
+ * carries its quarantine snapshot, is never a capacity victim, and when every retained record is
+ * protected a new admission is refused instead of evicting one. The original
  * request object is kept privately (never on {@link AuditEntry}) so replay can
  * re-invoke the operation without exposing raw secrets in responses.</p>
  *
@@ -123,6 +126,11 @@ public class AuditJournalService {
     private final ArrayDeque<ReplayAbortRecord> abortLog = new ArrayDeque<>();
     /** Bounded, newest-last audit trail of operator quarantine resets; trimmed to {@code maxEntries}. */
     private final ArrayDeque<ReplayResetRecord> resetLog = new ArrayDeque<>();
+    /**
+     * Capacity admissions refused because every retained record was protected (REQ-02); guarded by
+     * {@link #lock}, incremented at most once per refused admission and never decreased.
+     */
+    private int capacityRefusals;
 
     /**
      * Production constructor and full construction seam (REQ-01/REQ-02): every value is a plain
@@ -188,9 +196,23 @@ public class AuditJournalService {
     }
 
     /**
-     * Starts a PENDING entry, evicting the oldest entry when the bound is reached.
+     * Capacity-aware admission (REQ-02): starts a PENDING entry, evicting the oldest
+     * <em>unprotected</em> entry when the bound is reached.
+     *
+     * <p>Victim selection runs under the journal lock with the same predicate the replay lifecycle
+     * publishes ({@link #isCapacityProtected}), so a record holding a live or suspended replay claim
+     * — or a {@code REPLAY_LEASE_QUARANTINED} record that still carries its quarantine snapshot — is
+     * never removed by a capacity path, and neither is a record whose claim a concurrent
+     * {@code claimReplay} has already published (INV-CAP-2, INV-CAP-5).</p>
+     *
+     * <p>When every retained record is protected the bound is left untouched, the refusal counter is
+     * incremented once and {@link Optional#empty()} is returned — capacity pressure degrades
+     * journaling, never the caller's utility operation (INV-CAP-1, INV-CAP-3). This method never
+     * throws for a capacity refusal and never exceeds {@code utiltools.audit.max-entries}.</p>
+     *
+     * @return the new PENDING entry, or empty when admission was refused
      */
-    public AuditEntry begin(OperationType operation, Object request, String requestId) {
+    public Optional<AuditEntry> tryBegin(OperationType operation, Object request, String requestId) {
         JsonNode tree = objectMapper.valueToTree(request);
         boolean replayable = tree != null && serializedBytes(tree) <= maxReplayBytes;
         boolean requestOversize = tree != null && !replayable;
@@ -198,14 +220,31 @@ public class AuditJournalService {
 
         synchronized (lock) {
             while (entries.size() >= maxEntries) {
-                entries.remove(entries.keySet().iterator().next());
+                Optional<String> victim = oldestUnprotectedVictimId();
+                if (victim.isEmpty()) {
+                    capacityRefusals = saturatedIncrement(capacityRefusals);
+                    return Optional.empty();
+                }
+                entries.remove(victim.get());
             }
             String id = UUID.randomUUID().toString();
             AuditEntry base = new AuditEntry(id, requestId, operation, JournalState.PENDING,
                     Instant.now(clock), null, storedRequest, null, null, replayable, null);
             entries.put(id, new JournalRecord(base, replayable ? request : null, null, requestOversize));
-            return base;
+            return Optional.of(base);
         }
+    }
+
+    /**
+     * Starts a PENDING entry, evicting the oldest unprotected entry when the bound is reached.
+     *
+     * <p>Thin wrapper over {@link #tryBegin}: it keeps the historical signature and returns
+     * {@code null} — never throws — when capacity admission is refused because every retained
+     * record is protected (REQ-02). Call sites treat a {@code null} entry as "this operation has no
+     * journal row", so the utility request itself still succeeds.</p>
+     */
+    public AuditEntry begin(OperationType operation, Object request, String requestId) {
+        return tryBegin(operation, request, requestId).orElse(null);
     }
 
     /**
@@ -667,10 +706,56 @@ public class AuditJournalService {
         }
     }
 
-    /** Assumes the lock is held. Oldest-first eviction so {@code size() <= maxEntries} holds. */
+    /**
+     * The capacity-protection predicate (REQ-01). Assumes the lock is held; pure — it never reads the
+     * clock and never mutates, so a read-only status snapshot can evaluate it without side effects.
+     *
+     * <p>A record is protected while its replay is {@code IN_PROGRESS} (a live lease <em>or</em> an
+     * expired lease awaiting reaper takeover), while its replay is {@code SUSPENDED}, or while it is
+     * {@code REPLAY_LEASE_QUARANTINED} and still holds the snapshot operator reset needs. Terminal
+     * {@code VERIFIED}/{@code MISMATCH}/{@code ABORTED} replays, non-quarantined {@code FAILED}
+     * records and records with no replay yet remain evictable.</p>
+     */
+    private boolean isCapacityProtected(JournalRecord record) {
+        ReplayRecord claim = record.replay;
+        if (claim != null && (claim.state() == ReplayState.IN_PROGRESS
+                || claim.state() == ReplayState.SUSPENDED)) {
+            return true;
+        }
+        return record.replayLeaseQuarantined && record.quarantineSnapshot != null;
+    }
+
+    /**
+     * Assumes the lock is held. Deterministic oldest-unprotected-victim selection (REQ-02,
+     * INV-CAP-4): {@code entries} is insertion-ordered, so the first unprotected record is the
+     * oldest one. Empty means every retained record is protected.
+     */
+    private Optional<String> oldestUnprotectedVictimId() {
+        for (Map.Entry<String, JournalRecord> entry : entries.entrySet()) {
+            if (!isCapacityProtected(entry.getValue())) {
+                return Optional.of(entry.getKey());
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Saturating increment so a refusal counter can never wrap into a negative value (INV-CAP-3). */
+    private static int saturatedIncrement(int current) {
+        return current == Integer.MAX_VALUE ? Integer.MAX_VALUE : current + 1;
+    }
+
+    /**
+     * Assumes the lock is held. Trims the oldest unprotected records so {@code size() <= maxEntries}
+     * holds; when only protected records remain it stops instead of evicting one and counts no
+     * refusal (REQ-02, INV-CAP-2: this is not an admission).
+     */
     private void enforceBound() {
         while (entries.size() > maxEntries) {
-            entries.remove(entries.keySet().iterator().next());
+            Optional<String> victim = oldestUnprotectedVictimId();
+            if (victim.isEmpty()) {
+                return;
+            }
+            entries.remove(victim.get());
         }
     }
 
@@ -1183,13 +1268,18 @@ public class AuditJournalService {
     /**
      * Read-only quarantine snapshot: the effective quarantine threshold, how many bounded
      * {@code REPLAY_LEASE_QUARANTINED} tombstones the journal holds, and how many times replay claim
-     * leases have expired across the journal's entries.
+     * leases have expired across the journal's entries. It also reports the live capacity-pressure
+     * view (REQ-04): how many retained records capacity admission may not evict
+     * ({@code protectedCount}) and how many admissions have been refused because every retained
+     * record was protected ({@code capacityRefusals}).
      *
      * <p>Read-only (INV-QS-1): it never runs a reap pass and never calls {@code classify},
      * {@code applyDecision}, {@code recordReap}, {@code enforceBound} or {@code claimReplay}, so
      * polling it cannot roll back a claim, fail an entry or append a tombstone. One
-     * {@code synchronized (lock)} block (INV-QS-3) makes the three values one journal instant, and
-     * the work is {@code O(maxEntries)} field reads with no snapshot list allocation (INV-QS-6).</p>
+     * {@code synchronized (lock)} block (INV-QS-3) makes the values one journal instant, and
+     * the work is {@code O(maxEntries)} field reads with no snapshot list allocation (INV-QS-6).
+     * {@code protectedCount} is evaluated with the pure {@link #isCapacityProtected} predicate over
+     * the same loop that sums the expirations, so the read stays allocation-free and mutation-free.</p>
      *
      * <p>Each counter has exactly one source (INV-QS-2): {@code totalExpirationCount} sums the
      * per-entry {@code replayLeaseExhaustionCount} — the counter that drives quarantine, including
@@ -1208,8 +1298,12 @@ public class AuditJournalService {
     public QuarantineStatusResponse quarantineStatus() {
         synchronized (lock) {
             int expirations = 0;
+            int protectedRecords = 0;
             for (JournalRecord record : entries.values()) {
                 expirations += record.replayLeaseExhaustionCount;
+                if (isCapacityProtected(record)) {
+                    protectedRecords++;
+                }
             }
             int quarantined = 0;
             for (ReapRecord tombstone : reaped) {
@@ -1218,7 +1312,36 @@ public class AuditJournalService {
                 }
             }
             return new QuarantineStatusResponse(replayLeaseQuarantineThreshold, quarantined,
-                    expirations);
+                    expirations, protectedRecords, capacityRefusals);
+        }
+    }
+
+    /**
+     * Package-visible (REQ-04): how many retained records capacity admission may not evict right
+     * now — replay claims that are {@code IN_PROGRESS} or {@code SUSPENDED} and quarantined records
+     * that still hold their quarantine snapshot. Reads the same predicate under the same lock as the
+     * admission path, so a unit test can assert protection transitions directly.
+     */
+    int protectedCount() {
+        synchronized (lock) {
+            int protectedRecords = 0;
+            for (JournalRecord record : entries.values()) {
+                if (isCapacityProtected(record)) {
+                    protectedRecords++;
+                }
+            }
+            return protectedRecords;
+        }
+    }
+
+    /**
+     * Package-visible (REQ-04): how many admissions {@link #tryBegin} has refused because every
+     * retained record was protected. Monotonically non-decreasing, saturating at
+     * {@code Integer.MAX_VALUE} (INV-CAP-3).
+     */
+    int capacityRefusals() {
+        synchronized (lock) {
+            return capacityRefusals;
         }
     }
 

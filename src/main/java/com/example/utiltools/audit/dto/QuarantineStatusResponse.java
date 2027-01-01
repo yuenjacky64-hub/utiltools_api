@@ -29,10 +29,23 @@ import com.fasterxml.jackson.annotation.JsonInclude;
  * <p>The body is counts only: no entry id, detail, stored request, stored result, replay owner
  * token or lease deadline is ever carried by this DTO, and {@code timestamp} / {@code requestId}
  * come from the {@code ApiResponse} envelope rather than being duplicated here.</p>
+ *
+ * <p>{@code protectedCount} is the capacity-pressure census: how many retained records capacity
+ * admission may not evict — replay claims that are {@code IN_PROGRESS} (live or expired lease
+ * awaiting the reaper) or {@code SUSPENDED}, plus {@code REPLAY_LEASE_QUARANTINED} records that
+ * still hold the quarantine snapshot operator reset needs. {@code capacityRefusals} counts how many
+ * admissions have been refused because every retained record was protected; a fully protected
+ * journal refuses new admissions instead of evicting a claim or a quarantine snapshot, so a rising
+ * value means "the journal is saturated by protected records" and the exits are the existing
+ * {@code .../replay/resume}, {@code .../replay/abort} and {@code .../replay/reset} routes. Both
+ * values are live readings of the same journal instant as the other counters and are unaffected by
+ * polling.</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record QuarantineStatusResponse(
         int threshold,
         int quarantinedCount,
-        int totalExpirationCount
+        int totalExpirationCount,
+        int protectedCount,
+        int capacityRefusals
 ) {}

@@ -748,7 +748,7 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
      */
     private AuditEntry beginQuietly(OperationType operation, Object request) {
         try {
-            return journal.begin(operation, request, RequestContext.get());
+            return journal.tryBegin(operation, request, RequestContext.get()).orElse(null);
         } catch (RuntimeException e) {
             return null;
         }
