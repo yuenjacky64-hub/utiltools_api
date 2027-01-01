@@ -21,9 +21,10 @@ import java.time.Instant;
  *   <li>{@code maxAttempts} — the retry budget; {@code retry} is legal only while
  *       {@code attempt < maxAttempts} and the status is {@code FAILED}</li>
  *   <li>{@code currentAttempt} — the full {@link ContactAttempt} record of the attempt below</li>
- *   <li>{@code deadlineAt} — the frozen total-life bound ({@code admittedAt + deadlineSeconds})
- *       when one applies; set once at admission and never moved by retry, redrive or heartbeat,
- *       omitted from JSON when no bound applies</li>
+ *   <li>{@code deadlineAt} — the total-life bound ({@code admittedAt + deadlineSeconds}) when one
+ *       applies; set at admission and moved only by an operator deadline extension
+ *       ({@code POST /{id}/deadline/extend}), never by retry, redrive or heartbeat, omitted from
+ *       JSON when no bound applies</li>
  * </ul>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)

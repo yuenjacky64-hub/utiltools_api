@@ -16,7 +16,12 @@ import java.util.Set;
  *       worker enters the dispatcher — the service's {@code dispatchStarted} fence is the runtime
  *       witness; an in-flight dispatch still terminalizes {@code DELIVERED}/{@code FAILED})</li>
  *   <li>{@code FAILED -> QUEUED} (bounded retry: only while the attempt counter is below
- *       {@code maxAttempts}; increments the counter, so {@code QUEUED} is reachable this way only)</li>
+ *       {@code maxAttempts}; increments the counter, so {@code QUEUED} is reachable this way only.
+ *       The same edge is taken by the operator deadline extension
+ *       ({@code POST /{id}/deadline/extend}), which is legal only for a
+ *       {@code CONTACT_DEADLINE_EXCEEDED} failure, extends {@code maxAttempts} to
+ *       {@code attempt + 1} and moves {@code deadlineAt} strictly forward, bounded by
+ *       {@code utiltools.contact.max-deadline-extensions})</li>
  *   <li>{@code DISPATCHING -> DEAD_LETTERED} (a retryable {@code CONTACT_DISPATCH_FAILED} or
  *       {@code CONTACT_DELIVERY_LEASE_EXPIRED} failure that has reached {@code maxAttempts}:
  *       the attempt-ceiling failure is quarantined instead of staying {@code FAILED} forever; or

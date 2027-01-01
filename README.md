@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1751%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1770%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1751 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1770 unit and integration tests)
 
 ---
 
@@ -259,6 +259,8 @@ utiltools_api/
 | `GET` | `/api/v1/utils/contact/submissions/purges` | Read-only, payload-free listing of the bounded purge tombstone log newest first (capacity `utiltools.contact.purge-tombstone-capacity`, default `100`); optional `limit` (default `20`, clamped to `1..100`); returns the effective `capacity` plus the retained tombstones (`submissionId`, `attempt`, `priorStatus`, `redrives`, `purgedAt`) and never mutates the registry or appends a tombstone |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/abort` | Operator-fenced abort of one in-flight attempt: body `{ "attempt": n, "reason": "..." }` (`attempt` `@NotNull`, `@Min(1)`; `reason` `1..200` printable non-control characters) fences the abort to one generation; `200` with the `DEAD_LETTERED` snapshot carrying the bounded error `CONTACT_OPERATOR_ABORTED`; `400` `VALIDATION_ERROR` for a missing or non-positive generation or an invalid reason; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` for a stale generation or any row that is not a live `DISPATCHING` attempt (and is not an operator-aborted `DEAD_LETTERED` row at that attempt). A winning abort clears the lease and `nextRetryAt`, withdraws the lane entry, releases the client quota charge and the `pendingAttempts` slot exactly once, closes the attempt's `CONTACT_SUBMIT` entry exactly once with the `CONTACT_DEAD_LETTERED` detail, best-effort interrupts the captured worker without blocking under the registry lock, and appends exactly one payload-free `ContactAbortRecord` |
 | `GET` | `/api/v1/utils/contact/submissions/aborts` | Read-only, payload-free listing of the bounded abort log newest first (capacity `100`, oldest record evicted first); optional `limit` (default `20`, clamped to `1..100`); returns the retained `ContactAbortRecord` rows (`submissionId`, `attempt`, `previousStatus`, `status`, `redrives`, `reason`, `abortedAt`) and never mutates the registry, appends a record or opens a journal entry |
+| `POST` | `/api/v1/utils/contact/submissions/{id}/deadline/extend` | The operator exit from a deadline-failed submission: body `{ "attempt": n, "extensionSeconds": s, "reason": "..." }` (`attempt` `@NotNull`, `@Min(1)`; `extensionSeconds` `1..3600`; `reason` `1..200` printable non-control characters) fences the extension to one generation; atomically moves `deadlineAt` to `now + extensionSeconds`, extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry, increments the per-submission `deadlineExtensions` count bounded by `utiltools.contact.max-deadline-extensions` and appends exactly one payload-free `ContactDeadlineExtensionRecord` (`200`); `400` `VALIDATION_ERROR` before the service is entered; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown or already-purged id; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `FAILED` with `CONTACT_DEADLINE_EXCEEDED`, the generation is stale, the `deadlineAt` has not passed or the extension budget is spent; `409` `CONTACT_DISPATCH_SUSPENDED` while the process-wide or per-client dispatch gate is closed (no journal entry, no write); `429` `CONTACT_QUEUE_FULL`/`CONTACT_QUOTA_EXCEEDED` restores the exact prior `FAILED` snapshot, including the original `deadlineAt` and extension count |
+| `GET` | `/api/v1/utils/contact/submissions/deadline-extensions` | Read-only, payload-free listing of the bounded deadline-extension log newest first (capacity `100`, oldest record evicted first); optional `limit` (default `20`, clamped to `1..100`); returns the retained `ContactDeadlineExtensionRecord` rows (`submissionId`, `previousAttempt`, `attempt`, `previousDeadlineAt`, `newDeadlineAt`, `deadlineExtensions`, `reason`, `extendedAt`) with the effective `limit` and `capacity`, never mutates the registry, appends a record or opens a journal entry, and is not captured by `GET /{id}` |
 
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
@@ -4542,6 +4544,32 @@ and the next submission is dispatched. The reaper never waits on the call — re
   by `GET .../submissions/quarantine-status`, redrivable under the existing
   `utiltools.contact.max-redrives` budget and `deadlineAt` gate, and purgeable with exactly one
   payload-free `ContactPurgeRecord` tombstone.
+- `POST .../submissions/{id}/deadline/extend` is the **only** exit from a `FAILED` row carrying
+  `CONTACT_DEADLINE_EXCEEDED`, whose bound has already passed: retry, redrive and heartbeat all
+  refuse it and purge accepts only `DEAD_LETTERED` rows. The body
+  `{ "attempt": n, "extensionSeconds": s, "reason": "..." }` (`attempt` `@NotNull` `@Min(1)`;
+  `extensionSeconds` `1..3600`; `reason` `1..200` printable non-control characters) is validated
+  before the service is entered (`400` `VALIDATION_ERROR`), and an unknown or already-purged id is
+  `404` `CONTACT_SUBMISSION_NOT_FOUND`. A winning call is a single `registryLock` transition that
+  moves `deadlineAt` to `now + extensionSeconds`, extends `maxAttempts` to `attempt + 1`,
+  re-queues the row as `attempt + 1` / `DISPATCHING` with a fresh execution lease and a **new**
+  `CONTACT_SUBMIT` journal entry (no new `OperationType`), and increments the per-submission
+  `deadlineExtensions` count bounded by `utiltools.contact.max-deadline-extensions` (default `1`,
+  `0` disables the route). It refuses with `409` `CONTACT_TRANSITION_CONFLICT` when the row is not
+  `FAILED` with `CONTACT_DEADLINE_EXCEEDED`, when the `attempt` generation is stale, when the
+  `deadlineAt` has not passed or when the budget is spent; with `409` `CONTACT_DISPATCH_SUSPENDED`
+  while the process-wide or per-client dispatch gate is closed (no journal entry, no write at
+  all); and with `429` `CONTACT_QUEUE_FULL` / `CONTACT_QUOTA_EXCEEDED` when the admission slot
+  cannot be reserved, in which case the exact prior `FAILED` snapshot — including the original
+  `deadlineAt` and extension count — is restored and the reserved slot released exactly once.
+- Each winning extension appends exactly **one** payload-free `ContactDeadlineExtensionRecord` -
+  `submissionId`, `previousAttempt`, `attempt`, `previousDeadlineAt`, `newDeadlineAt`,
+  `deadlineExtensions`, `reason` and `extendedAt`, with **no** name, email, message, idempotency
+  key or client key - to an in-memory log capped at `100` records that evicts the oldest first;
+  refusals append nothing. `GET /api/v1/utils/contact/submissions/deadline-extensions` (`limit`
+  default `20`, clamped to `1..100`) reads that log newest first with the effective `capacity`,
+  is a pure read (repeated polling mutates nothing) and resolves before
+  `GET .../submissions/{id}`, so the operator view is never swallowed by the id lookup.
 - `DELETE .../submissions/{id}` withdraws a submission **before dispatch**: a successful (or repeated)
   cancel returns `200` with the `CANCELLED` snapshot — the attempt's error is
   `CONTACT_SUBMISSION_CANCELLED`, `nextRetryAt` is cleared, and the `CONTACT_SUBMIT` journal entry is
@@ -4555,8 +4583,10 @@ and the next submission is dispatched. The reaper never waits on the call — re
 A submission's **total life** is bounded separately from its per-attempt lease. `deadlineSeconds`
 on `POST .../submissions` (`1..3600`; omitted falls back to
 `utiltools.contact.default-deadline-seconds`, `0` = unbounded) is resolved **once**, at admission, and
-frozen on the row as `deadlineAt = admittedAt + effectiveSeconds`. Retry, redrive and heartbeat can
-never move it, and `ContactSubmissionResponse.deadlineAt` projects it (`null`-omitted when no bound
+stamped on the row as `deadlineAt = admittedAt + effectiveSeconds`. Retry, redrive and heartbeat can
+never move it - only the operator deadline extension
+(`POST .../submissions/{id}/deadline/extend`) may, once the bound has passed, and then only
+strictly forward - and `ContactSubmissionResponse.deadlineAt` projects it (`null`-omitted when no bound
 applies), so the bound is observable on every read route. The effective seconds are part of the
 idempotency fingerprint: the same key with the same payload **and** the same effective deadline
 replays the existing snapshot with no second dispatch, while the same key with a different deadline
@@ -4591,6 +4621,7 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.max-dispatching-per-client` | `0` | Per-client ceiling on in-flight `DISPATCHING` contact submissions, enforced at the dispatcher handoff; a lane whose client is at the cap keeps its queued rows and its round-robin turn while other clients keep dispatching. `0` disables the cap; must be `0` or within `1..utiltools.contact.max-active-submissions-per-client` (startup fails otherwise) |
 | `utiltools.contact.purge-tombstone-capacity` | `100` | Capacity of the newest-first purge tombstone log written by `POST .../submissions/{id}/purge`; the oldest record is evicted first. Must be positive (startup fails otherwise) |
 | `utiltools.contact.default-deadline-seconds` | `0` | Server-side total-life bound applied when a request sends no `deadlineSeconds`. `0` disables the bound; a non-terminal row at `admittedAt + N` seconds fails with `CONTACT_DEADLINE_EXCEEDED`. Values outside `0..3600` fail startup |
+| `utiltools.contact.max-deadline-extensions` | `1` | Per-submission operator deadline-extension budget (`POST .../submissions/{id}/deadline/extend`). `0` disables the route (every call is `409` with no log record); negative values fail startup |
 
 ---
 
