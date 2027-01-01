@@ -60,13 +60,19 @@ public class ContactController {
                     + "An optional deadlineSeconds (1..3600) bounds the submission's total lifetime "
                     + "from admission; the snapshot echoes the frozen deadlineAt, omitted when "
                     + "utiltools.contact.default-deadline-seconds=0 and the request sends none. A "
-                    + "row that outlives its bound is failed with CONTACT_DEADLINE_EXCEEDED.",
+                    + "row that outlives its bound is failed with CONTACT_DEADLINE_EXCEEDED. The "
+                    + "idempotency key is scoped to the resolved caller identity: the same key with "
+                    + "the same payload from the same caller replays, the same key from a different "
+                    + "caller is independent, and CONTACT_IDEMPOTENCY_CONFLICT only ever refers to "
+                    + "the caller's own key.",
             responses = {
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
                             description = "Malformed or oversize payload (VALIDATION_ERROR)",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
-                            description = "CONTACT_IDEMPOTENCY_CONFLICT: same key, different payload",
+                            description = "CONTACT_IDEMPOTENCY_CONFLICT: the caller's own key reused "
+                                    + "with a different payload (keys are scoped to the resolved caller "
+                                    + "identity, so another caller's key never conflicts)",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
                             description = "CONTACT_QUEUE_FULL: no dispatch slot was reservable",

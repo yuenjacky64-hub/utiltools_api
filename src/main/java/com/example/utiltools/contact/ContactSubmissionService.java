@@ -30,6 +30,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -231,6 +232,19 @@ public class ContactSubmissionService {
             Instant suspendedAt, String reason) {
     }
 
+    /**
+     * Composite idempotency identity: (normalized client identity, caller-supplied key). Record
+     * equality is injective on the pair, so no delimiter can forge one caller's mapping from
+     * another's (REQ-01); the client component is the same normalized value the quota, gate and
+     * charge accounting use (INV-CSK-1). Neither component is ever logged or echoed.
+     */
+    record ClientScopedKey(String clientKey, String idempotencyKey) {
+        ClientScopedKey {
+            Objects.requireNonNull(clientKey, "clientKey");
+            Objects.requireNonNull(idempotencyKey, "idempotencyKey");
+        }
+    }
+
     /** Per-pass quarantine; a real guard with the documented defaults outside Spring (REQ-03). */
     private MaintenancePassGuard guard = MaintenancePassGuard.defaults();
 
@@ -255,8 +269,12 @@ public class ContactSubmissionService {
      */
     private final Map<String, ClientDispatchSuspension> clientDispatchSuspensions =
             new LinkedHashMap<>();
-    /** Idempotency key -> submission id; only live rows (INV-C5). Guarded by {@link #registryLock}. */
-    private final Map<String, String> idempotencyIndex = new HashMap<>();
+    /**
+     * (normalized client identity, idempotency key) -> submission id; only live rows (INV-C5).
+     * Guarded by {@link #registryLock}. Scoped by the caller identity (REQ-01), so one caller's key
+     * can never resolve to, conflict with or shadow another caller's submission.
+     */
+    private final Map<ClientScopedKey, String> idempotencyIndex = new HashMap<>();
     /** Monotone admission order; the {@code list} newest-first sort key. */
     private final AtomicLong admissionOrder = new AtomicLong();
     private final Object registryLock = new Object();
@@ -834,6 +852,23 @@ public class ContactSubmissionService {
     }
 
     /**
+     * REQ-01: the qualified idempotency identity of a submission. The client component goes through
+     * {@link #normalizeClientKey(String)}, i.e. exactly the normalization the quota, gate and charge
+     * accounting use (INV-CSK-1), and a missing caller key still means "no idempotency"
+     * ({@code null}, never registered).
+     */
+    private static ClientScopedKey scopedKey(String clientKey, String idempotencyKey) {
+        return idempotencyKey == null
+                ? null
+                : new ClientScopedKey(normalizeClientKey(clientKey), idempotencyKey);
+    }
+
+    /** Row overload: the mapping this row owns, or {@code null} when it carries no key. */
+    private static ClientScopedKey scopedKey(MutableSubmission submission) {
+        return scopedKey(submission.clientKey, submission.idempotencyKey);
+    }
+
+    /**
      * REQ-02 / REQ-03 / REQ-04: the admission fence. Called at the top of every admission
      * critical section — submit, retry, redrive and the automatic-retry admission — before any
      * capacity is reserved, so a refusal mutates nothing at all: no attempt, no {@code DISPATCHING}
@@ -906,14 +941,17 @@ public class ContactSubmissionService {
             Instant deadlineAt = effectiveDeadlineSeconds > 0
                     ? admittedAt.plusSeconds(effectiveDeadlineSeconds) : null;
             evictExpiredLocked(admittedAt);
-            if (key != null) {
-                String existingId = idempotencyIndex.get(key);
+            // REQ-01: looked up and registered under the same composite, so the index is per client
+            // and only the caller's own key can hit its row.
+            ClientScopedKey scoped = scopedKey(resolvedClient, key);
+            if (scoped != null) {
+                String existingId = idempotencyIndex.get(scoped);
                 if (existingId != null) {
                     MutableSubmission existing = submissions.get(existingId);
                     if (existing == null) {
                         // Row already evicted: drop the dangling mapping so the key is usable again
                         // (INV-C5).
-                        idempotencyIndex.remove(key);
+                        idempotencyIndex.remove(scoped);
                     } else {
                         if (existing.fingerprint.equals(fingerprint)) {
                             // Idempotent duplicate: no second dispatch and no second charge
@@ -934,8 +972,8 @@ public class ContactSubmissionService {
                     admissionOrder.incrementAndGet(), maxAttempts, deadlineAt);
             submission.clientKey = resolvedClient;
             submissions.put(submission.submissionId, submission);
-            if (key != null) {
-                idempotencyIndex.put(key, submission.submissionId);
+            if (scoped != null) {
+                idempotencyIndex.put(scoped, submission.submissionId);
             }
             try {
                 // REQ-02 / REQ-04: the row is charged before it can be dispatched, so the release
@@ -2352,8 +2390,9 @@ public class ContactSubmissionService {
     private void rollbackAdmissionLocked(MutableSubmission submission) {
         withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
         submissions.remove(submission.submissionId);
-        if (submission.idempotencyKey != null) {
-            idempotencyIndex.remove(submission.idempotencyKey, submission.submissionId);
+        ClientScopedKey scoped = scopedKey(submission);
+        if (scoped != null) {
+            idempotencyIndex.remove(scoped, submission.submissionId);
         }
         releaseChargeLocked(submission);
     }
@@ -2688,10 +2727,13 @@ public class ContactSubmissionService {
     private void dropRowLocked(MutableSubmission submission) {
         withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
         submissions.remove(submission.submissionId);
-        if (submission.idempotencyKey != null) {
+        // REQ-04: removal by the row's own composite and its own submission id, so purging or
+        // evicting this client's row can never drop another client's mapping for the same key.
+        ClientScopedKey scoped = scopedKey(submission);
+        if (scoped != null) {
             // Conditional drop: only when the index still maps this key to this row, so a newer
             // holder of the same key is never clobbered (INV-C5).
-            idempotencyIndex.remove(submission.idempotencyKey, submission.submissionId);
+            idempotencyIndex.remove(scoped, submission.submissionId);
         }
         // REQ-04: retention eviction releases the client's quota and gate slot exactly once.
         releaseChargeLocked(submission);
