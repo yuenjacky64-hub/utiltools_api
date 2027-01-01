@@ -8,6 +8,7 @@ import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
 import com.example.utiltools.audit.model.ReplayAbortRecord;
+import com.example.utiltools.audit.model.ReplayBackoffResetRecord;
 import com.example.utiltools.audit.model.ReplayRecord;
 import com.example.utiltools.audit.model.ReplayResetRecord;
 import com.example.utiltools.audit.model.ReplayState;
@@ -126,6 +127,11 @@ public class AuditJournalService {
     private final ArrayDeque<ReplayAbortRecord> abortLog = new ArrayDeque<>();
     /** Bounded, newest-last audit trail of operator quarantine resets; trimmed to {@code maxEntries}. */
     private final ArrayDeque<ReplayResetRecord> resetLog = new ArrayDeque<>();
+    /**
+     * Bounded, newest-last audit trail of operator replay-backoff clears; trimmed to
+     * {@code maxEntries}. Rows are payload-free by construction ({@link ReplayBackoffResetRecord}).
+     */
+    private final ArrayDeque<ReplayBackoffResetRecord> backoffResetLog = new ArrayDeque<>();
     /**
      * Capacity admissions refused because every retained record was protected (REQ-02); guarded by
      * {@link #lock}, incremented at most once per refused admission and never decreased.
@@ -681,6 +687,26 @@ public class AuditJournalService {
         synchronized (lock) {
             List<ReplayResetRecord> snapshot = new ArrayList<>();
             Iterator<ReplayResetRecord> it = resetLog.descendingIterator();
+            while (it.hasNext() && snapshot.size() < effectiveLimit) {
+                snapshot.add(it.next());
+            }
+            return snapshot;
+        }
+    }
+
+    /**
+     * Newest-first snapshot of operator replay-backoff clear rows, clamped to
+     * {@code [1, maxEntries]}.
+     *
+     * <p>Read-only: it never clears a backoff, claims, reaps or trims, so polling it cannot change
+     * journal state. Rows are payload-free by construction ({@link ReplayBackoffResetRecord}), and
+     * a row outlives its entry's eviction until its own cap evicts it.</p>
+     */
+    public List<ReplayBackoffResetRecord> backoffResetLog(int limit) {
+        int effectiveLimit = Math.min(Math.max(1, limit), maxEntries);
+        synchronized (lock) {
+            List<ReplayBackoffResetRecord> snapshot = new ArrayList<>();
+            Iterator<ReplayBackoffResetRecord> it = backoffResetLog.descendingIterator();
             while (it.hasNext() && snapshot.size() < effectiveLimit) {
                 snapshot.add(it.next());
             }
@@ -1250,6 +1276,102 @@ public class AuditJournalService {
                     replayLeaseQuarantineThreshold, reason, now));
             while (resetLog.size() > maxEntries) {
                 resetLog.removeFirst();
+            }
+            return record.base;
+        }
+    }
+
+    /**
+     * Operator-fenced clear of a waiting replay backoff (REQ-02, REQ-03, REQ-06): drops
+     * {@code replay.nextRetryAt} on an entry whose claim lease expired, so the next
+     * {@link #claimReplay(String)} is admitted immediately instead of waiting out the remaining
+     * exponential delay.
+     *
+     * <p>One {@code synchronized (lock)} block covers every read and every write, so the clear
+     * serializes with {@code claimReplay}, {@code completeReplay}, {@code renewReplayLease},
+     * {@code abortReplay}, {@code suspendReplay}, {@code resumeReplay},
+     * {@code resetReplayQuarantine}, {@code reap}/{@code reapManually} and eviction, and exactly one
+     * transition can win. The guard order is fixed and each guard throws before any assignment, so
+     * a refusal leaves the entry, the counters, the owner token and every log byte-identical:</p>
+     *
+     * <ol>
+     *   <li>unknown (or evicted) entry -&gt; {@link AuditEntryNotFoundException} (404);</li>
+     *   <li>no replay record (the entry was never claimed) -&gt; 409;</li>
+     *   <li>replay-lease quarantined (that exit is {@code POST /entries/{id}/replay/reset}) -&gt; 409;</li>
+     *   <li>entry state not {@code SUCCEEDED} -&gt; 409;</li>
+     *   <li>replay state not {@code FAILED} — this is also where a live {@code IN_PROGRESS} and a
+     *       suspended claim are refused, because the replay state is one field -&gt; 409;</li>
+     *   <li>no {@code nextRetryAt} pending -&gt; 409;</li>
+     *   <li>deadline already elapsed ({@code !nextRetryAt.isAfter(now)}) -&gt; 409;</li>
+     *   <li>stale {@code expectedNextRetryAt} fence (exact {@code Instant} equality) -&gt; 409.</li>
+     * </ol>
+     *
+     * <p>The success path clears <em>only</em> {@code nextRetryAt}: it preserves
+     * {@link ReplayState#FAILED}, {@code replayedAt}, the replay detail, the {@code claimId}, the
+     * suspension fields, the replay-lease exhaustion counter, the quarantine state and snapshot, the
+     * tombstone counts, the owner token and the entry's {@code state}/{@code result}/
+     * {@code completedAt}/{@code replayable}, so a later lease expiry still rebuilds the next
+     * deadline from the unchanged counter and still quarantines the entry at
+     * {@code utiltools.audit.replay-lease-quarantine-threshold}; it appends exactly one payload-free
+     * {@link ReplayBackoffResetRecord} row, keeping the log bounded.</p>
+     *
+     * @return the entry with {@code replay.nextRetryAt} cleared and its replay state still
+     *         {@code FAILED}
+     * @throws AuditEntryNotFoundException when no such entry exists (unknown or evicted)
+     * @throws ReplayConflictException when the entry holds no waiting backoff or the fence is stale
+     */
+    public AuditEntry resetReplayBackoff(String id, Instant expectedNextRetryAt, String reason) {
+        synchronized (lock) {
+            JournalRecord record = id == null ? null : entries.get(id);
+            if (record == null) {
+                throw new AuditEntryNotFoundException(id);
+            }
+            Instant now = Instant.now(clock);
+            ReplayRecord current = record.replay;
+            if (current == null) {
+                throw new ReplayConflictException(id,
+                        "no replay record is present to clear a backoff on");
+            }
+            if (record.replayLeaseQuarantined) {
+                throw new ReplayConflictException(id, "entry is replay-lease quarantined; use POST"
+                        + " /entries/" + id + "/replay/reset");
+            }
+            AuditEntry pre = record.base;
+            if (pre.state() != JournalState.SUCCEEDED) {
+                throw new ReplayConflictException(id, "entry is " + pre.state()
+                        + " and holds no replay backoff to reset");
+            }
+            if (current.state() != ReplayState.FAILED) {
+                throw new ReplayConflictException(id, "replay is " + current.state()
+                        + " and holds no backoff deadline to reset");
+            }
+            Instant nextRetryAt = current.nextRetryAt();
+            if (nextRetryAt == null) {
+                throw new ReplayConflictException(id, "no replay backoff deadline is pending");
+            }
+            if (!nextRetryAt.isAfter(now)) {
+                throw new ReplayConflictException(id, "replay backoff deadline " + nextRetryAt
+                        + " has already elapsed");
+            }
+            if (expectedNextRetryAt == null || !expectedNextRetryAt.equals(nextRetryAt)) {
+                throw new ReplayConflictException(id, "stale expectedNextRetryAt "
+                        + expectedNextRetryAt + "; observed " + nextRetryAt
+                        + " (re-read the entry)");
+            }
+            // REQ-03: only nextRetryAt changes. The exhaustion counter, the quarantine state and
+            // snapshot, the owner token, the claimId and the entry's own facts are all preserved, so
+            // a later lease expiry schedules the next wait from the unchanged counter and still
+            // quarantines the entry at the configured threshold.
+            ReplayRecord cleared = new ReplayRecord(current.state(), current.replayedAt(),
+                    current.detail(), current.leaseExpiresAt(), null, current.claimId(),
+                    current.suspensionId(), current.suspendedAt(), current.reason());
+            record.replay = cleared;
+            record.base = withReplay(pre, cleared);
+            backoffResetLog.addLast(ReplayBackoffResetRecord.cleared(pre.id(), pre.operation(),
+                    nextRetryAt, record.replayLeaseExhaustionCount,
+                    replayLeaseQuarantineThreshold, reason, now));
+            while (backoffResetLog.size() > maxEntries) {
+                backoffResetLog.removeFirst();
             }
             return record.base;
         }

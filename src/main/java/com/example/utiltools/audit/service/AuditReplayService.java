@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -307,6 +308,24 @@ public class AuditReplayService {
      */
     public AuditEntry resetQuarantine(String id, int expectedExhaustionCount, String reason) {
         return journal.resetReplayQuarantine(id, expectedExhaustionCount, reason);
+    }
+
+    /**
+     * Operator-fenced clear of a waiting replay backoff (REQ-04): a single delegate to
+     * {@link AuditedOperations#resetReplayBackoff}, which journals the attempt as one
+     * {@code AUDIT_REPLAY_BACKOFF_RESET} entry and forwards to
+     * {@link AuditJournalService#resetReplayBackoff}, the owner of the lock, the fence and the guard
+     * chain.
+     *
+     * <p>Deliberately no pre-{@code find} shortcut or guard of its own: pre-checking would open a
+     * window between the check and the locked mutation, and the journal already raises {@link
+     * AuditEntryNotFoundException} (404) and {@link ReplayConflictException} (409) before it
+     * writes anything.</p>
+     *
+     * @return the entry with its backoff deadline cleared, replay state still {@code FAILED}
+     */
+    public AuditEntry resetBackoff(String id, Instant expectedNextRetryAt, String reason) {
+        return auditedOperations.resetReplayBackoff(id, expectedNextRetryAt, reason);
     }
 
     /**

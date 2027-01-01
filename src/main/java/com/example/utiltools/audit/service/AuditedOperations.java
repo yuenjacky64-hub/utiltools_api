@@ -663,6 +663,8 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
                     "a replay suspension is an operator transition and is non-replayable");
             case AUDIT_REPLAY_RESUME -> throw new ReplayConflictException(null,
                     "a replay resume is an operator transition and is non-replayable");
+            case AUDIT_REPLAY_BACKOFF_RESET -> throw new ReplayConflictException(null,
+                    "a replay backoff reset is an operator transition and is non-replayable");
         };
     }
 
@@ -678,6 +680,38 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         String entryId = entry == null ? null : entry.id();
         try {
             com.example.utiltools.audit.model.AuditEntry result = journal.suspendReplay(id, reason);
+            recordSuccess(entryId, result);
+            return result;
+        } catch (ReplayConflictException e) {
+            recordFailure(entryId, REPLAY_CONFLICT);
+            throw e;
+        } catch (com.example.utiltools.common.AuditEntryNotFoundException e) {
+            recordFailure(entryId, NOT_FOUND);
+            throw e;
+        } catch (RuntimeException e) {
+            recordFailure(entryId, INTERNAL_SERVER_ERROR);
+            throw e;
+        }
+    }
+
+    /**
+     * Journals an operator replay-backoff clear (REQ-05): PENDING entry with
+     * {@code AUDIT_REPLAY_BACKOFF_RESET} → {@code journal.resetReplayBackoff} → SUCCEEDED,
+     * or FAILED with {@code REPLAY_CONFLICT} / {@code NOT_FOUND} on the guard exceptions.
+     *
+     * <p>The entry's request is the two-key payload the operator sent — the fence instant and the
+     * optional reason — and never the target entry's request or result.</p>
+     */
+    public AuditEntry resetReplayBackoff(String id, java.time.Instant expectedNextRetryAt,
+                                         String reason) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("expectedNextRetryAt",
+                expectedNextRetryAt == null ? null : expectedNextRetryAt.toString());
+        payload.put("reason", reason);
+        AuditEntry entry = beginQuietly(OperationType.AUDIT_REPLAY_BACKOFF_RESET, payload);
+        String entryId = entry == null ? null : entry.id();
+        try {
+            AuditEntry result = journal.resetReplayBackoff(id, expectedNextRetryAt, reason);
             recordSuccess(entryId, result);
             return result;
         } catch (ReplayConflictException e) {

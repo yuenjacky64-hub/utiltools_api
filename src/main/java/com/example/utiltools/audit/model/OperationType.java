@@ -98,7 +98,9 @@ public enum OperationType {
     MAINTENANCE_SCHEDULER_REJECT(false),
     // An operator transition on a replay claim: visibility only, never replayable.
     AUDIT_REPLAY_SUSPEND(false),
-    AUDIT_REPLAY_RESUME(false);
+    AUDIT_REPLAY_RESUME(false),
+    // An operator transition on a replay backoff: visibility only, never replayable.
+    AUDIT_REPLAY_BACKOFF_RESET(false);
 
     private final boolean deterministic;
 

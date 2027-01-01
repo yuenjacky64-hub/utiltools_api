@@ -4,6 +4,7 @@ import com.example.utiltools.audit.dto.JournalReapResponse;
 import com.example.utiltools.audit.dto.JournalVerifyResponse;
 import com.example.utiltools.audit.dto.QuarantineStatusResponse;
 import com.example.utiltools.audit.dto.AuditReplayAbortRequest;
+import com.example.utiltools.audit.dto.AuditReplayBackoffResetRequest;
 import com.example.utiltools.audit.dto.AuditReplayQuarantineResetRequest;
 import com.example.utiltools.audit.dto.AuditReplayResumeRequest;
 import com.example.utiltools.audit.dto.AuditReplaySuspendRequest;
@@ -13,6 +14,7 @@ import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.model.ReapReason;
 import com.example.utiltools.audit.model.ReapRecord;
 import com.example.utiltools.audit.model.ReplayAbortRecord;
+import com.example.utiltools.audit.model.ReplayBackoffResetRecord;
 import com.example.utiltools.audit.model.ReplayResetRecord;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.audit.service.AuditReplayService;
@@ -47,6 +49,10 @@ import java.util.List;
         + "POST /entries/{id}/replay/reset is the operator-fenced exit from replay-lease quarantine: it "
         + "restores the pre-quarantine SUCCEEDED snapshot of a REPLAY_LEASE_QUARANTINED entry behind an "
         + "expectedExhaustionCount fence and appends one payload-free row to GET /replay-resets. "
+        + "POST /entries/{id}/replay/backoff/reset is the operator-fenced clear of a waiting replay "
+        + "backoff: it drops only replay.nextRetryAt behind an expectedNextRetryAt fence, leaves the "
+        + "exhaustion counter, quarantine state and replay record otherwise untouched, and appends one "
+        + "payload-free row to GET /replay-backoffs. "
         + "POST /reaps runs one bounded manual reap pass (with dry-run preview and single-entry manual "
         + "reclaim) under the same lock as the scheduled reaper")
 public class AuditController {
@@ -280,6 +286,57 @@ public class AuditController {
     public ApiResponse<List<ReplayResetRecord>> replayResets(
             @RequestParam(value = "limit", required = false, defaultValue = "50") int limit) {
         return ApiResponse.success(journal.resetLog(limit), "Replay reset rows retrieved successfully");
+    }
+
+    @PostMapping("/entries/{id}/replay/backoff/reset")
+    @Operation(summary = "Clear a waiting replay backoff deadline",
+               description = """
+                       Operator-fenced skip of the remaining replay backoff wait. When a replay claim
+                       lease expires the journal rolls the claim back to replay state FAILED and
+                       publishes a capped exponential deadline on replay.nextRetryAt; claimReplay
+                       refuses the entry with 409 REPLAY_CONFLICT until that instant. This route
+                       clears only that deadline. The body carries the fence `expectedNextRetryAt` —
+                       the replay backoff deadline the operator actually observed on the entry
+                       (required, an ISO-8601 instant of at most 64 characters) — plus an optional
+                       `reason` (at most 200 characters). Reset, claim, completion, heartbeat renewal,
+                       abort, suspend, resume, quarantine reset, reap and eviction serialize under the
+                       journal lock, so exactly one transition wins. Success clears only
+                       replay.nextRetryAt: the FAILED replay state, replayedAt, replay detail,
+                       claimId, the replay-lease exhaustion counter, the quarantine state and
+                       snapshot, the REAPED tombstone counts and the entry's state, result,
+                       completedAt and replayable flag are all preserved, so a fresh
+                       POST /entries/{id}/replay is admitted immediately while a later lease expiry
+                       still advances toward utiltools.audit.replay-lease-quarantine-threshold.
+                       Answers 400 VALIDATION_ERROR for a missing, blank or malformed
+                       expectedNextRetryAt or an oversized reason, 404 NOT_FOUND for an unknown or
+                       evicted entry and 409 REPLAY_CONFLICT when the entry was never claimed, is
+                       replay-lease quarantined, is not SUCCEEDED, its replay is not FAILED (which
+                       includes a live IN_PROGRESS and a SUSPENDED claim), no deadline is pending, the
+                       deadline has already elapsed or the fence is stale — with the entry, the
+                       counters and every log byte-identical on every refusal. Success appends exactly
+                       one bounded, payload-free row to GET /replay-backoffs; no request, result,
+                       owner token, claimId or lease deadline is returned.""")
+    public ApiResponse<AuditEntry> resetReplayBackoff(
+            @PathVariable String id,
+            @Valid @RequestBody AuditReplayBackoffResetRequest request) {
+        return ApiResponse.success(replayService.resetBackoff(id, request.fence(), request.reason()),
+                "Replay backoff cleared");
+    }
+
+    @GetMapping("/replay-backoffs")
+    @Operation(summary = "List operator replay-backoff clears",
+               description = "Returns the newest operator backoff-clear rows first, bounded: `limit` (default 50) "
+                   + "is clamped to utiltools.audit.max-entries, and the underlying log keeps at most "
+                   + "utiltools.audit.max-entries rows with oldest-first eviction. Each row is payload-free — "
+                   + "status BACKOFF_RESET, entryId, operation, previousNextRetryAt, exhaustionCount, "
+                   + "threshold, a bounded operator reason and resetAt only: no stored request, result, owner "
+                   + "token, claimId or lease deadline. Read-only — no backoff is cleared, no entry is claimed "
+                   + "or reaped by reading the log, and a row outlives its entry's eviction until its own cap "
+                   + "evicts it.")
+    public ApiResponse<List<ReplayBackoffResetRecord>> replayBackoffs(
+            @RequestParam(value = "limit", required = false, defaultValue = "50") int limit) {
+        return ApiResponse.success(journal.backoffResetLog(limit),
+                "Replay backoff reset rows retrieved successfully");
     }
 
     @GetMapping("/quarantine-status")

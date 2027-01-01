@@ -26,6 +26,12 @@ package com.example.utiltools.audit.model;
  *       ({@code AuditJournalService.resumeReplay}), which mints a fresh {@code claimId}
  *       with no lease; the suspension fields are cleared. An {@code ABORTED} claim has no
  *       active suspension, so resume refuses it with {@code 409 REPLAY_CONFLICT}.</li>
+ *   <li>{@code FAILED -> FAILED} — written by the operator backoff clear
+ *       ({@code AuditJournalService.resetReplayBackoff}): the {@code FAILED} replay state,
+ *       {@code replayedAt}, the replay {@code detail}, the {@code claimId} and the
+ *       replay-lease exhaustion counter are all preserved, only {@code nextRetryAt} is
+ *       cleared, and the entry stays {@code SUCCEEDED} so the next claim is admitted
+ *       immediately while a later lease expiry still advances toward quarantine.</li>
  * </ul>
  *
  * <p>{@code ABORTED} is terminal for that claim only: it never changes the entry's {@link
