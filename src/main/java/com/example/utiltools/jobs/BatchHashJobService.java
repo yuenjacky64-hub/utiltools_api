@@ -1,5 +1,6 @@
 package com.example.utiltools.jobs;
 
+import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.common.RequestContext;
@@ -3721,8 +3722,8 @@ public class BatchHashJobService {
             return null;
         }
         try {
-            return audit.begin(OperationType.BATCH_HASH, BatchHashAuditDescriptor.of(job, generation),
-                    RequestContext.get()).id();
+            return audit.tryBegin(OperationType.BATCH_HASH, BatchHashAuditDescriptor.of(job, generation),
+                    RequestContext.get()).map(AuditEntry::id).orElse(null);
         } catch (RuntimeException e) {
             log.debug("BATCH_HASH audit begin failed for job {} attempt {}: {}", job.jobId, generation,
                     e.toString());
@@ -3789,9 +3790,12 @@ public class BatchHashJobService {
             return;
         }
         try {
-            String id = audit.begin(OperationType.BATCH_HASH,
+            String id = audit.tryBegin(OperationType.BATCH_HASH,
                     HeartbeatAuditDescriptor.of(job.jobId, generation, expiresAt),
-                    RequestContext.get()).id();
+                    RequestContext.get()).map(AuditEntry::id).orElse(null);
+            if (id == null) {
+                return;
+            }
             audit.succeed(id, Map.of(
                     "status", HEARTBEAT_STATUS,
                     "detail", HEARTBEAT_DETAIL,

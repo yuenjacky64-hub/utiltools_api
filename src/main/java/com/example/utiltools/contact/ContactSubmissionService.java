@@ -1,5 +1,6 @@
 package com.example.utiltools.contact;
 
+import com.example.utiltools.audit.model.AuditEntry;
 import com.example.utiltools.audit.model.OperationType;
 import com.example.utiltools.audit.service.AuditJournalService;
 import com.example.utiltools.common.RequestContext;
@@ -2508,9 +2509,12 @@ public class ContactSubmissionService {
         String requestId = ambient != null ? ambient
                 : submissionId + ":heartbeat-" + generation;
         try {
-            String entryId = audit.begin(OperationType.CONTACT_HEARTBEAT,
+            String entryId = audit.tryBegin(OperationType.CONTACT_HEARTBEAT,
                     ContactHeartbeatAuditDescriptor.of(submissionId, generation, leaseExpiresAt),
-                    requestId).id();
+                    requestId).map(AuditEntry::id).orElse(null);
+            if (entryId == null) {
+                return;
+            }
             audit.succeed(entryId, Map.of(
                     "submissionId", submissionId,
                     "attempt", generation,
@@ -2556,10 +2560,10 @@ public class ContactSubmissionService {
      */
     private String openQuietly(AuditJournalService audit, MutableSubmission submission,
             int generation, String requestId) {
-        return audit.begin(OperationType.CONTACT_SUBMIT,
+        return audit.tryBegin(OperationType.CONTACT_SUBMIT,
                 ContactAuditDescriptor.of(submission.submissionId, generation, submission.name,
                         submission.messageLength, submission.idempotencyKey),
-                requestId).id();
+                requestId).map(AuditEntry::id).orElse(null);
     }
 
     /** Closes the attempt's entry as SUCCEEDED; a missing or already-terminal entry is ignored. */

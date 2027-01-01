@@ -137,6 +137,10 @@ class AuditReplayLeaseRenewalTest {
         AuditEntry pending = bounded.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-00000001");
         AuditEntry claimable = bounded.succeed(pending.id(), hashResponse());
         ReplayClaim claim = bounded.claimReplay(claimable.id());
+        // UTILTOOLS-240 (REQ-01/REQ-02): a live claim is capacity-protected, so the claim is
+        // completed first — a VERIFIED replay is unprotected and is therefore the eviction victim.
+        assertThat(bounded.completeReplay(claimable.id(), claim.ownerToken(), ReplayState.VERIFIED,
+                "completed before the fill")).isTrue();
         bounded.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-00000002");
         assertThat(bounded.find(claimable.id())).isEmpty();
 

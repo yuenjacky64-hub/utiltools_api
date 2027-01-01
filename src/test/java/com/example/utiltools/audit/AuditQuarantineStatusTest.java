@@ -209,6 +209,87 @@ class AuditQuarantineStatusTest {
                 .andExpect(jsonPath("$.data.threshold").value(2));
     }
 
+    /**
+     * Saturates the journal (max-entries=50) with protected records so admission is refused:
+     * one REPLAY_LEASE_QUARANTINED entry first (its two expiries use the injected threshold of 2),
+     * then forty-nine entries each holding a live IN_PROGRESS replay claim.
+     */
+    private void saturateWithProtectedRecords() {
+        AuditEntry doomed = journal.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-doomed0003");
+        assertThat(doomed).isNotNull();
+        journal.succeed(doomed.id(), hashResponse());
+        expireOneClaim(doomed.id());
+        expireOneClaim(doomed.id());
+
+        for (int i = 0; i < 49; i++) {
+            AuditEntry entry = journal.begin(OperationType.CRYPTO_HASH, hashRequest(),
+                    "req-protected" + i);
+            assertThat(entry).isNotNull();
+            journal.succeed(entry.id(), hashResponse());
+            journal.claimReplay(entry.id());
+        }
+        assertThat(journal.size()).isEqualTo(50);
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/audit/quarantine-status - reports protectedCount and capacityRefusals alongside the existing counters")
+    void shouldReportProtectedCountAndCapacityRefusalsAlongsideTheExistingCounters() throws Exception {
+        saturateWithProtectedRecords();
+
+        // Every retained record is protected, so admission is refused, never evicted.
+        assertThat(journal.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-refused0001")).isNull();
+        assertThat(journal.tryBegin(OperationType.CRYPTO_HASH, hashRequest(), "req-refused0002"))
+                .isEmpty();
+        assertThat(journal.size()).isEqualTo(50);
+
+        mockMvc.perform(get(PATH))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.threshold").value(2))
+                .andExpect(jsonPath("$.data.quarantinedCount").value(1))
+                .andExpect(jsonPath("$.data.totalExpirationCount").value(2))
+                .andExpect(jsonPath("$.data.protectedCount").value(50))
+                .andExpect(jsonPath("$.data.capacityRefusals").value(2));
+    }
+
+    @Test
+    @DisplayName("GET /api/v1/utils/audit/quarantine-status - polling under capacity pressure mutates nothing")
+    void shouldKeepTheStatusRouteSideEffectFreeWhileReportingCapacityPressure() throws Exception {
+        saturateWithProtectedRecords();
+        assertThat(journal.tryBegin(OperationType.CRYPTO_HASH, hashRequest(), "req-refused0003"))
+                .isEmpty();
+
+        // Every live claim's lease lapses, so a reap pass would roll the claims back and append
+        // tombstones — the status route must leave them all untouched.
+        AuditEntry lapsing = journal.list(50, JournalState.SUCCEEDED).get(0);
+        CLOCK.advanceSeconds(LEASE_SECONDS + 1L);
+        ReplayRecord lapsingBefore = journal.find(lapsing.id()).orElseThrow().replay();
+        assertThat(lapsingBefore.state()).isEqualTo(ReplayState.IN_PROGRESS);
+        assertThat(lapsingBefore.leaseExpiresAt()).isNotNull();
+
+        int sizeBefore = journal.size();
+        int reapLogBefore = journal.reapLog(50).size();
+        int resetLogBefore = journal.resetLog(50).size();
+        int abortLogBefore = journal.abortLog(50).size();
+
+        JsonNode first = data(mockMvc.perform(get(PATH)).andReturn());
+        JsonNode second = data(mockMvc.perform(get(PATH)).andReturn());
+        JsonNode third = data(mockMvc.perform(get(PATH)).andReturn());
+
+        assertThat(second).isEqualTo(first);
+        assertThat(third).isEqualTo(first);
+        assertThat(first.get("protectedCount").asInt()).isEqualTo(50);
+        assertThat(first.get("capacityRefusals").asInt()).isEqualTo(1);
+
+        // Nothing moved: counters, entry count and every log are byte-identical, and the lapsed
+        // claim is still IN_PROGRESS — a reap pass never ran.
+        assertThat(journal.size()).isEqualTo(sizeBefore);
+        assertThat(journal.reapLog(50)).hasSize(reapLogBefore);
+        assertThat(journal.resetLog(50)).hasSize(resetLogBefore);
+        assertThat(journal.abortLog(50)).hasSize(abortLogBefore);
+        assertThat(journal.find(lapsing.id()).orElseThrow().replay()).isEqualTo(lapsingBefore);
+    }
+
     @Test
     @DisplayName("POST /api/v1/utils/audit/entries/{id}/replay - 409 when quarantined, VERIFIED while in lease")
     void replayReturns409WhenQuarantinedAndOutcomeWithinLease() throws Exception {

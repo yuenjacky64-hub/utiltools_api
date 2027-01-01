@@ -285,12 +285,17 @@ public class AuditController {
     @GetMapping("/quarantine-status")
     @Operation(summary = "Get replay-lease quarantine status",
                description = """
-                       Returns the effective `utiltools.audit.replay-lease-quarantine-threshold` and two
+                       Returns the effective `utiltools.audit.replay-lease-quarantine-threshold` and four
                        counters: how many bounded `REPLAY_LEASE_QUARANTINED` tombstones the journal has
-                       recorded, and how many times replay claim leases have expired across the journal's
-                       entries (the counter that drives quarantine). Read-only — no reap pass runs and no
-                       entry, replay claim or tombstone is created or changed. Counts only: no request,
-                       result, replay owner token or lease deadline is returned.""")
+                       recorded, how many times replay claim leases have expired across the journal's
+                       entries (the counter that drives quarantine), `protectedCount` (retained records
+                       capacity admission may not evict — live or suspended replay claims and
+                       `REPLAY_LEASE_QUARANTINED` entries still holding their quarantine snapshot) and
+                       `capacityRefusals` (admissions refused because every retained record was
+                       protected, so no claim or quarantine snapshot was evicted to make room). Read-only
+                       — no reap pass runs and no entry, replay claim or tombstone is created or changed.
+                       Counts only: no request, result, replay owner token or lease deadline is
+                       returned.""")
     public ApiResponse<QuarantineStatusResponse> quarantineStatus() {
         return ApiResponse.success(journal.quarantineStatus(), "Quarantine status retrieved successfully");
     }

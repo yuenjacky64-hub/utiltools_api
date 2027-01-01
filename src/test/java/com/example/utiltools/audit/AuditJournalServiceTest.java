@@ -425,6 +425,10 @@ class AuditJournalServiceTest {
     void shouldReturnFalseWhenCompletingAnEvictedEntry() {
         AuditEntry succeeded = succeededEntry();
         ReplayClaim claim = journal.claimReplay(succeeded.id());
+        // UTILTOOLS-240 (REQ-01/REQ-02): capacity admission never evicts a record holding a live
+        // replay claim, so the claim is made terminal first — an ABORTED replay is unprotected, which
+        // is exactly the state a capacity eviction may reclaim.
+        journal.abortReplay(succeeded.id(), claim.claimId(), "test aborts the claim before the fill");
 
         // fill the bounded journal past max-entries so the claimed entry is evicted
         journal.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-00000002");
@@ -677,6 +681,11 @@ class AuditJournalServiceTest {
                 .isInstanceOf(AuditEntryNotFoundException.class);
 
         // evict the claimed entry, then abort it: still 404, still no abort row
+        // UTILTOOLS-240 (REQ-01/REQ-02): a live claim is capacity-protected, so the claim is
+        // completed first — a VERIFIED replay is terminal and unprotected, which is exactly the
+        // state a capacity eviction may reclaim.
+        assertThat(leased.completeReplay(succeeded.id(), claim.ownerToken(), ReplayState.VERIFIED,
+                "test completes the claim before the fill")).isTrue();
         leased.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-abort0008");
         leased.begin(OperationType.CRYPTO_HASH, hashRequest(), "req-abort0009");
         assertThat(leased.find(succeeded.id())).isEmpty();
