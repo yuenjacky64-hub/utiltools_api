@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1829%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1840%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1829 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1840 unit and integration tests)
 
 ---
 
@@ -4481,6 +4481,21 @@ and the next submission is dispatched. The reaper never waits on the call — re
   `DISPATCHING` attempts, keeping its queued rows and its round-robin turn, so a capped client
   neither occupies the pool nor loses its place, and the dispatcher parks until a worker slot is
   released or new work arrives.
+- The automatic-retry scanner (`utiltools.contact.retry-scan-interval-ms`, the scheduled
+  `CONTACT_RETRY_SCHEDULED` pass) admits **client-fair**: the due `FAILED` snapshot is grouped by
+  the normalized caller key above in registry insertion order and the candidates are admitted in
+  per-client round-robin rounds, so while capacity remains
+  no client receives a second automatic-retry admission before every other client with a due
+  eligible retry has had one turn.
+  The rotation cursor is one in-memory key that persists across scans, so a scanner with capacity
+  for a single admission alternates callers instead of always re-serving the oldest insertion, and
+  a caller that disappears or is no longer due is a non-event. A caller refused by its dispatch
+  gate or by `max-active-submissions-per-client` (`CONTACT_QUOTA_EXCEEDED`) is skipped for the rest
+  of that scan — only its actually attempted row is deferred to the next backoff slot
+  (`utiltools.contact.retry-backoff-base-ms` / `-max-ms`), so it burns no attempt and is not
+  redelivered — while the other callers keep being admitted; a `CONTACT_QUEUE_FULL` refusal ends
+  the scan, leaving every other caller's due row with its schedule untouched. No route, response
+  field or property changes.
 - `GET /api/v1/utils/contact/submissions` lists snapshots newest first (optional `limit`, default `20`,
   clamped to `1..100`); `GET .../submissions/{id}` fetches one snapshot, `404`
   `CONTACT_SUBMISSION_NOT_FOUND` for unknown ids.

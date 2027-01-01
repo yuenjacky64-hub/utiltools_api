@@ -288,6 +288,15 @@ public class ContactSubmissionService {
     private final Deque<String> laneOrder = new ArrayDeque<>();
     /** Ring positions already served in the current round - the round barrier (INV-CQ3). */
     private final Set<String> servedThisRound = new HashSet<>();
+    /**
+     * REQ-02 (this task): normalized client key the automatic-retry scanner's rotation stands on —
+     * the last client the previous scan admitted, or, when a scan admitted nobody, the client whose
+     * candidate it refused. The next scan starts its client order immediately after this key.
+     * Guarded by {@link #registryLock}; cleared when a scan finds nothing due and by
+     * {@link #shutdown()}, so it holds at most one client key and never grows with the client
+     * population (INV-RR1).
+     */
+    private String retryRotationCursor;
     /** Attempts handed to a worker that have not returned yet; capped at {@code workerCount}. */
     private int dispatchedInFlight;
     /**
@@ -1949,6 +1958,8 @@ public class ContactSubmissionService {
             lanes.clear();
             laneOrder.clear();
             servedThisRound.clear();
+            // INV-RR1: the drained registry retains no client key for the automatic-retry rotation.
+            retryRotationCursor = null;
             registryLock.notifyAll();
             for (MutableSubmission submission : submissions.values()) {
                 switch (submission.status) {
@@ -1997,61 +2008,179 @@ public class ContactSubmissionService {
      * lock so a slow worker can never hold the registry. A candidate that turns out non-eligible
      * (a competing manual retry already moved it) is simply skipped (INV-R4).
      *
+     * <p>Admission is client-fair (REQ-01 / REQ-02 / REQ-03 / REQ-05): the due snapshot is grouped
+     * by normalized client key in registry insertion order and the candidates are admitted in
+     * per-client round-robin rounds, so no client receives a second automatic-retry admission
+     * before every other client with a due eligible retry has had one turn while capacity remains.
+     * The rotation cursor persists across scans (one key, guarded by {@code registryLock}, INV-RR1),
+     * so a scanner with capacity for a single admission alternates clients instead of always
+     * serving the oldest insertion, and a client that vanished or is no longer due is a non-event.
+     * A client refused by its per-client dispatch gate or by its quota is skipped for the rest of
+     * that scan — only its actually attempted row is deferred on the existing backoff, so it burns
+     * no attempt and opens no journal entry — while the other clients keep their turns; a global
+     * {@code CONTACT_QUEUE_FULL} or process-wide gate refusal ends the scan so every other client's
+     * row stays due and untouched (INV-RR3), and the refused client never pins the head of the
+     * rotation (INV-RR4).
+     *
      * @param now the scan's clock
      * @return how many automatic retries were admitted
      */
     int retryDueSubmissions(Instant now) {
-        List<MutableSubmission> due;
+        LinkedHashMap<String, List<MutableSubmission>> byClient;
+        List<String> clientOrder;
+        int depth;
         int admitted = 0;
         synchronized (registryLock) {
-            due = new ArrayList<>();
-            for (MutableSubmission submission : submissions.values()) {
-                // REQ-06: a row past its total-life bound is never a candidate; its stale
-                // schedule is cleared in this same pass so it is not re-examined (INV-D4).
-                if (pastDeadline(submission, now)) {
-                    submission.nextRetryAt = null;
-                    continue;
-                }
-                if (submission.status == ContactStatus.FAILED
-                        && submission.nextRetryAt != null
-                        && !submission.nextRetryAt.isAfter(now)) {
-                    due.add(submission);
+            byClient = dueRetriesByClientLocked(now);
+            if (byClient.isEmpty()) {
+                // INV-RR1: nothing due, so no client key is retained between scans.
+                retryRotationCursor = null;
+            }
+            // REQ-02: the client order starts immediately after the client last attempted, so the
+            // rotation is a property of successive scans and not of one snapshot.
+            clientOrder = rotatedClientOrder(new ArrayList<>(byClient.keySet()),
+                    retryRotationCursor);
+            depth = byClient.values().stream().mapToInt(List::size).max().orElse(0);
+        }
+        String lastAttemptedClient = null;
+        String lastAdmittedClient = null;
+        Set<String> blockedThisScan = new HashSet<>();
+        try {
+            // INV-RR2: the outer loop is the round index — a client's r-th candidate is its r-th
+            // due row in insertion order, so no client is admitted twice before every other
+            // eligible client has had one turn.
+            scan:
+            for (int round = 0; round < depth; round++) {
+                for (String clientKey : clientOrder) {
+                    // REQ-03: a client refused earlier in this scan consumes no further turn.
+                    if (blockedThisScan.contains(clientKey)) {
+                        continue;
+                    }
+                    List<MutableSubmission> rows = byClient.get(clientKey);
+                    if (round >= rows.size()) {
+                        continue;
+                    }
+                    MutableSubmission candidate = rows.get(round);
+                    try {
+                        if (admitAutomaticRetry(candidate, now)) {
+                            admitted++;
+                            lastAdmittedClient = clientKey;
+                            lastAttemptedClient = clientKey;
+                        }
+                        // returns false only when a competing manual retry already moved the row
+                        // (INV-R4): a skip, not an attempt, so the cursor does not move.
+                    } catch (ContactQueueFullException e) {
+                        // REQ-04: the registry has no capacity left at all. Only this attempted
+                        // row is deferred (INV-RR3) and the scan ends so every other client's due
+                        // row keeps its status, attempt and schedule untouched.
+                        deferLocked(candidate, now);
+                        lastAttemptedClient = clientKey;
+                        break scan;
+                    } catch (ContactQuotaExceededException e) {
+                        // REQ-03: client-scoped refusal. The attempted row is deferred without
+                        // burning an attempt or opening a journal entry, and the client is skipped
+                        // for the rest of this scan so the other clients keep their turns.
+                        deferLocked(candidate, now);
+                        lastAttemptedClient = clientKey;
+                        blockedThisScan.add(clientKey);
+                    } catch (ContactDispatchSuspendedException e) {
+                        deferLocked(candidate, now);
+                        lastAttemptedClient = clientKey;
+                        if (globalDispatchSuspendedLocked()) {
+                            // The process-wide gate is closed: nobody can be admitted.
+                            break scan;
+                        }
+                        // Per-client gate: only this client loses its remaining turns.
+                        blockedThisScan.add(clientKey);
+                    }
                 }
             }
-        }
-        for (MutableSubmission submission : due) {
-            try {
-                if (admitAutomaticRetry(submission, now)) {
-                    admitted++;
-                }
-            } catch (ContactQueueFullException | ContactQuotaExceededException e) {
-                // REQ-04: the dispatch gate or the client's quota is saturated. The row stays
-                // FAILED with its attempt and error untouched and the admission was never
-                // reserved — just push the schedule to the next backoff slot so a later scan
-                // retries it.
+        } finally {
+            // INV-RR4: the cursor moves past the client the scan actually served, and it is
+            // committed once, under registryLock. A scan that admitted someone rotates past its
+            // last admitted client, so a capacity-1 scanner alternates clients even when the next
+            // candidate in the same scan was refused (REQ-02 / REQ-03); a scan that admitted
+            // nobody but still attempted a candidate (queue-full, quota or gate refusal) rotates
+            // past that refused client, so a refused client cannot pin the head of the rotation.
+            String nextCursor = lastAdmittedClient != null ? lastAdmittedClient : lastAttemptedClient;
+            if (nextCursor != null) {
                 synchronized (registryLock) {
-                    if (submission.status == ContactStatus.FAILED
-                            && submission.nextRetryAt != null) {
-                        submission.nextRetryAt = computeNextRetryAt(submission, now,
-                                submission.error);
-                    }
-                }
-            } catch (ContactDispatchSuspendedException e) {
-                // REQ-03 (this task): the operator gate is closed, so the due automatic retry is
-                // deferred instead of burning attempt+1: the row stays FAILED with its attempt and
-                // maxAttempts unchanged, opens and closes no CONTACT_SUBMIT entry, and only its
-                // schedule moves to the next backoff slot so the scanner does not spin. Once the
-                // gate is resumed the row is admitted at that slot.
-                synchronized (registryLock) {
-                    if (submission.status == ContactStatus.FAILED
-                            && submission.nextRetryAt != null) {
-                        submission.nextRetryAt = computeNextRetryAt(submission, now,
-                                submission.error);
-                    }
+                    retryRotationCursor = nextCursor;
                 }
             }
         }
         return admitted;
+    }
+
+    /**
+     * REQ-01: the due-snapshot of one scan, grouped by normalized client key. Called only under
+     * {@code registryLock}. The registry is walked once in insertion order, so the client keys and
+     * each client's due rows both keep registry insertion order, and the deadline quiescence and
+     * due predicate are unchanged (REQ-06 / INV-D4).
+     */
+    private LinkedHashMap<String, List<MutableSubmission>> dueRetriesByClientLocked(Instant now) {
+        LinkedHashMap<String, List<MutableSubmission>> byClient = new LinkedHashMap<>();
+        for (MutableSubmission submission : submissions.values()) {
+            // REQ-06: a row past its total-life bound is never a candidate; its stale
+            // schedule is cleared in this same pass so it is not re-examined (INV-D4).
+            if (pastDeadline(submission, now)) {
+                submission.nextRetryAt = null;
+                continue;
+            }
+            if (submission.status == ContactStatus.FAILED
+                    && submission.nextRetryAt != null
+                    && !submission.nextRetryAt.isAfter(now)) {
+                byClient.computeIfAbsent(normalizeClientKey(submission.clientKey),
+                        key -> new ArrayList<>()).add(submission);
+            }
+        }
+        return byClient;
+    }
+
+    /**
+     * REQ-02: the client order of one scan — the snapshot order rotated to start immediately after
+     * {@code cursor}. A {@code null} cursor, a single-client snapshot or a cursor key that is no
+     * longer in the snapshot (the client disappeared or became ineligible) leaves the snapshot
+     * order untouched, so the rotation tolerates churn without retaining any per-client state.
+     */
+    private static List<String> rotatedClientOrder(List<String> keys, String cursor) {
+        if (cursor == null || keys.size() < 2) {
+            return keys;
+        }
+        int at = keys.indexOf(cursor);
+        if (at < 0) {
+            return keys;
+        }
+        List<String> rotated = new ArrayList<>(keys.size());
+        rotated.addAll(keys.subList(at + 1, keys.size()));
+        rotated.addAll(keys.subList(0, at + 1));
+        return rotated;
+    }
+
+    /**
+     * REQ-04: defers one actually attempted candidate to its next backoff slot. The row stays
+     * {@code FAILED} with its attempt, error and lease fields untouched and the refused admission
+     * opens and closes no {@code CONTACT_SUBMIT} entry; the predicate and the backoff formula are
+     * the ones the scanner has always used.
+     */
+    private void deferLocked(MutableSubmission submission, Instant now) {
+        synchronized (registryLock) {
+            if (submission.status == ContactStatus.FAILED && submission.nextRetryAt != null) {
+                submission.nextRetryAt = computeNextRetryAt(submission, now, submission.error);
+            }
+        }
+    }
+
+    /**
+     * REQ-03: whether the refusal that just surfaced is the process-wide dispatch gate rather than a
+     * per-client gate. {@code requireDispatchGateOpenLocked} consults the process-wide suspension
+     * first (INV-PC5), so a refusal raised while it is set is process-wide and no client can be
+     * admitted in this scan.
+     */
+    private boolean globalDispatchSuspendedLocked() {
+        synchronized (registryLock) {
+            return dispatchSuspension != null;
+        }
     }
 
     /**
