@@ -137,6 +137,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/audit/entries/{id}/replay/suspend` → `AuditEntry`, journals `AUDIT_REPLAY_SUSPEND`.
    - `POST /api/v1/utils/audit/entries/{id}/replay/resume` → `AuditEntry`, journals `AUDIT_REPLAY_RESUME`.
    - `GET /api/v1/utils/audit/replay-aborts` → `List<ReplayAbortRecord>`, no journalled operation.
+   - `POST /api/v1/utils/audit/entries/{id}/replay/backoff/reset` → `AuditEntry`, journals `AUDIT_REPLAY_BACKOFF_RESET`.
+   - `GET /api/v1/utils/audit/replay-backoffs` → `List<ReplayBackoffResetRecord>`, no journalled operation.
    - `GET /api/v1/utils/audit/quarantine-status` → `QuarantineStatusResponse`, no journalled operation.
 
 7. **Resilience Controls (`/api/v1/utils/resilience`)**:
@@ -229,6 +231,7 @@ com.example.utiltools/
 │   ├── AuditEntryNotFoundException.java
 │   ├── ErrorResponse.java
 │   ├── GlobalExceptionHandler.java
+│   ├── IsoInstant.java
 │   ├── ReapConflictException.java
 │   ├── ReplayConflictException.java
 │   ├── RequestBodyLimitConfig.java
@@ -434,6 +437,7 @@ com.example.utiltools/
 │   ├── controller/AuditController.java
 │   ├── dto/
 │   │   ├── AuditReplayAbortRequest.java
+│   │   ├── AuditReplayBackoffResetRequest.java
 │   │   ├── AuditReplayQuarantineResetRequest.java
 │   │   ├── AuditReplayResumeRequest.java
 │   │   ├── AuditReplaySuspendRequest.java
@@ -449,6 +453,7 @@ com.example.utiltools/
 │   │   ├── ReapReason.java
 │   │   ├── ReapRecord.java
 │   │   ├── ReplayAbortRecord.java
+│   │   ├── ReplayBackoffResetRecord.java
 │   │   ├── ReplayRecord.java
 │   │   ├── ReplayResetRecord.java
 │   │   └── ReplayState.java
@@ -1071,6 +1076,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 137 | `POST /api/v1/utils/json/canonicalize` | `JsonController.canonicalize` | `@PostMapping("/canonicalize")` | `JsonCanonicalizeRequest` | `JsonCanonicalizeResponse` | `JSON_CANONICALIZE` |
 | 138 | `POST /api/v1/utils/jobs/{jobId}/pause` | `BatchJobController.pause` | `@PostMapping("/{jobId}/pause")` | `JobPauseRequest` | `BatchHashJobResponse` | `—` |
 | 139 | `POST /api/v1/utils/jobs/{jobId}/resume` | `BatchJobController.resume` | `@PostMapping("/{jobId}/resume")` | `JobResumeRequest` | `BatchHashJobResponse` | `—` |
+| 140 | `POST /api/v1/utils/audit/entries/{id}/replay/backoff/reset` | `AuditController.resetReplayBackoff` | `@PostMapping("/entries/{id}/replay/backoff/reset")` | `AuditReplayBackoffResetRequest` | `AuditEntry` | `AUDIT_REPLAY_BACKOFF_RESET` |
+| 141 | `GET /api/v1/utils/audit/replay-backoffs` | `AuditController.replayBackoffs` | `@GetMapping("/replay-backoffs")` | `—` | `List<ReplayBackoffResetRecord>` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1185,6 +1192,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `MAINTENANCE_SCHEDULER_REJECT` | false | defined, not routed — emitted by `MaintenanceSchedulerRejectHandler.rejectedExecution` on the submitting thread when the shared `MaintenanceTaskScheduler` pool refuses a task; no controller route submits to that pool today, and the caller still sees the refusal as `429 RESOURCE_EXHAUSTED` with the same `requestId` as the journal entry |
 | `AUDIT_REPLAY_SUSPEND` | false | `POST /api/v1/utils/audit/entries/{id}/replay/suspend` |
 | `AUDIT_REPLAY_RESUME` | false | `POST /api/v1/utils/audit/entries/{id}/replay/resume` |
+| `AUDIT_REPLAY_BACKOFF_RESET` | false | `POST /api/v1/utils/audit/entries/{id}/replay/backoff/reset` |
 
 ---
 

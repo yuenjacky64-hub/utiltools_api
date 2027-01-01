@@ -1605,4 +1605,282 @@ class AuditControllerTest {
             CLOCK.reset(AUDIT_START);
         }
     }
+
+    // ---- UTILTOOLS-249: POST /api/v1/utils/audit/entries/{id}/replay/backoff/reset ----
+
+    /**
+     * Succeeds a hash whose replay verifies (no secret to redact), then lets one claim lease lapse so
+     * the reaper rolls the claim back onto a published {@code replay.nextRetryAt} deadline.
+     */
+    private AuditEntry waitingBackoffEntry(String requestId) {
+        HashRequest request = new HashRequest("SHA-256", "Hello World", null);
+        AuditEntry pending = journal.begin(OperationType.CRYPTO_HASH, request, requestId);
+        AuditEntry done = journal.succeed(pending.id(), new CryptoService().hash(request));
+        journal.claimReplay(done.id());
+        CLOCK.advanceSeconds(journal.replayLeaseSeconds() + 1L);
+        journal.reap();
+        AuditEntry waiting = journal.find(done.id()).orElseThrow();
+        assertThat(waiting.state()).isEqualTo(JournalState.SUCCEEDED);
+        assertThat(waiting.replay().state()).isEqualTo(ReplayState.FAILED);
+        assertThat(waiting.replay().nextRetryAt()).isNotNull();
+        return waiting;
+    }
+
+    private String backoffResetBody(String expectedNextRetryAt, String reason) {
+        StringBuilder body = new StringBuilder("{\"expectedNextRetryAt\":");
+        body.append(expectedNextRetryAt == null ? "null" : "\"" + expectedNextRetryAt + "\"");
+        if (reason != null) {
+            body.append(",\"reason\":\"").append(reason).append('"');
+        }
+        return body.append('}').toString();
+    }
+
+    /** The {@code data} node of GET /replay-backoffs as JSON, so refusals can be byte-compared. */
+    private String replayBackoffRowsJson() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/utils/audit/replay-backoffs").param("limit", "200"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return new ObjectMapper().readTree(body).get("data").toString();
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/backoff/reset - 200 clears only nextRetryAt and the replay then verifies")
+    void shouldResetReplayBackoffAndReplayImmediately() throws Exception {
+        try {
+            AuditEntry waiting = waitingBackoffEntry("audit-backoff001");
+            Instant deadline = waiting.replay().nextRetryAt();
+            Instant observedAt = CLOCK.instant();
+
+            // the backoff is really in effect: a replay is refused 409 while the deadline stands
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", waiting.id()))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+
+            MvcResult cleared = mockMvc.perform(
+                            post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset", waiting.id())
+                                    .header("X-Request-Id", "audit-backoff001")
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content(backoffResetBody(deadline.toString(),
+                                            "operator skipped the wait")))
+                    .andExpect(status().isOk())
+                    .andExpect(header().string("X-Request-Id", "audit-backoff001"))
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message").value("Replay backoff cleared"))
+                    .andExpect(jsonPath("$.data.id").value(waiting.id()))
+                    .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                    // only nextRetryAt is dropped: the replay record stays FAILED and claimless
+                    .andExpect(jsonPath("$.data.replay.state").value("FAILED"))
+                    .andExpect(jsonPath("$.data.replay.nextRetryAt").doesNotExist())
+                    .andExpect(jsonPath("$.data.replay.claimId").doesNotExist())
+                    .andExpect(jsonPath("$.data.replay.leaseExpiresAt").doesNotExist())
+                    .andReturn();
+            assertThat(cleared.getResponse().getContentAsString())
+                    .doesNotContain("ownerToken").doesNotContain("super-secret");
+
+            // no clock advance past the original deadline: the replay is admitted right now
+            assertThat(CLOCK.instant()).isEqualTo(observedAt).isBefore(deadline);
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", waiting.id()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.state").value("SUCCEEDED"))
+                    .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"));
+
+            mockMvc.perform(get("/api/v1/utils/audit/replay-backoffs").param("limit", "200"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.message")
+                            .value("Replay backoff reset rows retrieved successfully"))
+                    .andExpect(jsonPath("$.data[0].status").value("BACKOFF_RESET"))
+                    .andExpect(jsonPath("$.data[0].entryId").value(waiting.id()))
+                    .andExpect(jsonPath("$.data[0].operation").value("CRYPTO_HASH"))
+                    .andExpect(jsonPath("$.data[0].previousNextRetryAt").value(deadline.toString()))
+                    .andExpect(jsonPath("$.data[0].exhaustionCount").value(1))
+                    .andExpect(jsonPath("$.data[0].threshold")
+                            .value(journal.replayLeaseQuarantineThreshold()))
+                    .andExpect(jsonPath("$.data[0].reason").value("operator skipped the wait"))
+                    .andExpect(jsonPath("$.data[0].resetAt").isNotEmpty());
+
+            String rows = replayBackoffRowsJson();
+            assertThat(rows).doesNotContain("\"request\"").doesNotContain("\"result\"")
+                    .doesNotContain("ownerToken").doesNotContain("claimId")
+                    .doesNotContain("leaseExpiresAt").doesNotContain("\"nextRetryAt\"");
+        } finally {
+            CLOCK.reset(AUDIT_START);
+        }
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/backoff/reset - 400 VALIDATION_ERROR before any journal mutation")
+    void shouldRejectInvalidBackoffResetRequest() throws Exception {
+        try {
+            AuditEntry waiting = waitingBackoffEntry("audit-backoff002");
+            Instant deadline = waiting.replay().nextRetryAt();
+            int entriesBefore = journal.size();
+            String fingerprint = bookkeeping(waiting.id());
+
+            for (String body : List.of("{}",
+                    backoffResetBody(null, null),
+                    backoffResetBody("", null),
+                    backoffResetBody("   ", null),
+                    backoffResetBody("not-an-instant", null),
+                    backoffResetBody("2026-01-01", null),
+                    backoffResetBody("2026-01-01T00:00:00", null),
+                    backoffResetBody("x".repeat(65), null),
+                    backoffResetBody(deadline.toString(), "x".repeat(201)))) {
+                mockMvc.perform(
+                                post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                                        waiting.id())
+                                        .header("X-Request-Id", "audit-backoff002")
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                        .andExpect(jsonPath("$.requestId").value("audit-backoff002"));
+            }
+
+            // validation precedes the service: no audit row, no clear row, no mutation
+            assertThat(journal.size()).isEqualTo(entriesBefore);
+            assertThat(bookkeeping(waiting.id())).isEqualTo(fingerprint);
+            assertThat(journal.find(waiting.id()).orElseThrow().replay().nextRetryAt())
+                    .isEqualTo(deadline);
+        } finally {
+            CLOCK.reset(AUDIT_START);
+        }
+    }
+
+    @Test
+    @DisplayName("POST entries/{id}/replay/backoff/reset - 404 unknown/evicted, 409 for every refusal")
+    void shouldConflictOnEveryBackoffResetRefusal() throws Exception {
+        try {
+            int rowsBefore = journal.backoffResetLog(200).size();
+
+            // 404: an id the journal never held
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            "missing-entry")
+                            .header("X-Request-Id", "audit-backoff003")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), null)))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                    .andExpect(jsonPath("$.requestId").value("audit-backoff003"));
+
+            // 404: an evicted id — the oversize record is reclaimed out of the journal
+            HashRequest oversizeRequest = new HashRequest("SHA-256", "y".repeat(70_000), null);
+            AuditEntry oversize = journal.begin(OperationType.CRYPTO_HASH, oversizeRequest,
+                    "audit-backoff004");
+            journal.succeed(oversize.id(), new HashResponse("SHA-256", "abc123", false));
+            journal.reap();
+            assertThat(journal.find(oversize.id())).isEmpty();
+            String logsOnly = bookkeeping(null);
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            oversize.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), "evicted")))
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.error").value("NOT_FOUND"));
+            assertThat(bookkeeping(null)).isEqualTo(logsOnly);
+
+            // 409 stale fence
+            AuditEntry waiting = waitingBackoffEntry("audit-backoff005");
+            Instant deadline = waiting.replay().nextRetryAt();
+            String waitingPrint = bookkeeping(waiting.id());
+            for (String fence : List.of(deadline.minusSeconds(1).toString(),
+                    deadline.plusSeconds(1).toString(), AUDIT_START.toString())) {
+                mockMvc.perform(
+                                post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                                        waiting.id())
+                                        .contentType(MediaType.APPLICATION_JSON)
+                                        .content(backoffResetBody(fence, "stale")))
+                        .andExpect(status().isConflict())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+                assertThat(bookkeeping(waiting.id())).isEqualTo(waitingPrint);
+            }
+
+            // 409 already-due backoff: the deadline has elapsed by the time the operator asks
+            CLOCK.advanceSeconds(2L);
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            waiting.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(deadline.toString(), "too late")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+            assertThat(bookkeeping(waiting.id())).isEqualTo(waitingPrint);
+
+            // 409 quarantined entry: the quarantine-reset route owns that exit
+            AuditEntry quarantined = quarantinedEntry("audit-backoff006");
+            String quarantinedPrint = bookkeeping(quarantined.id());
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            quarantined.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), "quarantined")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+            assertThat(bookkeeping(quarantined.id())).isEqualTo(quarantinedPrint);
+
+            // 409 live claim
+            AuditEntry live = liveClaimedSucceeded("audit-backoff007");
+            journal.claimReplay(live.id());
+            String livePrint = bookkeeping(live.id());
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset", live.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), "live claim")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+            assertThat(bookkeeping(live.id())).isEqualTo(livePrint);
+
+            // 409 suspended claim
+            AuditEntry suspended = liveClaimedSucceeded("audit-backoff008");
+            journal.claimReplay(suspended.id());
+            journal.suspendReplay(suspended.id(), "maintenance window");
+            String suspendedPrint = bookkeeping(suspended.id());
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            suspended.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), "suspended")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+            assertThat(bookkeeping(suspended.id())).isEqualTo(suspendedPrint);
+
+            // 409 non-waiting entry: never claimed, and claimed-then-failed with no schedule
+            AuditEntry neverClaimed = liveClaimedSucceeded("audit-backoff009");
+            String neverClaimedPrint = bookkeeping(neverClaimed.id());
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            neverClaimed.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), "never claimed")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+            assertThat(bookkeeping(neverClaimed.id())).isEqualTo(neverClaimedPrint);
+
+            AuditEntry failedReplay = liveClaimedSucceeded("audit-backoff010");
+            ReplayClaim failedClaim = journal.claimReplay(failedReplay.id());
+            journal.completeReplay(failedReplay.id(), failedClaim.ownerToken(), ReplayState.FAILED,
+                    "operation threw");
+            String failedPrint = bookkeeping(failedReplay.id());
+            mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay/backoff/reset",
+                            failedReplay.id())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(backoffResetBody(AUDIT_START.toString(), "no schedule")))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("REPLAY_CONFLICT"));
+            assertThat(bookkeeping(failedReplay.id())).isEqualTo(failedPrint);
+
+            // no refusal appended a clear row
+            assertThat(journal.backoffResetLog(200)).hasSize(rowsBefore);
+        } finally {
+            CLOCK.reset(AUDIT_START);
+        }
+    }
+
+    /**
+     * What a refusal must leave byte-identical: the serialized entry (when one is named) plus the
+     * backoff log, the abort log and the journal-side tombstone and quarantine views.
+     */
+    private String bookkeeping(String id) throws Exception {
+        return (id == null ? "" : entryJson(id)) + '|' + replayBackoffRowsJson() + '|'
+                + abortLogDataJson() + '|' + journal.reapLog(200) + '|' + journal.resetLog(200)
+                + '|' + journal.quarantineStatus();
+    }
 }

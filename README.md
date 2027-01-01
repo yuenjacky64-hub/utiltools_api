@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1840%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1850%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1840 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1850 unit and integration tests)
 
 ---
 
@@ -248,6 +248,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/audit/entries/{id}/replay/reset` | Operator-fenced exit from replay-lease quarantine: `200` with the entry restored to `SUCCEEDED` (pre-quarantine `completedAt`, `result` and `replayable`, `errorCode` cleared) and `replay.state` left `FAILED` so a fresh claim is admitted; `400` `VALIDATION_ERROR` for a missing, non-positive or oversized `expectedExhaustionCount` or an oversized `reason`; `404` `NOT_FOUND` for an unknown or evicted entry; `409` `REPLAY_CONFLICT` for an entry that is not quarantined, is not `FAILED` with `REPLAY_LEASE_QUARANTINED`, carries a stale `expectedExhaustionCount` or holds a live claim; every refusal leaves the journal byte-identical |
 | `GET` | `/api/v1/utils/audit/replay-aborts` | List operator replay-abort rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
 | `GET` | `/api/v1/utils/audit/replay-resets` | List operator replay-reset rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
+| `POST` | `/api/v1/utils/audit/entries/{id}/replay/backoff/reset` | Operator-fenced clear of a waiting replay backoff: the body carries the fence `expectedNextRetryAt` (required ISO-8601 instant, at most 64 characters) plus an optional `reason` of at most 200 characters; `200` with the entry whose `replay.nextRetryAt` is now `null` while `replay.state` stays `FAILED` and the exhaustion counter, quarantine state, `replayedAt`, detail, `claimId`, entry state, `result`, `completedAt` and `replayable` are all preserved, so a fresh `POST …/replay` is admitted immediately; `400` `VALIDATION_ERROR` for a missing, blank or malformed `expectedNextRetryAt` or an oversized `reason` (before any journal mutation), `404` `NOT_FOUND` for an unknown or evicted entry, `409` `REPLAY_CONFLICT` for an entry that was never claimed, is replay-lease quarantined, is not `SUCCEEDED`, is not `FAILED` in replay (including a live `IN_PROGRESS` or a `SUSPENDED` claim), has no pending deadline, whose deadline already elapsed or whose fence is stale; every refusal leaves the entry, the counters and both replay logs byte-identical |
+| `GET` | `/api/v1/utils/audit/replay-backoffs` | List operator replay-backoff-clear rows (newest first, payload-free, read-only) with optional `limit` (default `50`, clamped to `max-entries`) |
 | `POST` | `/api/v1/utils/audit/verify` | Sweep-verify up to `limit` (default `20`, clamped to `max-entries`) SUCCEEDED entries in one pass and report per-entry `VERIFIED` / `MISMATCH` / `FAILED` / `SKIPPED` |
 | `POST` | `/api/v1/utils/audit/reaps` | Run one bounded reaper pass and report scanned, reaped and per-reason counts; dryRun mutates nothing and entryId targets one entry |
 | `GET` | `/api/v1/utils/audit/reaps` | List reaper tombstones (newest first) with optional `limit` (default `50`, clamped to `max-entries`) and `reason` filter; read-only |
@@ -3129,6 +3131,64 @@ deadline is ever carried by a reset row.
 Because the reap log is append-only, `GET /api/v1/utils/audit/quarantine-status` keeps counting the
 reset entry's tombstone in `quarantinedCount` while `totalExpirationCount` — the sum of the live
 per-entry exhaustion counters — drops it to `0`.
+
+#### Operator backoff clear: `POST /api/v1/utils/audit/entries/{id}/replay/backoff/reset`
+
+When a replay claim's lease expires, the reaper rolls the claim back to a `FAILED` replay record and
+publishes a capped exponential deadline on `replay.nextRetryAt`; `POST …/replay` refuses the entry
+with `409 REPLAY_CONFLICT` until that instant. The fenced backoff clear is the operator control that
+skips only the remaining wait, leaving the retry/quarantine accounting that produced it untouched.
+
+The request carries the deadline the operator actually observed as the fence, plus an optional
+bounded reason:
+
+```bash
+curl -X POST "http://localhost:8080/api/v1/utils/audit/entries/3b7d9f2a1c5e4a60/replay/backoff/reset" \
+  -H "Content-Type: application/json" \
+  -d '{"expectedNextRetryAt":"2026-10-31T00:54:41.004Z","reason":"operator retry window"}'
+```
+
+```json
+{
+  "success": true,
+  "message": "Replay backoff cleared",
+  "data": {
+    "id": "3b7d9f2a1c5e4a60",
+    "operation": "CRYPTO_HASH",
+    "state": "SUCCEEDED",
+    "completedAt": "2026-10-31T00:51:02.119Z",
+    "result": { "algorithm": "SHA-256", "digest": "a591a6d4…f146e", "isHmac": false },
+    "replayable": true,
+    "replay": { "state": "FAILED", "detail": "replay lease expired", "replayedAt": "2026-10-31T00:51:11.004Z" }
+  },
+  "requestId": "corr-audit12345",
+  "timestamp": "2026-10-31T00:51:12.004Z"
+}
+```
+
+Guards, evaluated in this order inside one journal-lock critical section: unknown or evicted id →
+`404 NOT_FOUND`; an entry that was never claimed (`replay == null`) → `409 REPLAY_CONFLICT`; a
+replay-lease quarantined entry → `409`; an entry that is not `SUCCEEDED` → `409`; a replay that is
+not `FAILED` (which covers `VERIFIED`, `ABORTED`, a live `IN_PROGRESS` claim and a `SUSPENDED`
+claim) → `409`; no pending `nextRetryAt` → `409`; a deadline the clock has already passed → `409`
+(the wait is over, so there is nothing to skip); a stale `expectedNextRetryAt` → `409`. Claim,
+completion, lease renewal, abort, suspend, resume, quarantine reset, reap and capacity eviction all
+serialize on the same lock, so exactly one transition wins. Every refusal leaves the entry, the
+exhaustion counter, the reset/abort/reap logs and the backoff-reset log byte-identical.
+
+A successful clear drops only `replay.nextRetryAt`. `ReplayState.FAILED`, `replayedAt`, the replay
+detail, `claimId`, the replay-lease exhaustion counter, the quarantine state and snapshot, the
+`REAPED` tombstone counts, and the entry's `state`, `result`, `completedAt` and `replayable` are all
+preserved, so a fresh `POST …/replay` is admitted immediately. Because the counter is unchanged, a
+later lease expiry still increments it and still reaches
+`utiltools.audit.replay-lease-quarantine-threshold` — the clear buys time, it does not weaken the
+quarantine rule.
+
+Exactly one payload-free row (`status` `BACKOFF_RESET`, `entryId`, `operation`,
+`previousNextRetryAt`, `exhaustionCount`, `threshold`, bounded `reason`, `resetAt`) is appended per
+successful clear to `GET /api/v1/utils/audit/replay-backoffs` (newest first, `limit` defaults to `50`
+and is clamped to `[1, max-entries]`, oldest evicted first). No request, result, owner token,
+`claimId` or lease deadline is ever carried by a row, and a refused clear appends nothing.
 
 ---
 
