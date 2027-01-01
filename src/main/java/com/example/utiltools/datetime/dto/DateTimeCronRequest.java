@@ -16,7 +16,9 @@ public record DateTimeCronRequest(
         @Size(max = 128, message = "cron expression must be at most 128 characters")
         String expression,
         @NotBlank(message = "from datetime is required")
+        @Size(max = 256, message = "from must be at most 256 characters")
         String from,
+        @Size(max = 64, message = "timeZone must be at most 64 characters")
         String timeZone,
         @Min(value = 1, message = "count must be between 1 and 100")
         @Max(value = 100, message = "count must be between 1 and 100")

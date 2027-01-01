@@ -149,15 +149,15 @@ utiltools_api/
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `POST` | `/api/v1/utils/datetime/convert` | Convert epoch timestamp or ISO string to target timezone & pattern (caps: input 256, targetTimeZone 64, customPattern 128, inputFormat 32 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
-| `POST` | `/api/v1/utils/datetime/diff` | Calculate duration & difference between two datetime points |
-| `POST` | `/api/v1/utils/datetime/shift` | Add or subtract a duration in a target IANA timezone (DST- and month-end-aware) |
+| `POST` | `/api/v1/utils/datetime/diff` | Calculate duration & difference between two datetime points (caps: start 256, end 256 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
+| `POST` | `/api/v1/utils/datetime/shift` | Add or subtract a duration in a target IANA timezone (DST- and month-end-aware) (caps: input 256, targetTimeZone 64, customPattern 128 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `POST` | `/api/v1/utils/datetime/duration` | Parse an ISO-8601 duration into components and total seconds, or format signed seconds/nanos back to canonical ISO-8601 text |
-| `POST` | `/api/v1/utils/datetime/business-days` | Add or subtract a signed number of business days in a target IANA timezone, skipping weekends and an optional ISO `yyyy-MM-dd` holiday list (DST wall-clock preserving) |
+| `POST` | `/api/v1/utils/datetime/business-days` | Add or subtract a signed number of business days in a target IANA timezone, skipping weekends and an optional ISO `yyyy-MM-dd` holiday list (DST wall-clock preserving) (caps: input 256, targetTimeZone 64, customPattern 128 chars, holidays max 366 entries; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `POST` | `/api/v1/utils/datetime/business-days/between` | Count `calendarDays`, `businessDays`, `weekendDays` and `holidayDays` over a `startDate`..`endDate` ISO range (`inclusive` defaults to `true`) using the `/datetime/business-days` rules — Saturdays and Sundays are weekends, and a holiday counts only when it falls on a weekday, so a weekend holiday is never double-counted; `businessDays = calendarDays - weekendDays - holidayDays`, holidays are deduped (max 366), the span is bounded at 40,000 days and a reversed range, malformed date or blank holiday entry is a `400 BAD_REQUEST`; journalled as `DATETIME_BUSINESS_DAYS_BETWEEN` |
 | `POST` | `/api/v1/utils/datetime/range` | Enumerate a bounded, ordered list of `yyyy-MM-dd` dates between two dates with a `DAYS`/`WEEKS`/`MONTHS`/`YEARS` unit, positive `step` (1–1000) and inclusive/exclusive end (max 1000 points) |
-| `POST` | `/api/v1/utils/datetime/overlap` | Report whether two half-open intervals `[startA, endA)` and `[startB, endB)` overlap and by how much: `overlap`, UTC `overlapStart`/`overlapEnd` (null when disjoint) and `overlapMillis` (0 when disjoint); bounds use the same auto-detect grammar as `diff` |
-| `POST` | `/api/v1/utils/datetime/cron/next` | Expand a cron expression (5-field, 6-field with seconds, or a Spring `@` macro such as `@daily`) into exactly `count` (1–100, default 5) occurrences strictly after `from` in the requested IANA `timeZone` (default UTC); each run carries its UTC ISO instant, ISO-offset local date-time and `epochMillis`, ordered and DST-aware |
-| `POST` | `/api/v1/utils/datetime/parse` | Parse an `input` date-time string with a caller-supplied `pattern` (`java.time` syntax, SMART resolver) in the requested IANA `timeZone` (default UTC); date-time and date-only patterns are accepted and a date-only pattern resolves at midnight, while time-only or offset/zone-bearing patterns are a `400 BAD_REQUEST` so `timeZone` stays authoritative. Returns `epochMillis`, `epochSeconds`, `isoUtc`, `timeZone`, ISO offset `localDateTime` (sub-second digits carried by the pattern are preserved) and `offset` (`+HH:MM`); journalled as `DATETIME_PARSE` |
+| `POST` | `/api/v1/utils/datetime/overlap` | Report whether two half-open intervals `[startA, endA)` and `[startB, endB)` overlap and by how much: `overlap`, UTC `overlapStart`/`overlapEnd` (null when disjoint) and `overlapMillis` (0 when disjoint); bounds use the same auto-detect grammar as `diff` (caps: startA 256, endA 256, startB 256, endB 256 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
+| `POST` | `/api/v1/utils/datetime/cron/next` | Expand a cron expression (5-field, 6-field with seconds, or a Spring `@` macro such as `@daily`) into exactly `count` (1–100, default 5) occurrences strictly after `from` in the requested IANA `timeZone` (default UTC); each run carries its UTC ISO instant, ISO-offset local date-time and `epochMillis`, ordered and DST-aware (caps: expression 128, from 256, timeZone 64 chars; over-limit returns 400 VALIDATION_ERROR before journaling, count stays 1–100) |
+| `POST` | `/api/v1/utils/datetime/parse` | Parse an `input` date-time string with a caller-supplied `pattern` (`java.time` syntax, SMART resolver) in the requested IANA `timeZone` (default UTC); date-time and date-only patterns are accepted and a date-only pattern resolves at midnight, while time-only or offset/zone-bearing patterns are a `400 BAD_REQUEST` so `timeZone` stays authoritative. Returns `epochMillis`, `epochSeconds`, `isoUtc`, `timeZone`, ISO offset `localDateTime` (sub-second digits carried by the pattern are preserved) and `offset` (`+HH:MM`); journalled as `DATETIME_PARSE` (caps: input 256, pattern 128, timeZone 64 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `GET` | `/api/v1/utils/datetime/current` | Fetch current time in UTC and target timezone |
 | `GET` | `/api/v1/utils/datetime/timezones` | List IANA timezones with current UTC offsets, optionally filtered by `prefix` |
 | `GET` | `/api/v1/utils/datetime/week` | Resolve a yyyy-MM-dd date to ISO week-year, week, day of week, day of year and weekend flag (2024-12-30 is 2025-W01); read-only, not journalled |
@@ -422,6 +422,8 @@ curl -X POST http://localhost:8080/api/v1/utils/datetime/convert \
 #### B. Calculate Difference Between Two Datetimes
 Computes days, total hours, total minutes, total seconds, milliseconds, and human-readable text.
 
+- **Bounds:** `start` and `end` are each at most 256 characters. A value past its cap is rejected with HTTP `400` and `error` = `VALIDATION_ERROR` before the diff service runs, so no `DATETIME_DIFF` entry is added to the audit journal.
+
 ```bash
 curl -X POST http://localhost:8080/api/v1/utils/datetime/diff \
   -H "Content-Type: application/json" \
@@ -475,6 +477,8 @@ Applies a signed `amount` of `unit` (`YEARS`, `MONTHS`, `WEEKS`, `DAYS`, `HOURS`
 using calendar arithmetic inside `targetTimeZone`, so month-end clamping and daylight-saving transitions are handled
 for you. `amount = 0` is rejected; negative amounts subtract. Optional `customPattern` (e.g. `dd MMM yyyy HH:mm z`)
 overrides the default ISO-8601 rendering of `formattedTarget`.
+
+- **Bounds:** `input` is at most 256 characters, `targetTimeZone` at most 64 and `customPattern` at most 128. A value past its cap is rejected with HTTP `400` and `error` = `VALIDATION_ERROR` before the shift service runs, so no `DATETIME_SHIFT` entry is added to the audit journal.
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/utils/datetime/shift \
@@ -705,6 +709,8 @@ valid result, not an error. The intersection is `max(startA, startB)` to `min(en
 touching boundaries (`endA == startB`) are disjoint. The operation is journalled as `DATETIME_OVERLAP`
 and is deterministic, so audit replay of a succeeded entry reports `VERIFIED`.
 
+- **Bounds:** `startA`, `endA`, `startB` and `endB` are each at most 256 characters. A value past its cap is rejected with HTTP `400` and `error` = `VALIDATION_ERROR` before the overlap service runs, so no `DATETIME_OVERLAP` entry is added to the audit journal.
+
 ```bash
 curl -X POST https://localhost:8080/api/v1/utils/datetime/overlap \
   -H "Content-Type: application/json" \
@@ -745,9 +751,11 @@ the schedule into exactly `count` occurrences strictly after `from`, computed wi
   and Spring macros such as `@daily`, `@hourly`, `@midnight`. Non-Spring dialects (Quartz 7-field,
   `L`, `#`, `?`) are rejected.
 - **Bounds:** `expression` is non-blank and at most 128 characters; `from` uses the same
-  auto-detect grammar as `diff`; `timeZone` is optional and defaults to `UTC`; `count` is optional,
-  defaults to `5` and must be `1..100`. Invalid values return the standard `400 BAD_REQUEST`
-  envelope.
+  auto-detect grammar as `diff` and is at most 256 characters; `timeZone` is optional, defaults to
+  `UTC` and is at most 64 characters; `count` is optional, defaults to `5` and must be `1..100`.
+  A value past its cap is rejected with HTTP `400` and `error` = `VALIDATION_ERROR` before the cron
+  service runs, so no `DATETIME_CRON_NEXT` entry is added to the audit journal; invalid values
+  within the caps return the standard `400 BAD_REQUEST` envelope.
 - **DST-aware ordering:** each occurrence is resolved through `ZonedDateTime` in the requested
   zone, so a wall-clock hour survives DST transitions (the UTC instants drift, the local time
   does not). Runs are strictly increasing.
