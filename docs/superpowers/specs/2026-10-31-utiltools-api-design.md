@@ -541,12 +541,15 @@ com.example.utiltools/
 │   ├── ContactDispatcher.java
 │   ├── ContactHeartbeatRequest.java
 │   ├── ContactIdempotencyConflictException.java
+│   ├── ContactPauseRequest.java
+│   ├── ContactPendingLimitExceededException.java
 │   ├── ContactPurgeLogResponse.java
 │   ├── ContactPurgeRecord.java
 │   ├── ContactPurgeRequest.java
 │   ├── ContactQuarantineStatusResponse.java
 │   ├── ContactQueueFullException.java
 │   ├── ContactQuotaExceededException.java
+│   ├── ContactResumeRequest.java
 │   ├── ContactStatus.java
 │   ├── ContactSubmissionNotFoundException.java
 │   ├── ContactSubmissionRequest.java
@@ -970,6 +973,30 @@ without dispatching, without a second pending-slot decrement, with exactly one j
 exactly one quota release. Neither route opens a new `OperationType` or a journal entry of its own,
 and `GET /api/v1/utils/contact/submissions/quarantine-status` counts a `PAUSED` row as retained and
 quota-holding but not pending, so the per-client ceiling still refuses the next admission.
+
+The pending pool keeps its global bound (`worker-count + queue-capacity`), so
+`utiltools.contact.max-pending-submissions-per-client` (default `0`, disabled; must be `0` or within
+`1..utiltools.contact.max-active-submissions-per-client`, and an out-of-range value fails startup with
+the property name in the message) adds a per-client bound on the same slots instead of a second
+independent counter: a client's pending count is derived from its rows whose `pendingHeld` flag is set,
+so it can never drift from the release paths, and the counts sum exactly to `pendingAttempts` under
+`registryLock`. Every admission path that takes a pending slot - submit, manual retry, redrive,
+deadline extension, resume and the automatic retry scan - checks the budget before its first mutation
+and refuses a caller at the cap with `429 CONTACT_PENDING_LIMIT_EXCEEDED` whose bounded `details` carry
+only the effective `limit` and the current `pending` count, never a client key; the refusal appends no
+audit entry, creates no row and no idempotency mapping, and mutates no counter or index. Pause releases
+the client's pending budget exactly once while keeping the per-client active quota charge and the open
+`CONTACT_SUBMIT` journal entry, resume re-checks the budget atomically and re-takes exactly one slot
+(restoring the byte-identical `PAUSED` snapshot on refusal), and completion, failure, cancel, abort,
+purge, deadline expiry and the shutdown drain each release the budget exactly once - a count is never
+negative and never decremented twice. The automatic retry scan treats the refusal as a client-scoped
+quota refusal: it defers only the attempted row without burning an attempt or opening a journal entry,
+skips that client's remaining candidates for the current scan, keeps admitting other clients, and
+advances the rotation cursor so a capped client cannot pin the head of the round-robin schedule, while
+global saturation still stops the scan. `GET /api/v1/utils/contact/submissions/quarantine-status`
+reports the effective bound as `maxPendingSubmissionsPerClient` (`0` = no per-client pending budget)
+alongside the existing global pending gate and `maxDispatchingPerClient`, and no new route, no new
+`OperationType` and no second pending counter are introduced.
 
 ### 4.3 Route × DTO × journal contract
 One row per shipped route, derived from the controller annotations and the `auditedOperations` seam — no hand-written

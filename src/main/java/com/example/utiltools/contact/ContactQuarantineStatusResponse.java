@@ -19,6 +19,10 @@ package com.example.utiltools.contact;
  * {@code utiltools.contact.max-dispatching-per-client} cap on in-flight {@code DISPATCHING}
  * attempts ({@code 0} = no per-client cap), readable next to the counts it bounds without
  * mutating anything.
+ * {@code maxPendingSubmissionsPerClient} is the effective
+ * {@code utiltools.contact.max-pending-submissions-per-client} per-client ceiling on submissions
+ * holding a pending dispatch slot ({@code 0} = no per-client pending budget), the bound that keeps
+ * one client from occupying the whole {@code pendingDispatchGate}.
  * {@code purgedCount} is the tombstone count of the purge log (REQ-05), read from the same registry
  * snapshot, so the operator can reconcile the {@code DEAD_LETTERED} and purged populations: a
  * quarantine that was purged is counted here instead of in {@code deadLetteredCount}.
@@ -36,5 +40,6 @@ public record ContactQuarantineStatusResponse(
         int retainedSubmissionCount,
         int maxActiveSubmissionsPerClient,
         int maxDispatchingPerClient,
+        int maxPendingSubmissionsPerClient,
         int purgedCount) {
 }
