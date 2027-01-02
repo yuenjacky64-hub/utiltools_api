@@ -169,6 +169,61 @@ public class ContactController {
         return ResponseEntity.ok(ApiResponse.success(service.deadlineExtensionLog(limit)));
     }
 
+    @GetMapping("/delivery-quarantine")
+    @Operation(
+            summary = "Per-client delivery quarantine status",
+            description = "Read-only operator projection of the per-client delivery quarantine: the "
+                    + "effective utiltools.contact.delivery-quarantine-threshold (0 = disabled), the "
+                    + "effective utiltools.contact.delivery-quarantine-cooldown-ms and the bound "
+                    + "utiltools.contact.delivery-quarantine-max-tracked-clients, plus bounded aggregate "
+                    + "counts (trackedCount, openCount, halfOpenCount, probeInFlightCount, "
+                    + "capacityRefusalCount) and the entries. Each entry is keyed only by the opaque "
+                    + "quarantineId it carries (state, consecutiveFailures, openedAt, nextProbeAt, "
+                    + "halfOpen, probeInFlight, operatorResetCount), oldest first and bounded by "
+                    + "maxTrackedClients. Neither the client key nor any submission payload is "
+                    + "returned. An empty registry answers 200 with zero counts (never 404). Pure read: "
+                    + "no row, quarantine entry, counter or journal entry is created or mutated.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Effective configuration, bounded aggregates and entries",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactDeliveryQuarantineStatusResponse>> deliveryQuarantineStatus() {
+        return ResponseEntity.ok(ApiResponse.success(service.deliveryQuarantineStatus()));
+    }
+
+    @PostMapping("/delivery-quarantine/reset")
+    @Operation(
+            summary = "Reset one client's delivery quarantine",
+            description = "Operator exit from an open per-client delivery quarantine: the named opaque "
+                    + "quarantineId is closed, its consecutiveFailures reset to zero and its "
+                    + "operatorResetCount incremented. The body is a quarantineId (1..64 printable "
+                    + "characters) and a reason (1..200 printable non-control characters); a malformed "
+                    + "body is 400 VALIDATION_ERROR before any lookup, so the route is no existence "
+                    + "oracle. An unknown, evicted or disabled-feature id is 404 "
+                    + "CONTACT_DELIVERY_QUARANTINE_NOT_FOUND; a HALF_OPEN entry owned by an in-flight "
+                    + "probe is 409 CONTACT_DELIVERY_QUARANTINE_CONFLICT with details.kind "
+                    + "PROBE_IN_FLIGHT and a CLOSED entry is the same 409 with NOT_QUARANTINED, both "
+                    + "leaving the entry byte-identical. Success answers 200 with the closed entry "
+                    + "only (opaque quarantineId, no client key, no submission payload).",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "The quarantine entry after the reset",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_DELIVERY_QUARANTINE_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_DELIVERY_QUARANTINE_CONFLICT: details.kind is "
+                                    + "PROBE_IN_FLIGHT or NOT_QUARANTINED",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactDeliveryQuarantineEntryResponse>> resetDeliveryQuarantine(
+            @Valid @RequestBody ContactDeliveryQuarantineResetRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(
+                service.resetDeliveryQuarantine(request.quarantineId(), request.reason())));
+    }
+
     @GetMapping("/{id}")
     @Operation(
             summary = "Get one contact submission by id",

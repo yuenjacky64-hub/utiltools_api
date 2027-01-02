@@ -3,6 +3,9 @@ package com.example.utiltools.common;
 import com.example.utiltools.bulkhead.BulkheadDrainConflictException;
 import com.example.utiltools.bulkhead.BulkheadQuarantineConflictException;
 import com.example.utiltools.bulkhead.BulkheadQuarantineNotFoundException;
+import com.example.utiltools.contact.ContactDeliveryQuarantineConflictException;
+import com.example.utiltools.contact.ContactDeliveryQuarantineNotFoundException;
+import com.example.utiltools.contact.ContactDeliveryQuarantinedException;
 import com.example.utiltools.contact.ContactDispatchGateConflictException;
 import com.example.utiltools.contact.ContactDispatchSuspendedException;
 import com.example.utiltools.contact.ContactIdempotencyConflictException;
@@ -28,6 +31,7 @@ import com.example.utiltools.resilience.PassResetConflictException;
 import com.example.utiltools.scheduling.PassSuspensionConflictException;
 import com.example.utiltools.text.exception.RegexTimeoutException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
@@ -319,6 +323,43 @@ public class GlobalExceptionHandler {
         ApiResponse<Void> response =
                 ApiResponse.error(ex.getMessage(), "CONTACT_QUOTA_EXCEEDED", details);
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
+    }
+
+    @ExceptionHandler(ContactDeliveryQuarantinedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactDeliveryQuarantined(
+            ContactDeliveryQuarantinedException ex) {
+        // Bounded details only: the opaque quarantine id, the whole-second Retry-After value and the
+        // effective threshold. Never the client key, a submission id or any row payload.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("quarantineId", ex.quarantineId());
+        details.put("retryAfterSeconds", ex.retryAfterSeconds());
+        details.put("threshold", ex.threshold());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
+                ContactDeliveryQuarantinedException.ERROR_CODE, details);
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Integer.toString(ex.retryAfterSeconds()))
+                .body(response);
+    }
+
+    @ExceptionHandler(ContactDeliveryQuarantineConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactDeliveryQuarantineConflict(
+            ContactDeliveryQuarantineConflictException ex) {
+        // Bounded details only: the refusal kind and the operator-supplied opaque quarantine id.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("kind", ex.kind().name());
+        details.put("quarantineId", ex.quarantineId());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
+                ContactDeliveryQuarantineConflictException.ERROR_CODE, details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(ContactDeliveryQuarantineNotFoundException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactDeliveryQuarantineNotFound(
+            ContactDeliveryQuarantineNotFoundException ex) {
+        // One indistinguishable 404 for an unknown id, an evicted entry and a disabled feature.
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(),
+                ContactDeliveryQuarantineNotFoundException.ERROR_CODE, null);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(response);
     }
 
     @ExceptionHandler(ContactPendingLimitExceededException.class)

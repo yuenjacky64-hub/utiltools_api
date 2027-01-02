@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1939%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1966%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1939 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1966 unit and integration tests)
 
 ---
 
@@ -271,6 +271,8 @@ utiltools_api/
 | `POST` | `/api/v1/utils/contact/submissions/{id}/resume` | Operator-fenced resume of a `PAUSED` row at the same attempt: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`) fences the resume to one generation; `200` with the `DISPATCHING` snapshot at that attempt, `pausedAt`/`pauseReason` cleared and a fresh `lastHeartbeatAt`/`executionLeaseExpiresAt`; `400` `VALIDATION_ERROR` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` for a row that is not `PAUSED` or carries a stale generation, and for a resume arriving at or past `deadlineAt` (expiry wins: the row transitions `PAUSED` -> `FAILED` with `CONTACT_DEADLINE_EXCEEDED`, closing the journal entry and releasing the quota charge exactly once); `409` `CONTACT_DISPATCH_SUSPENDED` while the process-wide or per-client dispatch gate is closed and `429` `CONTACT_QUEUE_FULL` while the pending pool is saturated — both restore the exact prior `PAUSED` snapshot — while a client at its `utiltools.contact.max-pending-submissions-per-client` budget is `429` `CONTACT_PENDING_LIMIT_EXCEEDED` with bounded details `limit` and `pending` and the same byte-identical `PAUSED` snapshot. A winning resume re-takes exactly one `pendingAttempts` slot, bumps the dispatch epoch and never charges the client quota a second time |
 | `POST` | `/api/v1/utils/contact/submissions/{id}/deadline/extend` | The operator exit from a deadline-failed submission: body `{ "attempt": n, "extensionSeconds": s, "reason": "..." }` (`attempt` `@NotNull`, `@Min(1)`; `extensionSeconds` `1..3600`; `reason` `1..200` printable non-control characters) fences the extension to one generation; atomically moves `deadlineAt` to `now + extensionSeconds`, extends `maxAttempts` to `attempt+1`, requeues `attempt+1` as `DISPATCHING` with a fresh lease and a new `CONTACT_SUBMIT` journal entry, increments the per-submission `deadlineExtensions` count bounded by `utiltools.contact.max-deadline-extensions` and appends exactly one payload-free `ContactDeadlineExtensionRecord` (`200`); `400` `VALIDATION_ERROR` before the service is entered; `404` `CONTACT_SUBMISSION_NOT_FOUND` for an unknown or already-purged id; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `FAILED` with `CONTACT_DEADLINE_EXCEEDED`, the generation is stale, the `deadlineAt` has not passed or the extension budget is spent; `409` `CONTACT_DISPATCH_SUSPENDED` while the process-wide or per-client dispatch gate is closed (no journal entry, no write); `429` `CONTACT_QUEUE_FULL`/`CONTACT_QUOTA_EXCEEDED` restores the exact prior `FAILED` snapshot, including the original `deadlineAt` and extension count |
 | `GET` | `/api/v1/utils/contact/submissions/deadline-extensions` | Read-only, payload-free listing of the bounded deadline-extension log newest first (capacity `100`, oldest record evicted first); optional `limit` (default `20`, clamped to `1..100`); returns the retained `ContactDeadlineExtensionRecord` rows (`submissionId`, `previousAttempt`, `attempt`, `previousDeadlineAt`, `newDeadlineAt`, `deadlineExtensions`, `reason`, `extendedAt`) with the effective `limit` and `capacity`, never mutates the registry, appends a record or opens a journal entry, and is not captured by `GET /{id}` |
+| `GET` | `/api/v1/utils/contact/submissions/delivery-quarantine` | Read-only, payload-free projection of the per-client delivery quarantine: effective `threshold`, `cooldownMs`, `maxTrackedClients`, the bounded aggregates (`trackedCount`, `openCount`, `halfOpenCount`, `probeInFlightCount`, `capacityRefusalCount`) and the entries keyed only by the opaque `quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen`, `probeInFlight`, `operatorResetCount`), oldest first and bounded by `utiltools.contact.delivery-quarantine-max-tracked-clients`; never exposes a client key or a submission payload, mutates nothing and opens no journal entry, and the literal `delivery-quarantine` segment resolves ahead of `GET /{id}` |
+| `POST` | `/api/v1/utils/contact/submissions/delivery-quarantine/reset` | The operator exit from an open per-client delivery quarantine: body `{ "quarantineId": "...", "reason": "..." }` (`quarantineId` 1..64 printable characters, `reason` 1..200 printable non-control characters) is `400` `VALIDATION_ERROR` before any lookup, so the route is no existence oracle; `200` with the closed entry (`consecutiveFailures` reset to `0`, `operatorResetCount` incremented, no client key and no submission payload); `404` `CONTACT_DELIVERY_QUARANTINE_NOT_FOUND` for an unknown, evicted or disabled-feature id; `409` `CONTACT_DELIVERY_QUARANTINE_CONFLICT` with `details.kind` `PROBE_IN_FLIGHT` for a `HALF_OPEN` entry owned by an in-flight probe or `NOT_QUARANTINED` for a `CLOSED` entry, both leaving the entry byte-identical |
 
 | `POST` | `/api/v1/utils/contact/submissions/{id}/heartbeat` | Renew a live `DISPATCHING` attempt's execution lease: body `{ "attempt": n }` (`@NotNull`, `@Min(1)`); `200` with the renewed `currentAttempt.lastHeartbeatAt` and `currentAttempt.executionLeaseExpiresAt`; `400` `BAD_REQUEST` for a missing or non-positive generation; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` when the row is not `DISPATCHING`, the generation is stale, the lease has already expired (a dead lease is never revived) or the submission is past its `deadlineAt`; journals one `CONTACT_HEARTBEAT` row |
 | `DELETE` | `/api/v1/utils/contact/submissions/{id}` | Withdraw a submission before the dispatcher starts: `200` with the `CANCELLED` snapshot; `404` `CONTACT_SUBMISSION_NOT_FOUND`; `409` `CONTACT_TRANSITION_CONFLICT` while dispatch is in flight or the row is terminal (`DELIVERED` / `FAILED`). A repeat cancel of an already-`CANCELLED` row is idempotent and re-answers `200` with its `CANCELLED` snapshot |
@@ -4771,6 +4773,33 @@ reservation, and leaves the submission row plus its idempotency mapping in place
 therefore keeps the row `DEAD_LETTERED` byte-for-byte and opens no orphaned journal entry, so the
 operator can simply repeat the call once capacity frees.
 
+**Per-client delivery quarantine.** Repeated delivery failures isolate one failing delivery identity
+instead of letting it consume its own attempts and retry-scanner turns. Consecutive
+current-generation dispatcher failures — `CONTACT_DISPATCH_FAILED` and
+`CONTACT_DELIVERY_LEASE_EXPIRED` only, never a refusal, an operator abort, a cancel or a stale
+completion — increment the client's `consecutiveFailures` under the existing `registryLock` and open
+its entry (`CLOSED` -> `OPEN`, whose opaque `quarantineId` is re-minted) at
+`utiltools.contact.delivery-quarantine-threshold` (default `0` = disabled: nothing tracked, nothing
+refused). While the entry is `OPEN` — and while a `HALF_OPEN` probe is already in flight — every
+non-idempotent admission path (submit, manual retry, redrive, deadline extension and the automatic
+retry scan) is refused side-effect free with `429` `CONTACT_DELIVERY_QUARANTINED` carrying
+`Retry-After` and the bounded `details` `quarantineId`, `retryAfterSeconds` and `threshold` — never a
+client key and never a submission payload — leaving the row, the idempotency mapping, the quota
+charge, the pending budget, the retry budget and the journal untouched. At or after `nextProbeAt`
+exactly one admission wins the `HALF_OPEN` probe and owns it with its
+`(submissionId, generation, epoch)` token; every concurrent admission for that client stays refused.
+Probe success closes the entry with `consecutiveFailures` reset to zero, probe failure reopens it with
+a fresh cooldown, and a rollback (quota, queue, pending or dispatch-gate refusal), a cancel, a pause
+or a deadline expiry each release the probe exactly once so a client can never be wedged. A late
+completion from a reaped, superseded or post-probe attempt matches neither the generation nor the
+probe token and therefore mutates nothing. The map is bounded by
+`utiltools.contact.delivery-quarantine-max-tracked-clients`; only `CLOSED` entries are evicted, and an
+excess failure for an untracked client is dropped and counted in `capacityRefusalCount` rather than
+evicting live `OPEN`/`HALF_OPEN` state. Operators read the state through
+`GET /api/v1/utils/contact/submissions/delivery-quarantine` and release one client through
+`POST /api/v1/utils/contact/submissions/delivery-quarantine/reset`; both are payload-free, keyed only
+by the opaque `quarantineId`, and open no journal entry.
+
 | Property | Default | Meaning |
 | :------- | :------ | :------ |
 | `utiltools.contact.retry-backoff-base-ms` / `-max-ms` | `1000` / `60000` | Capped exponential backoff for the automatic re-queue of a retryable `FAILED` attempt |
@@ -4782,6 +4811,9 @@ operator can simply repeat the call once capacity frees.
 | `utiltools.contact.purge-tombstone-capacity` | `100` | Capacity of the newest-first purge tombstone log written by `POST .../submissions/{id}/purge`; the oldest record is evicted first. Must be positive (startup fails otherwise) |
 | `utiltools.contact.default-deadline-seconds` | `0` | Server-side total-life bound applied when a request sends no `deadlineSeconds`. `0` disables the bound; a non-terminal row at `admittedAt + N` seconds fails with `CONTACT_DEADLINE_EXCEEDED`. Values outside `0..3600` fail startup |
 | `utiltools.contact.max-deadline-extensions` | `1` | Per-submission operator deadline-extension budget (`POST .../submissions/{id}/deadline/extend`). `0` disables the route (every call is `409` with no log record); negative values fail startup |
+| `utiltools.contact.delivery-quarantine-threshold` | `0` | Consecutive current-generation dispatcher failures (`CONTACT_DISPATCH_FAILED`, `CONTACT_DELIVERY_LEASE_EXPIRED`) that open one client's delivery quarantine; a quarantined client is refused with `429` `CONTACT_DELIVERY_QUARANTINED` plus `Retry-After`. `0` disables the feature (nothing tracked, nothing refused); must be `0` or within `1..100` (startup fails naming the property) |
+| `utiltools.contact.delivery-quarantine-cooldown-ms` | `30000` | Cooldown before an `OPEN` delivery quarantine becomes eligible for its single `HALF_OPEN` probe admission; must be within `0..3600000` (startup fails naming the property) |
+| `utiltools.contact.delivery-quarantine-max-tracked-clients` | `1024` | Capacity of the per-client delivery quarantine map; only `CLOSED` entries are evicted, a live `OPEN`/`HALF_OPEN` entry is never a victim, and an excess failure is dropped and counted in `capacityRefusalCount` instead of failing a delivery. Must be within `1..100000` (startup fails naming the property) |
 
 ---
 
@@ -5493,6 +5525,9 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | `409 CONFLICT` | `PASS_SUSPENSION_CONFLICT` | Duplicate suspend while a gate is active, resume with a stale token, or resume with no gate active; `details.kind` is `ALREADY_SUSPENDED` / `TOKEN_MISMATCH` / `NOT_SUSPENDED`, and the gate plus every pass row stay byte-identical |
 | `409 CONFLICT` | `CONTACT_DISPATCH_SUSPENDED` | A new non-idempotent contact admission (submit, retry, redrive or due automatic retry) while the dispatch gate is active: no attempt, journal entry, execution lease, quota charge, redrive budget or idempotency change; `details` carries `suspendedAt` only — no `suspensionId` and no `reason`. A same-key same-payload submit still answers its existing snapshot |
 | `409 CONFLICT` | `CONTACT_DISPATCH_GATE_CONFLICT` | Duplicate suspend while the gate is active, resume with a stale token, or resume with no gate active: `details.kind` is `ALREADY_SUSPENDED` / `TOKEN_MISMATCH` / `NOT_SUSPENDED` plus `details.suspendedAt`, and the gate snapshot stays unchanged |
+| `404 NOT_FOUND` | `CONTACT_DELIVERY_QUARANTINE_NOT_FOUND` | `POST /api/v1/utils/contact/submissions/delivery-quarantine/reset` names a `quarantineId` the registry does not know (unknown, evicted by capacity, or the feature is disabled); the response echoes only the supplied opaque id and never a client key |
+| `409 CONFLICT` | `CONTACT_DELIVERY_QUARANTINE_CONFLICT` | A reset that refuses because the entry cannot be released now: `details.kind` is `PROBE_IN_FLIGHT` (a `HALF_OPEN` probe is owned by an in-flight admission) or `NOT_QUARANTINED` (the entry is already `CLOSED`), and the entry plus its `operatorResetCount` stay byte-identical |
+| `429 TOO_MANY_REQUESTS` | `CONTACT_DELIVERY_QUARANTINED` | A non-idempotent contact admission (submit, retry, redrive, deadline extension or automatic retry-scanner admission) for a client whose delivery quarantine is `OPEN`, or `HALF_OPEN` with a probe already in flight; `Retry-After` is the positive integer `retryAfterSeconds` and `details` carries only `quarantineId`, `retryAfterSeconds` and `threshold` (never a client key), and the refusal mutates neither the row nor the idempotency, quota, pending, retry-budget or journal state |
 | `409 CONFLICT` | `REPLAY_CONFLICT` | Replay of a FAILED, non-deterministic, oversized, or still-PENDING entry, or a replay of an entry whose claim is already `IN_PROGRESS` (live lease) or was lost to a lease takeover |
 | `409 CONFLICT` | `JOB_RETRY_CONFLICT` | Retry of a `QUEUED`/`RUNNING`/`CANCELLING`/`COMPLETED`/`CANCELLED` batch job, or of a `FAILED` job whose `attempt` already equals `maxAttempts` |
 | `409 CONFLICT` | `IDEMPOTENCY_CONFLICT` | Batch job idempotency key reused with a different request payload |
