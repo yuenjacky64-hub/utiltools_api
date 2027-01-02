@@ -79,6 +79,8 @@ import com.example.utiltools.json.dto.JsonDiffRequest;
 import com.example.utiltools.json.dto.JsonDiffResponse;
 import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
 import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateRequest;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateResponse;
 import com.example.utiltools.json.dto.JsonEscapeRequest;
 import com.example.utiltools.json.dto.JsonEscapeResponse;
 import com.example.utiltools.json.dto.JsonFlattenRequest;
@@ -428,6 +430,11 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
         return record(OperationType.JSON_MERGE_PATCH, request, () -> jsonService.mergePatch(request));
     }
 
+    public JsonMergePatchGenerateResponse generateMergePatch(JsonMergePatchGenerateRequest request) {
+        return record(OperationType.JSON_MERGE_PATCH_GENERATE, request,
+                () -> jsonService.generateMergePatch(request));
+    }
+
     public JsonToCsvResponse toCsv(JsonToCsvRequest request) {
         return record(OperationType.JSON_TO_CSV, request, () -> jsonService.toCsv(request));
     }
@@ -614,6 +621,8 @@ public class AuditedOperations implements MaintenanceRejectionRecorder {
             case JSON_FLATTEN -> jsonService.flatten((JsonFlattenRequest) request);
             case JSON_UNFLATTEN -> jsonService.unflatten((JsonUnflattenRequest) request);
             case JSON_MERGE_PATCH -> jsonService.mergePatch((JsonMergePatchRequest) request);
+            case JSON_MERGE_PATCH_GENERATE -> jsonService.generateMergePatch(
+                    (JsonMergePatchGenerateRequest) request);
             case JSON_TO_CSV -> jsonService.toCsv((JsonToCsvRequest) request);
             case JSON_FROM_CSV -> jsonService.fromCsv((JsonFromCsvRequest) request);
             case JSON_CSV_TO_JSON -> jsonService.csvToJson((JsonCsvRequest) request);

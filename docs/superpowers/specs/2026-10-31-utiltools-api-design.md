@@ -62,6 +62,7 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/json/flatten` → `JsonFlattenResponse`, journal `JSON_FLATTEN`.
    - `POST /api/v1/utils/json/unflatten` → `JsonUnflattenResponse`, journal `JSON_UNFLATTEN`.
    - `POST /api/v1/utils/json/merge-patch` → `JsonMergePatchResponse`, journal `JSON_MERGE_PATCH`.
+   - `POST /api/v1/utils/json/merge-patch/generate` → `JsonMergePatchGenerateResponse`, journal `JSON_MERGE_PATCH_GENERATE`.
    - `POST /api/v1/utils/json/patch` → `JsonPatchResponse`, no journalled operation.
    - `POST /api/v1/utils/json/patch/generate` → `JsonGeneratePatchResponse`, journal `JSON_PATCH_GENERATE`.
    - `POST /api/v1/utils/json/pointer` → `JsonPointerResponse`, journal `JSON_POINTER`.
@@ -345,6 +346,8 @@ com.example.utiltools/
 │   │   ├── JsonFromNdjsonResponse.java
 │   │   ├── JsonGeneratePatchRequest.java
 │   │   ├── JsonGeneratePatchResponse.java
+│   │   ├── JsonMergePatchGenerateRequest.java
+│   │   ├── JsonMergePatchGenerateResponse.java
 │   │   ├── JsonMergePatchRequest.java
 │   │   ├── JsonMergePatchResponse.java
 │   │   ├── JsonPatchOperation.java
@@ -1055,6 +1058,7 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 109 | `POST /api/v1/utils/audit/entries/{id}/replay/resume` | `AuditController.resumeReplay` | `@PostMapping("/entries/{id}/replay/resume")` | `AuditReplayResumeRequest` | `AuditEntry` | `AUDIT_REPLAY_RESUME` |
 | 110 | `POST /api/v1/utils/crypto/uuid/v3` | `CryptoController.uuidV3` | `@PostMapping("/uuid/v3")` | `UuidV3Request` | `UuidV3Response` | `CRYPTO_UUID_V3` |
 | 111 | `POST /api/v1/utils/json/patch/generate` | `JsonController.generatePatch` | `@PostMapping("/patch/generate")` | `JsonGeneratePatchRequest` | `JsonGeneratePatchResponse` | `JSON_PATCH_GENERATE` |
+| 145 | `POST /api/v1/utils/json/merge-patch/generate` | `JsonController.generateMergePatch` | `@PostMapping("/merge-patch/generate")` | `JsonMergePatchGenerateRequest` | `JsonMergePatchGenerateResponse` | `JSON_MERGE_PATCH_GENERATE` |
 | 112 | `POST /api/v1/utils/crypto/base45` | `CryptoController.base45` | `@PostMapping("/base45")` | `Base45Request` | `Base45Response` | `CRYPTO_BASE45` |
 | 113 | `POST /api/v1/utils/crypto/jwt/verify` | `CryptoController.jwtVerify` | `@PostMapping("/jwt/verify")` | `JwtVerifyRequest` | `JwtVerifyResponse` | `CRYPTO_JWT_VERIFY` |
 | 114 | `POST /api/v1/utils/crypto/jwt/sign` | `CryptoController.jwtSign` | `@PostMapping("/jwt/sign")` | `JwtSignRequest` | `JwtSignResponse` | `CRYPTO_JWT_SIGN` |
@@ -1120,6 +1124,19 @@ and `summary`; `jsonA` and `jsonB` are each capped at 1,000,000 characters (`400
 that cap). Malformed JSON, a document nested deeper than 64 levels, or more than 100 generated operations
 return 400 BAD_REQUEST.
 
+The merge-patch generation route is documented for the same reason.
+`POST /api/v1/utils/json/merge-patch/generate` answers `200` with `patch` (the deterministic RFC 7396
+merge-patch document that turns `jsonA` into `jsonB`, applicable through
+`POST /api/v1/utils/json/merge-patch`) and `changed`; `jsonA` and `jsonB` are each capped at 1,000,000
+characters (`400 VALIDATION_ERROR` past that cap). Identical objects answer `{}` with `changed=false`, while
+identical non-object roots answer an applicable replacement. Malformed JSON and a document nested deeper
+than 64 levels return 400 BAD_REQUEST. Because RFC 7396 `null` means delete rather than set, a `jsonB` that
+would need a member created with JSON `null` (a key absent from `jsonA` but `null` in `jsonB`, or a `null`
+nested inside an object replacement) is refused with 400 BAD_REQUEST carrying
+`merge patch cannot represent null at <pointer>: RFC 7396 null means delete rather than set`; deleting an
+existing `jsonA` member and a `null` inside an array replacement stay legal. An accepted call is journalled
+as `JSON_MERGE_PATCH_GENERATE` and replays to the identical patch.
+
 ### 4.4 Journalled operation catalogue
 Every `OperationType` constant, its determinism flag and the route that emits it. Constants with no route are listed
 explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --ops`.
@@ -1162,6 +1179,7 @@ explicitly rather than dropped. Verified by `bash tools/check_design_spec.sh --o
 | `JSON_FLATTEN` | true | `POST /api/v1/utils/json/flatten` |
 | `JSON_UNFLATTEN` | true | `POST /api/v1/utils/json/unflatten` |
 | `JSON_MERGE_PATCH` | true | `POST /api/v1/utils/json/merge-patch` |
+| `JSON_MERGE_PATCH_GENERATE` | true | `POST /api/v1/utils/json/merge-patch/generate` |
 | `JSON_TO_CSV` | true | `POST /api/v1/utils/json/to-csv` |
 | `JSON_FROM_CSV` | true | `POST /api/v1/utils/json/from-csv` |
 | `JSON_CSV_TO_JSON` | true | `POST /api/v1/utils/json/csv-to-json` |

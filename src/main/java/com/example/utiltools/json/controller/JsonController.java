@@ -20,6 +20,8 @@ import com.example.utiltools.json.dto.JsonFromNdjsonRequest;
 import com.example.utiltools.json.dto.JsonFromNdjsonResponse;
 import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
 import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateRequest;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateResponse;
 import com.example.utiltools.json.dto.JsonMergePatchRequest;
 import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPatchRequest;
@@ -132,6 +134,30 @@ public class JsonController {
     public ApiResponse<JsonMergePatchResponse> mergePatch(@Valid @RequestBody JsonMergePatchRequest request) {
         JsonMergePatchResponse result = auditedOperations.mergePatch(request);
         return ApiResponse.success(result, "JSON merge patch applied successfully");
+    }
+
+    @PostMapping("/merge-patch/generate")
+    @Operation(summary = "Generate the RFC 7396 JSON merge patch between two documents",
+            description = "Compares jsonA with jsonB and returns the deterministic RFC 7396 merge-patch "
+                    + "document that turns jsonA into jsonB as patch, plus changed. Two objects recurse: a "
+                    + "member both documents carry with an equal value is omitted, an added or changed "
+                    + "member is emitted in jsonB order, a member only jsonA carries becomes a null "
+                    + "deletion in jsonA order, and arrays and scalars replace the target value wholesale. "
+                    + "A non-object root on either side answers jsonB as a whole-document replacement, so "
+                    + "identical objects answer {} with changed=false and identical non-object roots answer "
+                    + "an applicable replacement with changed=false. Because RFC 7396 null means delete "
+                    + "rather than set, a jsonB that would need a member created with JSON null (a key "
+                    + "absent from jsonA but null in jsonB, or a null nested inside an object replacement) "
+                    + "is refused with 400 BAD_REQUEST; deleting an existing jsonA member and a null inside "
+                    + "an array replacement stay legal. Malformed jsonA or jsonB and a document nested "
+                    + "deeper than 64 levels return 400 BAD_REQUEST. An accepted call is journalled as "
+                    + "JSON_MERGE_PATCH_GENERATE and replays to the same patch. "
+                    + "A jsonA or jsonB field longer than 1000000 characters is rejected with "
+                    + "400 VALIDATION_ERROR.")
+    public ApiResponse<JsonMergePatchGenerateResponse> generateMergePatch(
+            @Valid @RequestBody JsonMergePatchGenerateRequest request) {
+        JsonMergePatchGenerateResponse result = auditedOperations.generateMergePatch(request);
+        return ApiResponse.success(result, "JSON merge patch generated successfully");
     }
 
     @PostMapping("/patch")

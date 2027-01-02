@@ -985,6 +985,178 @@ class JsonControllerTest {
         return new ObjectMapper().writeValueAsString(payload);
     }
 
+    // --- POST /api/v1/utils/json/merge-patch/generate (UTILTOOLS-255) -----------------------------
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/merge-patch/generate - returns the patch and round-trips through /merge-patch")
+    void generateMergePatchReturnsEnvelopeAndRoundTripsThroughMergePatch() throws Exception {
+        String jsonA = "{\"keep\":1,\"gone\":true,\"nested\":{\"x\":1,\"same\":2},\"list\":[1,2]}";
+        String jsonB = "{\"keep\":1,\"fresh\":\"v\",\"nested\":{\"x\":2,\"same\":2},\"list\":[1]}";
+
+        String generated = mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody(jsonA, jsonB)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("JSON merge patch generated successfully"))
+                .andExpect(jsonPath("$.data.changed").value(true))
+                .andReturn().getResponse().getContentAsString();
+
+        JsonNode data = new ObjectMapper().readTree(generated).path("data");
+        assertThat(data.path("patch")).isEqualTo(new ObjectMapper().readTree(
+                "{\"fresh\":\"v\",\"nested\":{\"x\":2},\"list\":[1],\"gone\":null}"));
+
+        String applied = mockMvc.perform(post("/api/v1/utils/json/merge-patch")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mergePatchBody(jsonA, data.path("patch"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.changed").value(true))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(new ObjectMapper().readTree(applied).path("data").path("resultJson"))
+                .isEqualTo(new ObjectMapper().readTree(jsonB));
+
+        String rootGenerated = mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{\"a\":1}", "[1,2]")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.patch[0]").value(1))
+                .andExpect(jsonPath("$.data.changed").value(true))
+                .andReturn().getResponse().getContentAsString();
+        JsonNode rootPatch = new ObjectMapper().readTree(rootGenerated).path("data").path("patch");
+        String rootApplied = mockMvc.perform(post("/api/v1/utils/json/merge-patch")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mergePatchBody("{\"a\":1}", rootPatch)))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(new ObjectMapper().readTree(rootApplied).path("data").path("resultJson"))
+                .isEqualTo(new ObjectMapper().readTree("[1,2]"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/merge-patch/generate - journals JSON_MERGE_PATCH_GENERATE and replays identically")
+    void generateMergePatchJournalsAndReplaysIdentically() throws Exception {
+        String body = generateBody("{\"a\":1,\"b\":2}", "{\"a\":1,\"b\":3,\"c\":{\"d\":4}}");
+
+        String first = mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.operation == 'JSON_MERGE_PATCH_GENERATE')]").exists())
+                .andReturn().getResponse().getContentAsString();
+        String entryId = entryIdOf(entries, "JSON_MERGE_PATCH_GENERATE");
+        int entryCount = new ObjectMapper().readTree(entries).path("data").size();
+
+        mockMvc.perform(post("/api/v1/utils/audit/entries/{id}/replay", entryId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.replay.state").value("VERIFIED"));
+
+        JsonNode afterEntries = new ObjectMapper()
+                .readTree(mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString())
+                .path("data");
+        assertThat(afterEntries.size()).isEqualTo(entryCount);
+        for (JsonNode entry : afterEntries) {
+            if (entryId.equals(entry.path("id").asText())) {
+                assertThat(entry.path("operation").asText()).isEqualTo("JSON_MERGE_PATCH_GENERATE");
+                assertThat(entry.path("state").asText()).isEqualTo("SUCCEEDED");
+            }
+        }
+
+        String second = mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(new ObjectMapper().readTree(second).path("data"))
+                .isEqualTo(new ObjectMapper().readTree(first).path("data"));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/json/merge-patch/generate - rejects unrepresentable nulls and invalid input")
+    void generateMergePatchRejectsUnrepresentableNullAndInvalidInput() throws Exception {
+        int succeededBefore = succeededMergePatchGenerateEntries();
+
+        mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jsonA\": \"\", \"jsonB\": \"{}\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]", containsString("jsonA is required")));
+
+        mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("a".repeat(1000001), "{}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details[0]",
+                        containsString("jsonA content must be at most 1000000 characters")));
+
+        mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{\"a\":1}", "{\"a\":1,\"c\":null}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("merge patch cannot represent null at /c")))
+                .andExpect(jsonPath("$.message",
+                        containsString("RFC 7396 null means delete rather than set")));
+
+        mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{", "{}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("Invalid JSON content in jsonA:")));
+
+        mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody("{}", "[1,")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("Invalid JSON content in jsonB:")));
+
+        StringBuilder deep = new StringBuilder("1");
+        for (int i = 0; i < 64; i++) {
+            deep.insert(0, "{\"k\":").append('}');
+        }
+        mockMvc.perform(post("/api/v1/utils/json/merge-patch/generate")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(generateBody(deep.toString(), "{}")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message", containsString("jsonA depth must not exceed 64")));
+
+        // No refusal may leave a SUCCEEDED JSON_MERGE_PATCH_GENERATE entry behind.
+        assertThat(succeededMergePatchGenerateEntries()).isEqualTo(succeededBefore);
+    }
+
+    private static String mergePatchBody(String json, JsonNode patch) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        var body = mapper.createObjectNode();
+        body.put("json", json);
+        body.put("patch", patch.toString());
+        return body.toString();
+    }
+
+    private int succeededMergePatchGenerateEntries() throws Exception {
+        String entries = mockMvc.perform(get("/api/v1/utils/audit/entries"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        int succeeded = 0;
+        for (JsonNode entry : new ObjectMapper().readTree(entries).path("data")) {
+            if ("JSON_MERGE_PATCH_GENERATE".equals(entry.path("operation").asText())
+                    && "SUCCEEDED".equals(entry.path("state").asText())) {
+                succeeded++;
+            }
+        }
+        return succeeded;
+    }
+
     @Test
     @DisplayName("POST /api/v1/utils/json/to-csv - should export an array of flat objects as RFC 4180 CSV")
     void shouldConvertJsonArrayToCsv() throws Exception {

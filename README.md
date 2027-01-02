@@ -2,7 +2,7 @@
 
 [![Java](https://img.shields.io/badge/Java-21%20LTS-orange.svg?logo=openjdk)](https://openjdk.org/projects/jdk/21/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4%20(3.4.2)-brightgreen.svg?logo=springboot)](https://spring.io/projects/spring-boot)
-[![Build & Tests](https://img.shields.io/badge/Tests-1875%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
+[![Build & Tests](https://img.shields.io/badge/Tests-1884%20Passed%20(100%25)-success.svg)](https://junit.org/junit5/)
 [![OpenAPI](https://img.shields.io/badge/OpenAPI-3.0%20%2F%20Swagger%20UI-blue.svg?logo=swagger)](http://localhost:8080/swagger-ui/index.html)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
@@ -69,7 +69,7 @@ flowchart TD
 - **Framework**: **Spring Boot 4** (`spring-boot-starter-web`, `spring-boot-starter-validation`)
 - **JSON Processing**: Jackson (`ObjectMapper`) & Jayway `json-path`
 - **Documentation**: OpenAPI 3.0 & Swagger UI (`springdoc-openapi-starter-webmvc-ui`)
-- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1875 unit and integration tests)
+- **Testing**: JUnit 5, MockMvc, AssertJ (100% test pass rate across 1884 unit and integration tests)
 
 ---
 
@@ -193,6 +193,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/json/patch` | Apply an ordered RFC 6902-style patch atomically, with reverse-order rollback and audit; `json` is capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/patch/generate` | Generate the deterministic RFC 6902 `add`/`remove`/`replace` operations that turn `jsonA` into `jsonB` (objects by member, arrays by index with highest-first trailing removals and ascending appends, `replace` for scalar/type changes including the `""` root, RFC 6901 `~0`/`~1` key escaping, 100-operation cap, both documents fenced at depth 64), returning `operations`, `operationCount` and `summary`, journalled as `JSON_PATCH_GENERATE`; `jsonA` and `jsonB` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/merge-patch` | Apply an RFC 7396 merge-patch document (`null` deletes, objects merge recursively, arrays/scalars replace) as a journalled `JSON_MERGE_PATCH`; `json` and `patch` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
+| `POST` | `/api/v1/utils/json/merge-patch/generate` | Generate the deterministic RFC 7396 merge-patch document that turns `jsonA` into `jsonB` (both objects recurse: equal members omitted, added or changed members in `jsonB` order, `jsonA`-only members as `null` deletions in `jsonA` order, arrays and scalars replaced wholesale, non-object roots answered as a whole-document replacement), returning `patch` and `changed`, journalled as `JSON_MERGE_PATCH_GENERATE`; a `jsonB` needing a member created with JSON `null` is refused with `400 BAD_REQUEST` (RFC 7396 `null` means delete), both documents are fenced at depth 64, and `jsonA` and `jsonB` are capped at 1,000,000 characters (`400 VALIDATION_ERROR` past it) |
 | `POST` | `/api/v1/utils/json/to-ndjson` | Export a JSON array as NDJSON / JSON Lines: one compact value per line, `lineCount` and `sizeBytes`, journalled as `JSON_TO_NDJSON` |
 | `POST` | `/api/v1/utils/json/from-ndjson` | Import NDJSON / JSON Lines into a JSON array: blank lines and CRLF tolerated, errors name the 1-based line number, 10000-record bound, journalled as `JSON_FROM_NDJSON` |
 | `POST` | `/api/v1/utils/json/csv-to-json` | Import CSV into a JSON array of objects with an optional `delimiter` and optional `headerMapping` header renames; first record supplies the keys, malformed CSV returns 400; journalled as `JSON_CSV_TO_JSON` |
