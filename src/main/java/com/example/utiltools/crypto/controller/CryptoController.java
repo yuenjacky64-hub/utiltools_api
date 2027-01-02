@@ -93,7 +93,7 @@ public class CryptoController {
     }
 
     @PostMapping("/base64")
-    @Operation(summary = "Encode or decode Base64 strings", description = "Supports standard Base64 and URL-safe Base64 with UTF-8 encoding")
+    @Operation(summary = "Encode or decode Base64 strings", description = "Supports standard Base64 and URL-safe Base64 with UTF-8 encoding; a decode whose bytes are not valid UTF-8 is rejected with 400 BAD_REQUEST")
     public ApiResponse<Base64Response> base64(@Valid @RequestBody Base64Request request) {
         Base64Response result = auditedOperations.base64(request);
         return ApiResponse.success(result, "Base64 operation completed successfully");
