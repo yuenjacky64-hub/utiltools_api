@@ -129,6 +129,14 @@ public class BatchHashJobService {
     /** Error recorded on a non-terminal job the {@code @PreDestroy} drain failed on the way down. */
     public static final String JOB_SHUTDOWN = "JOB_SHUTDOWN";
 
+    /**
+     * Error recorded on a {@code PAUSED} job whose operator pause outlived the configured
+     * {@code utiltools.jobs.max-pause-seconds} bound (REQ-03). Distinct from
+     * {@link #JOB_DEADLINE_EXCEEDED}: the frozen total-life deadline never fires on a paused job,
+     * and the retained checkpoint stays a valid retry point.
+     */
+    public static final String JOB_PAUSE_EXPIRED = "JOB_PAUSE_EXPIRED";
+
     /** Grace window the drain waits for in-flight work when the property is not configured. */
     public static final long DEFAULT_SHUTDOWN_GRACE_SECONDS = 30L;
 
@@ -162,6 +170,11 @@ public class BatchHashJobService {
      * regardless of which client owns each lane entry (INV-EXF-4).
      */
     static final int DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT = 0;
+    /**
+     * Bound on how long a job may stay {@code PAUSED} when the property is not configured (REQ-01):
+     * {@code 0} disables the bound, so the reaper keeps skipping every {@code PAUSED} row.
+     */
+    static final long DEFAULT_MAX_PAUSE_SECONDS = 0L;
     /**
      * Correlation id installed on the redriven attempt's admission: a fixed constant, so no caller
      * text reaches the journal descriptor of an attempt nobody submitted.
@@ -274,6 +287,11 @@ public class BatchHashJobService {
      * bound a per-client suspend is refused and no live gate is evicted.
      */
     private final int maxClientAdmissionGates;
+    /**
+     * Bound on the age of a {@code PAUSED} job (REQ-02); {@code 0} disables the bound. A positive
+     * value lets the reaper expire a pause at {@code pausedAt + maxPauseSeconds <= now}.
+     */
+    private final long maxPauseSeconds;
     private final long executionLeaseSeconds;
     private final long executionReaperIntervalMs;
     private final long shutdownGraceSeconds;
@@ -500,6 +518,7 @@ public class BatchHashJobService {
             @Value("${utiltools.jobs.max-redrives:3}") int maxRedrives,
             @Value("${utiltools.jobs.max-running-jobs-per-client:0}") int maxRunningJobsPerClient,
             @Value("${utiltools.jobs.max-client-admission-gates:100}") int maxClientAdmissionGates,
+            @Value("${utiltools.jobs.max-pause-seconds:0}") long maxPauseSeconds,
             Clock clock) {
         this.cryptoService = cryptoService;
         this.workerCount = workerCount;
@@ -567,6 +586,12 @@ public class BatchHashJobService {
                     "utiltools.jobs.max-client-admission-gates must be positive, was "
                             + maxClientAdmissionGates);
         }
+        // 0 is legal and disables the bound, leaving a PAUSED job untouched at any age; a negative
+        // bound would invert the comparison, so it is rejected loudly at startup (REQ-01).
+        if (maxPauseSeconds < 0) {
+            throw new IllegalArgumentException(
+                    "utiltools.jobs.max-pause-seconds must not be negative, was " + maxPauseSeconds);
+        }
         this.executionLeaseSeconds = executionLeaseSeconds;
         this.executionReaperIntervalMs = executionReaperIntervalMs;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
@@ -577,6 +602,7 @@ public class BatchHashJobService {
         this.maxRedrives = maxRedrives;
         this.maxRunningJobsPerClient = maxRunningJobsPerClient;
         this.maxClientAdmissionGates = maxClientAdmissionGates;
+        this.maxPauseSeconds = maxPauseSeconds;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity), new ThreadPoolExecutor.AbortPolicy());
@@ -601,7 +627,8 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 DEFAULT_MAX_REDRIVES, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
-                DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                clock);
     }
 
     /**
@@ -745,7 +772,8 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
-                DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                clock);
     }
 
     /**
@@ -762,7 +790,8 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
-                DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                clock);
         this.journal = journal;
     }
 
@@ -780,7 +809,8 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
+                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                clock);
     }
 
     /**
@@ -796,7 +826,8 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, clock);
+                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                clock);
         this.journal = journal;
     }
 
@@ -815,7 +846,26 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, clock);
+                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates,
+                DEFAULT_MAX_PAUSE_SECONDS, clock);
+        this.journal = journal;
+    }
+
+    /**
+     * Test convenience: an explicit {@code utiltools.jobs.max-pause-seconds} bound and journal, so a
+     * test can exercise the bounded-pause expiry without a Spring context. Unannotated on purpose -
+     * Spring must keep selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            int maxRunningJobsPerClient, int maxClientAdmissionGates, long maxPauseSeconds,
+            Clock clock, AuditJournalService journal) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, maxPauseSeconds, clock);
         this.journal = journal;
     }
 
@@ -2502,6 +2552,13 @@ public class BatchHashJobService {
         }
         // Cheap fail-fast before the reservation, mirroring redrive: a resume that cannot succeed
         // must not briefly expose a spurious 429 window to concurrent submissions by the same client.
+        // REQ-04 (site 1, outside every monitor): at or past the inclusive pause boundary expiry wins
+        // over resume, whether or not the scheduled sweep has already fired. The terminal write, its
+        // claim-once release and the retained-row cap are taken here so the lock order is never
+        // reversed, and the refusal below reports the guaranteed post-expiry snapshot (FAILED).
+        if (expirePausedBoundary(job, expectedAttempt)) {
+            throw new JobPauseConflictException(job.jobId, JobStatus.FAILED, job.attempt);
+        }
         synchronized (job) {
             if (jobs.get(job.jobId) != job) {
                 throw new JobNotFoundException(job.jobId);
@@ -2521,41 +2578,51 @@ public class BatchHashJobService {
                 if (jobs.get(job.jobId) != job) {
                     throw new JobNotFoundException(job.jobId);
                 }
-                if (!resumeEligible(job, expectedAttempt)) {
-                    throw new JobPauseConflictException(job.jobId, job.status, job.attempt);
-                }
-                FailedState before = FailedState.of(job);
-                Instant now = Instant.now(clock);
-                job.status = JobStatus.QUEUED;
-                // REQ-04: the deadline clock was frozen for exactly the paused duration, so the bound
-                // is credited by it; an unbounded job keeps its null deadline.
-                if (job.deadlineAt != null && job.pausedAt != null) {
-                    job.deadlineAt = job.deadlineAt.plus(Duration.between(job.pausedAt, now));
-                }
-                job.pausedAt = null;
-                job.startedAt = null; // the attempt re-enters the lane: admission re-stamps startedAt
-                job.completedAt = null;
-                job.error = null;
-                // Correlated to the resume caller, exactly as retry/redrive are. The attempt number is
-                // deliberately not incremented, so the fence value and the history row stay the same
-                // and the retained checkpoint is the resume point.
-                String previousRequestId = job.attemptRequestIds.get(job.attempt);
-                job.attemptRequestIds.put(job.attempt, requestId);
-                if (!enqueue(job, job.attempt)) {
-                    // REQ-04: the refusal restores pausedAt, deadlineAt and every other field byte for
-                    // byte and leaves no lane entry behind. The failed caller's request correlation is
-                    // dropped too, so a 429'd resume leaves no trace on the attempt.
-                    before.restore(job);
-                    if (previousRequestId == null) {
-                        job.attemptRequestIds.remove(job.attempt);
-                    } else {
-                        job.attemptRequestIds.put(job.attempt, previousRequestId);
+                // REQ-04 (site 2): the boundary is re-evaluated under the authoritative monitor, so a
+                // pause window that elapsed while the reservation was being taken still expires the
+                // job instead of resuming it. The terminal write itself runs after this block, so the
+                // claim-once release and the retained-row cap cannot reverse registryLock -> monitor.
+                if (!pauseAgePassed(job, Instant.now(clock))) {
+                    if (!resumeEligible(job, expectedAttempt)) {
+                        throw new JobPauseConflictException(job.jobId, job.status, job.attempt);
                     }
-                    throw jobQueueFull();
+                    FailedState before = FailedState.of(job);
+                    Instant now = Instant.now(clock);
+                    job.status = JobStatus.QUEUED;
+                    // REQ-04: the deadline clock was frozen for exactly the paused duration, so the bound
+                    // is credited by it; an unbounded job keeps its null deadline.
+                    if (job.deadlineAt != null && job.pausedAt != null) {
+                        job.deadlineAt = job.deadlineAt.plus(Duration.between(job.pausedAt, now));
+                    }
+                    job.pausedAt = null;
+                    job.startedAt = null; // the attempt re-enters the lane: admission re-stamps startedAt
+                    job.completedAt = null;
+                    job.error = null;
+                    // Correlated to the resume caller, exactly as retry/redrive are. The attempt number is
+                    // deliberately not incremented, so the fence value and the history row stay the same
+                    // and the retained checkpoint is the resume point.
+                    String previousRequestId = job.attemptRequestIds.get(job.attempt);
+                    job.attemptRequestIds.put(job.attempt, requestId);
+                    if (!enqueue(job, job.attempt)) {
+                        // REQ-04: the refusal restores pausedAt, deadlineAt and every other field byte for
+                        // byte and leaves no lane entry behind. The failed caller's request correlation is
+                        // dropped too, so a 429'd resume leaves no trace on the attempt.
+                        before.restore(job);
+                        if (previousRequestId == null) {
+                            job.attemptRequestIds.remove(job.attempt);
+                        } else {
+                            job.attemptRequestIds.put(job.attempt, previousRequestId);
+                        }
+                        throw jobQueueFull();
+                    }
+                    keepReservation = true; // only an accepted resume keeps the re-reserved unit
+                    return snapshot(job); // QUEUED, pausedAt null, deadline credited
                 }
-                keepReservation = true; // only an accepted resume keeps the re-reserved unit
-                return snapshot(job); // QUEUED, pausedAt null, deadline credited
             }
+            // REQ-04 (site 2): reached only when the pause window elapsed, so expiry wins here too and
+            // the caller sees the same byte-identical 409 it would have seen had the sweep won first.
+            expirePausedBoundary(job, expectedAttempt);
+            throw new JobPauseConflictException(job.jobId, JobStatus.FAILED, job.attempt);
         } finally {
             if (!keepReservation) {
                 // A refused (404/409/429) resume must hand the capacity unit back here, outside every
@@ -3016,6 +3083,79 @@ public class BatchHashJobService {
     }
 
     /**
+     * True when a {@code PAUSED} job's pause window is bounded and has elapsed at {@code now}
+     * ({@code REQ-02}). Inclusive boundary: {@code pausedAt + maxPauseSeconds <= now}.
+     *
+     * <p>{@code maxPauseSeconds <= 0} short-circuits to {@code false}, so the default is a provable
+     * no-op, and the status guard keeps a {@code PAUSING} row from being expired by pause age even
+     * though it carries a {@code pausedAt}. The frozen {@code deadlineAt}, the lease and the
+     * heartbeat are deliberately never read here.</p>
+     */
+    private boolean pauseAgePassed(MutableJob job, Instant now) {
+        return maxPauseSeconds > 0
+                && job.status == JobStatus.PAUSED
+                && job.pausedAt != null
+                && Duration.between(job.pausedAt, now)
+                        .compareTo(Duration.ofSeconds(maxPauseSeconds)) >= 0;
+    }
+
+    /**
+     * Writes the single {@code PAUSED -> FAILED} / {@link #JOB_PAUSE_EXPIRED} transition
+     * ({@code REQ-03}). The caller must already hold the job monitor and must have re-checked
+     * {@code job.status == PAUSED}, so the terminal write, the attempt upsert, the audit close and
+     * the quota claim cannot be split by a concurrent writer.
+     *
+     * <p>The attempt number is never incremented and the checkpoint, the per-item success/failure
+     * indices and the item errors are left alone, so an ordinary {@code retry} resumes at the first
+     * uncommitted index. {@code results} stays null, so an expired pause never publishes a partial
+     * digest. A {@code PAUSED} job already returned its capacity unit and its running slot at pause
+     * time, so {@link #claimReservation(MutableJob)} can only take the quota bit.</p>
+     *
+     * @return the claim mask of the reservations this call took ({@code 0} when another writer had
+     *         already claimed them); the caller releases exactly those after leaving the monitor
+     */
+    private int failPauseExpiredLocked(MutableJob job, Instant now) {
+        job.status = JobStatus.FAILED;
+        job.error = JOB_PAUSE_EXPIRED;
+        job.completedAt = now;
+        job.results = null; // no partial digest is ever published
+        job.pausedAt = null; // terminal: no pause projection survives
+        job.executionLeaseExpiresAt = null;
+        job.lastHeartbeatAt = null;
+        // In-place upsert of this attempt's only history row: PAUSED -> FAILED at the same attempt
+        // number, so the snapshot, the history and the audit trail can never disagree.
+        recordAttempt(job, job.attempt, JobStatus.FAILED, job.startedAt, now, JOB_PAUSE_EXPIRED);
+        // Closes the entry this attempt opened and drops its id: one journal row. A job paused from
+        // QUEUED never opened one, so this is a silent no-op and no orphan row is created.
+        failQuietly(job, job.attempt, JOB_PAUSE_EXPIRED);
+        return claimReservation(job);
+    }
+
+    /**
+     * Expires a {@code PAUSED} job whose pause window has elapsed at the current clock instant,
+     * releasing the claimed reservation after the monitor block ({@code REQ-04}). Used by
+     * {@link #resume} so expiry wins at the inclusive boundary whether or not the scheduled sweep has
+     * already fired.
+     *
+     * @return {@code true} when this call wrote the terminal row
+     */
+    private boolean expirePausedBoundary(MutableJob job, int expectedAttempt) {
+        int released;
+        synchronized (job) {
+            if (job.status != JobStatus.PAUSED || job.attempt != expectedAttempt
+                    || !pauseAgePassed(job, Instant.now(clock))) {
+                return false;
+            }
+            released = failPauseExpiredLocked(job, Instant.now(clock));
+        }
+        if (released != 0) {
+            releaseReservation(job, released); // after the monitor block (REQ-08)
+            enforceRetainedJobCap(); // outside the monitor: registryLock -> job monitor, never reverse
+        }
+        return true;
+    }
+
+    /**
      * Writes the single non-terminal -> {@code FAILED} / {@link #JOB_DEADLINE_EXCEEDED} transition.
      * The caller must already hold the job monitor, so the terminal write, the attempt upsert, the
      * audit close and the reservation claim can never be split by a concurrent writer.
@@ -3414,11 +3554,20 @@ public class BatchHashJobService {
                         // slot; one that was purely queued holds none, so the claim is a no-op there.
                         runningReleased = claimRunningSlotLocked(job, job.attempt);
                         reaped++;
+                    } else if (job.status == JobStatus.PAUSED) {
+                        // REQ-02: an abandoned pause is bounded by pause age only. A PAUSED job holds no
+                        // lease, no heartbeat, no running slot, no capacity unit and a frozen deadlineAt,
+                        // so neither the deadline nor the lease arms above can apply to it.
+                        if (!pauseAgePassed(job, now)) {
+                            continue; // bound disabled, or still inside the pause window
+                        }
+                        // REQ-03: one terminal write, the attempt row upserted in place and the journal
+                        // entry closed once; the quota bit is the only reservation this can claim, since
+                        // the capacity unit and the running slot went back at pause time.
+                        released = failPauseExpiredLocked(job, now);
+                        reaped++;
                     } else {
-                        // REQ-05: a PAUSED job is skipped outright - it holds no lease, no heartbeat,
-                        // no running slot and no capacity unit, so neither bound can fire, and its
-                        // deadline clock is frozen until a resume credits the paused duration. Terminal
-                        // jobs are already settled.
+                        // REQ-05: terminal jobs are already settled.
                         continue;
                     }
                 }

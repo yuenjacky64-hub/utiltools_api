@@ -285,7 +285,7 @@ class ContactDispatchGateConcurrencyTest {
                     start.await();
                     for (int n = 0; n < 2; n++) {
                         final int attemptIndex = n;
-                        race.attempt(() -> service.submit(
+                        race.submitAttempt(() -> service.submit(
                                 request("k-alpha-race-" + id + "-" + attemptIndex, "racing suspend"),
                                 "client-alpha"));
                     }
@@ -311,6 +311,7 @@ class ContactDispatchGateConcurrencyTest {
             Instant gateAt = gate.suspendedAt();
 
             int alphaAdmitted = 0;
+            int alphaSubmitted = 0;
             int alphaRefused = 0;
             for (Future<Race> outcome : alphaRaces) {
                 Race race = outcome.get(30, TimeUnit.SECONDS);
@@ -319,6 +320,9 @@ class ContactDispatchGateConcurrencyTest {
                             .isEqualTo(ContactStatus.DISPATCHING);
                     alphaAdmitted++;
                 }
+                // Only an admitted submit adds a registry row: an admitted retry or redrive
+                // re-admits the candidate row that was already registered before the race.
+                alphaSubmitted += race.admittedSubmits.size();
                 for (Throwable thrown : race.refused) {
                     assertThat(thrown).isInstanceOf(ContactDispatchSuspendedException.class);
                     assertThat(((ContactDispatchSuspendedException) thrown).suspendedAt())
@@ -342,7 +346,7 @@ class ContactDispatchGateConcurrencyTest {
             }
             assertThat(betaAdmitted).isEqualTo(threads * 4);
             assertThat(submissionRegistry())
-                    .hasSize(preRaceRows + alphaAdmitted + betaAdmitted);
+                    .hasSize(preRaceRows + alphaSubmitted + betaAdmitted);
 
             // ---- After the suspend returned: nothing more is admitted for that client.
             int rowsAtGate = submissionRegistry().size();
@@ -419,11 +423,23 @@ class ContactDispatchGateConcurrencyTest {
     /** One racing thread's outcome: what it admitted and what was refused. */
     private static final class Race {
         final List<ContactSubmissionResponse> admitted = new ArrayList<>();
+        /** The admitted attempts that created a registry row (submit only, not retry/redrive). */
+        final List<ContactSubmissionResponse> admittedSubmits = new ArrayList<>();
         final List<Throwable> refused = new ArrayList<>();
 
         void attempt(java.util.function.Supplier<ContactSubmissionResponse> call) {
             try {
                 admitted.add(call.get());
+            } catch (Throwable thrown) {
+                refused.add(thrown);
+            }
+        }
+
+        void submitAttempt(java.util.function.Supplier<ContactSubmissionResponse> call) {
+            try {
+                ContactSubmissionResponse response = call.get();
+                admitted.add(response);
+                admittedSubmits.add(response);
             } catch (Throwable thrown) {
                 refused.add(thrown);
             }
