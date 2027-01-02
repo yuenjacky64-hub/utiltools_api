@@ -1096,6 +1096,7 @@ class BatchJobControllerTest {
     private static final long AUTO_FAILOVER_LEASE_SECONDS = 30L;
     private static final long AUTO_FAILOVER_AWAIT_SECONDS = 10L;
     private static final String REDRIVEN_JOB_ID = "job-redriven-1";
+    private static final String RESTARTED_JOB_ID = "job-restarted-1";
     private static final String PRE_FEATURE_JOB_ID = "job-pre-feature-1";
 
     /**
@@ -1743,6 +1744,256 @@ class BatchJobControllerTest {
             crypto.release("wedge");
             local.shutdown();
         }
+    }
+
+    /**
+     * DOD-04 / REQ-01: every status of POST /{jobId}/restart - 400 VALIDATION_ERROR on an invalid
+     * fence or reason, 404 JOB_NOT_FOUND on an unknown id, 409 JOB_RESTART_CONFLICT with a
+     * byte-identical snapshot on a non-CANCELLED row, 202 with the requeued attempt+1 snapshot on a
+     * real CANCELLED row, and 429 QUEUE_FULL with the CANCELLED snapshot restored when the
+     * worker and queue are both occupied.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/restart - should map the accepted restart and every refusal")
+    void shouldRestartCancelledJobAndMapEveryRefusal() throws Exception {
+        // 400: the fence is required and 1-based; the reason is 1..200 printable characters.
+        for (String body : List.of("{}",
+                "{\"expectedAttempt\": 0, \"reason\": \"zero fence\"}",
+                "{\"expectedAttempt\": null, \"reason\": \"null fence\"}",
+                "{\"expectedAttempt\": 1}",
+                "{\"expectedAttempt\": 1, \"reason\": \"   \"}",
+                "{\"expectedAttempt\": 1, \"reason\": \"" + "a".repeat(201) + "\"}",
+                "{\"expectedAttempt\": 1, \"reason\": \"line\\nbreak\"}",
+                "{\"expectedAttempt\": 1, \"reason\": \"tab\\tseparated\"}")) {
+            mockMvc.perform(post("/api/v1/utils/jobs/job-restart-1/restart")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+        }
+
+        // 404: an unknown id is the pre-existing JOB_NOT_FOUND, raised by the real service.
+        mockMvc.perform(post("/api/v1/utils/jobs/does-not-exist/restart")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1, "reason": "unknown job"}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_NOT_FOUND"));
+
+        // 409: a real COMPLETED row is not CANCELLED, so the edge refuses without any drift.
+        String jobId = com.jayway.jsonpath.JsonPath.read(mockMvc.perform(post("/api/v1/utils/jobs/hash")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"algorithm": "SHA-256", "items": ["restart-409-me"]}
+                                """))
+                .andExpect(status().isAccepted())
+                .andReturn().getResponse().getContentAsString(), "$.data.jobId");
+        awaitStatus(jobService, jobId, JobStatus.COMPLETED);
+        String snapshotBefore = com.jayway.jsonpath.JsonPath.read(
+                mockMvc.perform(get("/api/v1/utils/jobs/{jobId}", jobId))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(), "$.data").toString();
+        mockMvc.perform(post("/api/v1/utils/jobs/{jobId}/restart", jobId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"expectedAttempt": 1, "reason": "not a cancelled job"}
+                                """))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("JOB_RESTART_CONFLICT"));
+        assertThat(com.jayway.jsonpath.JsonPath.read(
+                mockMvc.perform(get("/api/v1/utils/jobs/{jobId}", jobId))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString(), "$.data").toString())
+                .isEqualTo(snapshotBefore);
+        mockMvc.perform(get("/api/v1/utils/jobs/restarts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").isEmpty());
+
+        // 202: a worker wedged inside a gated hash is finalized to CANCELLED through the operator's
+        // fence, and the restart requeues the same row as attempt + 1.
+        RedriveCryptoService crypto = new RedriveCryptoService().gated("wedge");
+        BatchHashJobService local = redriveService(crypto, 1, 3, 1, 10);
+        MockMvc http = standaloneMockMvc(local);
+        try {
+            BatchHashJobResponse accepted = local.submit(new BatchHashRequest(
+                    "SHA-256", List.of("wedge", "tail"), null, null), "controller-restart");
+            assertThat(crypto.awaitEntered("wedge")).isTrue();
+            awaitStatus(local, accepted.jobId(), JobStatus.RUNNING);
+            http.perform(delete("/api/v1/utils/jobs/{jobId}", accepted.jobId()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CANCELLING"));
+            http.perform(post("/api/v1/utils/jobs/{jobId}/force-cancel", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttempt\": 1, \"reason\": \"worker wedged\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CANCELLED"));
+
+            String restarted = http.perform(post("/api/v1/utils/jobs/{jobId}/restart", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttempt\": 1, \"reason\": \"accidental cancellation\"}"))
+                    .andExpect(status().isAccepted())
+                    .andExpect(jsonPath("$.success").value(true))
+                    .andExpect(jsonPath("$.data.jobId").value(accepted.jobId()))
+                    .andExpect(jsonPath("$.data.status").value("QUEUED"))
+                    .andExpect(jsonPath("$.data.attempt").value(2))
+                    .andExpect(jsonPath("$.data.maxAttempts").value(2))
+                    .andExpect(jsonPath("$.data.restarts").value(1))
+                    .andExpect(jsonPath("$.data.maxRestarts").value(3))
+                    .andExpect(jsonPath("$.data.results").doesNotExist())
+                    .andExpect(jsonPath("$.data.executionLeaseExpiresAt").doesNotExist())
+                    .andReturn().getResponse().getContentAsString();
+            assertThat(com.jayway.jsonpath.JsonPath.read(restarted, "$.data").toString())
+                    .isEqualTo(com.jayway.jsonpath.JsonPath.read(
+                            http.perform(get("/api/v1/utils/jobs/{jobId}", accepted.jobId()))
+                                    .andExpect(status().isOk())
+                                    .andReturn().getResponse().getContentAsString(), "$.data").toString());
+
+            // A restart from the old generation is a stale fence: 409, no second record.
+            http.perform(post("/api/v1/utils/jobs/{jobId}/restart", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttempt\": 1, \"reason\": \"stale fence\"}"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.error").value("JOB_RESTART_CONFLICT"));
+            http.perform(get("/api/v1/utils/jobs/restarts"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.length()").value(1))
+                    .andExpect(jsonPath("$.data[0].jobId").value(accepted.jobId()))
+                    .andExpect(jsonPath("$.data[0].previousAttempt").value(1))
+                    .andExpect(jsonPath("$.data[0].newAttempt").value(2));
+        } finally {
+            crypto.release("wedge");
+            local.shutdown();
+        }
+
+        // 429: the only worker and the only queue slot are occupied, so the restart's enqueue is
+        // refused and the CANCELLED snapshot is restored exactly, with no restart consumed.
+        RedriveCryptoService crypto2 = new RedriveCryptoService().gated("blocked");
+        BatchHashJobService full = redriveService(crypto2, 1, 3, 1, 1);
+        MockMvc httpFull = standaloneMockMvc(full);
+        try {
+            full.submit(new BatchHashRequest("SHA-256", List.of("blocked"), null, null),
+                    "controller-restart-full");
+            assertThat(crypto2.awaitEntered("blocked")).isTrue();
+            BatchHashJobResponse target = full.submit(
+                    new BatchHashRequest("SHA-256", List.of("victim"), null, null), "controller-restart-full");
+            assertThat(full.cancel(target.jobId()).status()).isEqualTo(JobStatus.CANCELLED);
+            // Occupy the only queue slot after the target is CANCELLED, so the restart's
+            // enqueue must be refused by the saturated executor.
+            full.submit(new BatchHashRequest("SHA-256", List.of("filler"), null, null),
+                    "controller-restart-full");
+            BatchHashJobResponse before = full.getJob(target.jobId());
+            httpFull.perform(post("/api/v1/utils/jobs/{jobId}/restart", target.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttempt\": 1, \"reason\": \"queue is full\"}"))
+                    .andExpect(status().isTooManyRequests())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.error").value("QUEUE_FULL"));
+            assertThat(full.getJob(target.jobId())).isEqualTo(before);
+            assertThat(full.restartLog(100)).isEmpty();
+        } finally {
+            crypto2.release("blocked");
+            full.shutdown();
+        }
+    }
+
+    /**
+     * DOD-04 / REQ-01: an invalid restart body is answered by the 400 path before the service runs -
+     * even against a live CANCELLED row - so every refusal leaves the row byte-identical and
+     * consumes neither a restart budget nor a log record.
+     */
+    @Test
+    @DisplayName("POST /api/v1/utils/jobs/{jobId}/restart - should validate the body before lookup")
+    void shouldValidateRestartBodyBeforeLookup() throws Exception {
+        RedriveCryptoService crypto = new RedriveCryptoService().gated("wedge");
+        BatchHashJobService local = redriveService(crypto, 1, 3, 1, 10);
+        MockMvc http = standaloneMockMvc(local);
+        try {
+            BatchHashJobResponse accepted = local.submit(new BatchHashRequest(
+                    "SHA-256", List.of("wedge"), null, null), "controller-restart-validation");
+            assertThat(crypto.awaitEntered("wedge")).isTrue();
+            awaitStatus(local, accepted.jobId(), JobStatus.RUNNING);
+            http.perform(delete("/api/v1/utils/jobs/{jobId}", accepted.jobId()))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CANCELLING"));
+            http.perform(post("/api/v1/utils/jobs/{jobId}/force-cancel", accepted.jobId())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"expectedAttempt\": 1, \"reason\": \"operator fence\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.status").value("CANCELLED"));
+            BatchHashJobResponse before = local.getJob(accepted.jobId());
+
+            for (String body : List.of("{}",
+                    "{\"reason\": \"no fence\"}",
+                    "{\"expectedAttempt\": 0, \"reason\": \"zero fence\"}",
+                    "{\"expectedAttempt\": 1}",
+                    "{\"expectedAttempt\": 1, \"reason\": \"tab\\tseparated\"}")) {
+                http.perform(post("/api/v1/utils/jobs/{jobId}/restart", accepted.jobId())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(body))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+            }
+
+            // None of the refusals touched the row or the budget.
+            assertThat(local.getJob(accepted.jobId())).isEqualTo(before);
+            assertThat(local.restartLog(100)).isEmpty();
+        } finally {
+            crypto.release("wedge");
+            local.shutdown();
+        }
+    }
+
+    /**
+     * DOD-05 / REQ-04: the restarts list route answers 200 with an empty payload - the
+     * {@code /restarts} mapping is alive on its own and does not shadow the {@code {jobId}}
+     * route. The clamped limit is read through, and a stubbed winning record is inspected field by
+     * field: it is payload-free.
+     */
+    @Test
+    @DisplayName("GET /api/v1/utils/jobs/restarts - should list records without being shadowed by the {jobId} route")
+    void shouldListRestartRecordsWithoutBeingShadowedByJobIdRoute() throws Exception {
+        // GET /{jobId} on the unknown id "restarts" would answer 404; the list route answers 200.
+        mockMvc.perform(get("/api/v1/utils/jobs/restarts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.message").value("Job restarts retrieved"))
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data").isEmpty())
+                .andExpect(jsonPath("$.data.jobId").doesNotExist())
+                .andExpect(jsonPath("$.data.items").doesNotExist());
+
+        for (String limit : List.of("0", "1", "100", "500")) {
+            mockMvc.perform(get("/api/v1/utils/jobs/restarts").param("limit", limit))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").isArray());
+        }
+        verify(jobService).restartLog(500);
+
+        // Newest first with the payload-free record, field by field.
+        Instant restartedAt = Instant.parse("2027-01-02T10:00:00Z");
+        doReturn(List.of(new JobRestartRecord(RESTARTED_JOB_ID, 1, 2, 1, 2, 1, "operator restart", restartedAt)))
+                .when(jobService).restartLog(20);
+        mockMvc.perform(get("/api/v1/utils/jobs/restarts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[0].jobId").value(RESTARTED_JOB_ID))
+                .andExpect(jsonPath("$.data[0].previousAttempt").value(1))
+                .andExpect(jsonPath("$.data[0].newAttempt").value(2))
+                .andExpect(jsonPath("$.data[0].previousMaxAttempts").value(1))
+                .andExpect(jsonPath("$.data[0].newMaxAttempts").value(2))
+                .andExpect(jsonPath("$.data[0].restarts").value(1))
+                .andExpect(jsonPath("$.data[0].reason").value("operator restart"))
+                .andExpect(jsonPath("$.data[0].restartedAt").exists())
+                // payload-free: eight scalars only, no item text, digest list or identity
+                .andExpect(jsonPath("$.data[0].items").doesNotExist())
+                .andExpect(jsonPath("$.data[0].results").doesNotExist())
+                .andExpect(jsonPath("$.data[0].secretKey").doesNotExist())
+                .andExpect(jsonPath("$.data[0].fingerprint").doesNotExist())
+                .andExpect(jsonPath("$.data[0].error").doesNotExist());
     }
 
     /**

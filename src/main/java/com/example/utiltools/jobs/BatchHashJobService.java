@@ -165,6 +165,11 @@ public class BatchHashJobService {
      */
     static final int DEFAULT_MAX_REDRIVES = 3;
     /**
+     * Operator restart budget per job (REQ-02): {@code 3} in-place restarts a {@code CANCELLED} job
+     * may consume, {@code 0} disables the route, and a negative value fails startup.
+     */
+    static final int DEFAULT_MAX_RESTARTS = 3;
+    /**
      * Per-client ceiling on counted {@code RUNNING} attempts when the property is not configured
      * (REQ-01): {@code 0} disables the cap, so the dispatcher keeps filling every free worker
      * regardless of which client owns each lane entry (INV-EXF-4).
@@ -248,6 +253,12 @@ public class BatchHashJobService {
      */
     private static final int MAX_FORCE_CANCEL_RECORDS = MAX_LIST_LIMIT;
 
+    /**
+     * Hard cap on the in-memory restart log (REQ-04): the oldest accepted record is dropped before
+     * the newest is appended, so the log cannot grow without bound between restarts.
+     */
+    private static final int MAX_RESTART_RECORDS = MAX_LIST_LIMIT;
+
     /** Newest first: createdAt descending, jobId ascending as the deterministic tie-breaker. */
     private static final Comparator<MutableJob> LIST_ORDER =
             Comparator.comparing((MutableJob job) -> job.createdAt).reversed()
@@ -276,6 +287,8 @@ public class BatchHashJobService {
     private final int maxAutoFailovers;
     /** Operator redrive budget per job; {@code 0} disables the redrive route (REQ-01). */
     private final int maxRedrives;
+    /** Operator restart budget per job; {@code 0} disables the restart route (REQ-02). */
+    private final int maxRestarts;
     /**
      * Per-client ceiling on counted {@code RUNNING} attempts (REQ-01); {@code 0} disables the cap. The
      * bound changes <em>when</em> a queued attempt is handed off to a worker, never the per-client
@@ -379,6 +392,20 @@ public class BatchHashJobService {
      * monitor, {@code registryLock} or {@code dispatchLock}, so an append cannot invert the order.
      */
     private final Object forceCancelLogLock = new Object();
+
+    /**
+     * Bounded, payload-free log of accepted operator restarts, oldest first so the tail is the newest
+     * (REQ-04). In-memory only: it dies with the process.
+     */
+    private final Deque<JobRestartRecord> restartLog = new ArrayDeque<>();
+
+    /**
+     * Guard of {@link #restartLog} alone. A leaf in the {@code registryLock -> job monitor ->
+     * dispatchLock | redriveLogLock | forceCancelLogLock | restartLogLock} order: never held while
+     * acquiring a job monitor, {@code registryLock} or {@code dispatchLock}, so an append cannot
+     * invert the order.
+     */
+    private final Object restartLogLock = new Object();
 
     /**
      * Live (QUEUED or RUNNING) job count per client key. Guarded by {@link #registryLock}; an entry
@@ -519,6 +546,7 @@ public class BatchHashJobService {
             @Value("${utiltools.jobs.max-running-jobs-per-client:0}") int maxRunningJobsPerClient,
             @Value("${utiltools.jobs.max-client-admission-gates:100}") int maxClientAdmissionGates,
             @Value("${utiltools.jobs.max-pause-seconds:0}") long maxPauseSeconds,
+            @Value("${utiltools.jobs.max-restarts:3}") int maxRestarts,
             Clock clock) {
         this.cryptoService = cryptoService;
         this.workerCount = workerCount;
@@ -592,6 +620,11 @@ public class BatchHashJobService {
             throw new IllegalArgumentException(
                     "utiltools.jobs.max-pause-seconds must not be negative, was " + maxPauseSeconds);
         }
+        // 0 is legal and disables the operator restart route; a negative budget would invert the bound.
+        if (maxRestarts < 0) {
+            throw new IllegalArgumentException(
+                    "utiltools.jobs.max-restarts must not be negative, was " + maxRestarts);
+        }
         this.executionLeaseSeconds = executionLeaseSeconds;
         this.executionReaperIntervalMs = executionReaperIntervalMs;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
@@ -603,6 +636,7 @@ public class BatchHashJobService {
         this.maxRunningJobsPerClient = maxRunningJobsPerClient;
         this.maxClientAdmissionGates = maxClientAdmissionGates;
         this.maxPauseSeconds = maxPauseSeconds;
+        this.maxRestarts = maxRestarts;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.executor = new ThreadPoolExecutor(workerCount, workerCount, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(queueCapacity), new ThreadPoolExecutor.AbortPolicy());
@@ -612,6 +646,24 @@ public class BatchHashJobService {
         this.dispatcher = new Thread(this::dispatchLoop, DISPATCHER_THREAD_NAME);
         this.dispatcher.setDaemon(true);
         this.dispatcher.start();
+    }
+
+    /**
+     * Compatibility overload for callers compiled against the pre-restart knob list: the operator
+     * restart budget keeps its default ({@link #DEFAULT_MAX_RESTARTS}). Unannotated on purpose —
+     * Spring keeps selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            int maxRunningJobsPerClient, int maxClientAdmissionGates, long maxPauseSeconds,
+            Clock clock) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, maxPauseSeconds,
+                DEFAULT_MAX_RESTARTS, clock);
     }
 
     /**
@@ -627,7 +679,7 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 DEFAULT_MAX_REDRIVES, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
-                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_MAX_RESTARTS,
                 clock);
     }
 
@@ -772,7 +824,7 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
-                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_MAX_RESTARTS,
                 clock);
     }
 
@@ -790,7 +842,7 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 maxRedrives, DEFAULT_MAX_RUNNING_JOBS_PER_CLIENT,
-                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_MAX_RESTARTS,
                 clock);
         this.journal = journal;
     }
@@ -809,7 +861,8 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES,
+                DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_MAX_RESTARTS,
                 clock);
     }
 
@@ -826,7 +879,8 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES, DEFAULT_MAX_PAUSE_SECONDS,
+                maxRedrives, maxRunningJobsPerClient, DEFAULT_MAX_CLIENT_ADMISSION_GATES,
+                DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_MAX_RESTARTS,
                 clock);
         this.journal = journal;
     }
@@ -847,7 +901,7 @@ public class BatchHashJobService {
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
                 maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates,
-                DEFAULT_MAX_PAUSE_SECONDS, clock);
+                DEFAULT_MAX_PAUSE_SECONDS, DEFAULT_MAX_RESTARTS, clock);
         this.journal = journal;
     }
 
@@ -865,7 +919,27 @@ public class BatchHashJobService {
         this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
                 executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
                 maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
-                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, maxPauseSeconds, clock);
+                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, maxPauseSeconds,
+                DEFAULT_MAX_RESTARTS, clock);
+        this.journal = journal;
+    }
+
+    /**
+     * Test convenience: an explicit {@code utiltools.jobs.max-restarts} budget and journal, so a test
+     * can spend or disable the operator restart budget without a Spring context. Unannotated on
+     * purpose - Spring must keep selecting the {@code @Autowired} constructor above.
+     */
+    public BatchHashJobService(CryptoService cryptoService, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            long executionReaperIntervalMs, long shutdownGraceSeconds, int maxActiveJobsPerClient,
+            long defaultDeadlineSeconds, int maxRetainedJobs, int maxAutoFailovers, int maxRedrives,
+            int maxRunningJobsPerClient, int maxClientAdmissionGates, long maxPauseSeconds,
+            int maxRestarts, Clock clock, AuditJournalService journal) {
+        this(cryptoService, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, executionReaperIntervalMs, shutdownGraceSeconds,
+                maxActiveJobsPerClient, defaultDeadlineSeconds, maxRetainedJobs, maxAutoFailovers,
+                maxRedrives, maxRunningJobsPerClient, maxClientAdmissionGates, maxPauseSeconds,
+                maxRestarts, clock);
         this.journal = journal;
     }
 
@@ -2399,6 +2473,129 @@ public class BatchHashJobService {
     }
 
     /**
+     * Operator-fenced restart of a {@code CANCELLED} job ({@code REQ-01}/{@code REQ-02}/{@code REQ-03}).
+     *
+     * <p>The single legal {@code CANCELLED -> QUEUED} edge: the winning restart keeps the job id, the
+     * idempotency mapping, the stored request, {@code createdAt} and every prior attempt-history row,
+     * advances {@code attempt} to {@code expectedAttempt + 1} as the new generation fence, extends
+     * {@code maxAttempts} only when the new attempt would otherwise exceed it, and re-enters the
+     * ordinary admission, per-client quota and fair-lane paths, so neither quota nor capacity nor
+     * lane ordering can be bypassed. Every refusal restores the exact pre-call {@code CANCELLED}
+     * snapshot and releases the reservation exactly once.</p>
+     *
+     * <p>Deliberate ordering: the body is validated before the lookup, so a malformed request answers
+     * 400 {@code VALIDATION_ERROR} ahead of the 404 {@code JOB_NOT_FOUND} of an unknown id.</p>
+     */
+    public BatchHashJobResponse restart(String jobId, int expectedAttempt, String reason) {
+        if (!forceCancelBodyValid(expectedAttempt, reason)) {
+            throw new IllegalArgumentException(
+                    "expectedAttempt must be >= 1 and reason must be 1..200 printable characters");
+        }
+        // The restart is its own audited request: the new attempt correlates to *this* caller's id,
+        // never to the id that created, cancelled or previously restarted the job.
+        String requestId = RequestContext.get();
+        MutableJob job = requireJob(jobId); // unknown/evicted -> JobNotFoundException (404 JOB_NOT_FOUND)
+        // Cheap fail-fast before the reservation, mirroring redrive: a restart that cannot succeed
+        // must not briefly expose a spurious 429 window to concurrent submissions by the same client.
+        synchronized (job) {
+            if (jobs.get(job.jobId) != job) {
+                throw new JobNotFoundException(job.jobId);
+            }
+            if (!restartEligible(job, expectedAttempt)) {
+                throw new JobRestartConflictException(job.jobId, job.status, job.attempt,
+                        job.maxAttempts, job.restarts, maxRestarts);
+            }
+        }
+        // The reservation belongs to the job's client, not to the caller, so a restart cannot escape
+        // to another bucket. It is taken under registryLock *before* the monitor below, so a closed
+        // admission gate or an exhausted quota refuses the restart before a single field of the
+        // CANCELLED snapshot is touched. A CANCELLED job holds neither charge nor capacity unit, so
+        // this always takes a fresh reservation.
+        reserveQuotaForRestart(job);
+        boolean keepReservation = false;
+        try {
+            synchronized (job) {
+                // Registry membership and eligibility are re-checked under the monitor: an eviction or
+                // a concurrent restart that acquired the monitor first must not be overwritten here.
+                if (jobs.get(job.jobId) != job) {
+                    throw new JobNotFoundException(job.jobId);
+                }
+                if (!restartEligible(job, expectedAttempt)) {
+                    // Thrown before a single field is touched: the 409 leaves the snapshot identical.
+                    throw new JobRestartConflictException(job.jobId, job.status, job.attempt,
+                            job.maxAttempts, job.restarts, maxRestarts);
+                }
+                FailedState before = FailedState.of(job);
+                int previousAttempt = job.attempt;
+                int previousMaxAttempts = job.maxAttempts;
+                int admittedAttempt = ++job.attempt; // the generation fence of the new attempt
+                // REQ-02: the attempt budget extends only when the new attempt would otherwise
+                // exceed it, so a restart never silently shortens the operator's configured budget.
+                job.maxAttempts = Math.max(job.maxAttempts, admittedAttempt);
+                job.restarts = job.restarts + 1;
+                job.status = JobStatus.QUEUED;
+                job.startedAt = null;
+                job.completedAt = null;
+                job.error = null;
+                job.results = null;
+                job.lastHeartbeatAt = null; // the new attempt stamps its own lease at admission
+                job.executionLeaseExpiresAt = null;
+                job.pausedAt = null; // a cancellation taken from PAUSED leaves no pause anchor behind
+                // Already empty for a CANCELLED job; cleared again so the invariant is explicit and a
+                // requeued attempt can never inherit progress from the cancelled generation.
+                job.checkpoint.clear();
+                job.failedItems.clear();
+                job.itemErrors.clear();
+                // A fresh window measured from the restart instant: a carried-over expired bound would
+                // re-fail the requeued attempt on its first item.
+                job.deadlineAt = job.deadlineSeconds > 0
+                        ? Instant.now(clock).plusSeconds(job.deadlineSeconds)
+                        : null;
+                job.attemptRequestIds.put(admittedAttempt, requestId);
+                // REQ-03: the requeued attempt re-enters *this* client's lane at its tail, so it cannot
+                // jump ahead of work other clients already have waiting.
+                if (!enqueue(job, admittedAttempt)) {
+                    // REQ-03: the refusal restores attempt, maxAttempts, restarts, status, error,
+                    // completedAt, progress, lease, deadline and pausedAt byte for byte, and never
+                    // consumes the attempt or the restart budget.
+                    before.restore(job);
+                    job.attemptRequestIds.remove(admittedAttempt); // the attempt never started
+                    throw jobQueueFull();
+                }
+                // REQ-04: exactly one record per *accepted* restart, appended after the requeue is
+                // known to have succeeded, under the log's leaf lock only.
+                appendRestartRecord(new JobRestartRecord(job.jobId, previousAttempt, admittedAttempt,
+                        previousMaxAttempts, job.maxAttempts, job.restarts, reason, Instant.now(clock)));
+                keepReservation = true; // only an accepted restart keeps the slot
+                return snapshot(job); // QUEUED, attempt = expectedAttempt + 1
+            }
+        } finally {
+            if (!keepReservation) {
+                // A refused (400/404/409/429) restart must restore the client's count: the claim is
+                // dropped and the decrement runs here, outside every job monitor.
+                job.quotaReserved.set(false);
+                job.capacityReserved.set(false);
+                releaseQuotaAndCapacity(job.clientKey);
+            }
+        }
+    }
+
+    /**
+     * The restart admission predicate ({@code REQ-02}). Pure: callers evaluate it under the job
+     * monitor, so an ineligible job is never mutated.
+     *
+     * <p>The fence is part of the same conjunction, so an operator view taken before the previous
+     * generation, a job that is not {@code CANCELLED} and a spent restart budget all answer the one
+     * 409 {@code JOB_RESTART_CONFLICT} without touching the row. {@code maxRestarts == 0} therefore
+     * disables the route everywhere.</p>
+     */
+    private boolean restartEligible(MutableJob job, int expectedAttempt) {
+        return job.status == JobStatus.CANCELLED
+                && job.attempt == expectedAttempt // stale fence
+                && job.restarts < maxRestarts; // restart budget left (0 = disabled)
+    }
+
+    /**
      * The pause admission predicate ({@code REQ-01}). Pure: callers evaluate it under the job
      * monitor, so an ineligible job is never mutated. Only {@code QUEUED} and {@code RUNNING} may be
      * paused - {@code PAUSING}/{@code PAUSED} and both terminal states answer 409 - and the fence is
@@ -2676,6 +2873,39 @@ public class BatchHashJobService {
     }
 
     /**
+     * Newest-first window over the bounded, in-memory restart log (REQ-04). {@code limit} is clamped
+     * to {@code [1, MAX_LIST_LIMIT]} exactly like the other listing routes, and the read is pure: no
+     * clock, no job row, no append and no drop, and an empty log answers an empty list (never 404).
+     * The log is independent of the job registry, so evicting a job does not drop its evidence.
+     */
+    public List<JobRestartRecord> restartLog(int limit) {
+        int bounded = Math.max(1, Math.min(MAX_LIST_LIMIT, limit));
+        synchronized (restartLogLock) {
+            List<JobRestartRecord> out = new ArrayList<>(Math.min(bounded, restartLog.size()));
+            Iterator<JobRestartRecord> it = restartLog.descendingIterator(); // newest first
+            while (out.size() < bounded && it.hasNext()) {
+                out.add(it.next());
+            }
+            return List.copyOf(out);
+        }
+    }
+
+    /**
+     * Appends one accepted restart to the bounded log (REQ-04): the oldest record is dropped before
+     * the newest is added, so the deque never exceeds {@link #MAX_RESTART_RECORDS}. Called only while
+     * holding a job monitor, but the only lock taken here is the log's own leaf lock, so the
+     * {@code registryLock -> job monitor -> restartLogLock} order cannot be inverted.
+     */
+    private void appendRestartRecord(JobRestartRecord record) {
+        synchronized (restartLogLock) {
+            if (restartLog.size() >= MAX_RESTART_RECORDS) {
+                restartLog.removeFirst(); // hard cap: the oldest evidence goes first
+            }
+            restartLog.addLast(record);
+        }
+    }
+
+    /**
      * Finalizes exactly one stuck {@code CANCELLING} job as {@code CANCELLED} under an operator fence
      * (REQ-01, REQ-02).
      *
@@ -2822,6 +3052,26 @@ public class BatchHashJobService {
      * {@link JobQuotaExceededException} (touching nothing) when the client is at its ceiling.
      */
     private void reserveQuota(MutableJob job) {
+        reserveQuota(job, false);
+    }
+
+    /**
+     * The single reservation path of the operator restart route (REQ-03): byte-identical to
+     * {@link #reserveQuota(MutableJob)} except that a lost {@code quotaReserved} claim answers the
+     * restart contract's own 409 {@code JOB_RESTART_CONFLICT} instead of {@code JOB_RETRY_CONFLICT},
+     * so two simultaneous restarts of one {@code CANCELLED} generation cannot be told apart by a
+     * foreign error code. Admission gates, the per-client quota ceiling and the global capacity bound
+     * keep the repo's existing codes.
+     */
+    private void reserveQuotaForRestart(MutableJob job) {
+        reserveQuota(job, true);
+    }
+
+    /**
+     * Shared reservation section for every requeue path. {@code restartConflict} selects the conflict
+     * type of the lost-claim branch only; nothing else differs.
+     */
+    private void reserveQuota(MutableJob job, boolean restartConflict) {
         synchronized (registryLock) {
             if (jobs.get(job.jobId) != job) {
                 throw new JobNotFoundException(job.jobId);
@@ -2835,6 +3085,10 @@ public class BatchHashJobService {
                 synchronized (job) { // registryLock -> job monitor is the only legal order
                     observed = job.status;
                     observedAttempt = job.attempt;
+                }
+                if (restartConflict) {
+                    throw new JobRestartConflictException(job.jobId, observed, observedAttempt,
+                            job.maxAttempts, job.restarts, maxRestarts);
                 }
                 throw new JobRetryConflictException(job.jobId, observed, observedAttempt, job.maxAttempts);
             }
@@ -3793,7 +4047,11 @@ public class BatchHashJobService {
                     // property of the pause state alone and never leaks onto a terminal snapshot.
                     job.status == JobStatus.PAUSING || job.status == JobStatus.PAUSED
                             ? job.pausedAt
-                            : null);
+                            : null,
+                    // Additive (REQ-04): the job's consumed operator restarts and the effective
+                    // budget, projected on every status so a caller can tell a spent row from a
+                    // recoverable one (`maxRestarts == 0` disables the route).
+                    job.restarts, maxRestarts);
         }
     }
 
@@ -4465,6 +4723,8 @@ public class BatchHashJobService {
         private final int maxAttempts;
         /** The redrive count at capture time; an accepted redrive increments it (REQ-03). */
         private final int redrives;
+        /** The operator restart count at capture time; an accepted restart increments it (REQ-04). */
+        private final int restarts;
         private final Instant startedAt;
         private final Instant completedAt;
         private final String error;
@@ -4481,7 +4741,7 @@ public class BatchHashJobService {
         /** Pause anchor at capture time ({@code REQ-04}): a refused resume restores it unchanged. */
         private final Instant pausedAt;
 
-        private FailedState(int attempt, int maxAttempts, int redrives, Instant startedAt,
+        private FailedState(int attempt, int maxAttempts, int redrives, int restarts, Instant startedAt,
                 Instant completedAt, String error,
                 List<HashResponse> results, SortedMap<Integer, HashResponse> checkpoint,
                 BitSet failedItems, Map<Integer, String> itemErrors,
@@ -4490,6 +4750,7 @@ public class BatchHashJobService {
             this.attempt = attempt;
             this.maxAttempts = maxAttempts;
             this.redrives = redrives;
+            this.restarts = restarts;
             this.startedAt = startedAt;
             this.completedAt = completedAt;
             this.error = error;
@@ -4506,8 +4767,8 @@ public class BatchHashJobService {
         }
 
         private static FailedState of(MutableJob job) {
-            return new FailedState(job.attempt, job.maxAttempts, job.redrives, job.startedAt,
-                    job.completedAt, job.error, job.results,
+            return new FailedState(job.attempt, job.maxAttempts, job.redrives, job.restarts,
+                    job.startedAt, job.completedAt, job.error, job.results,
                     new TreeMap<>(job.checkpoint), (BitSet) job.failedItems.clone(),
                     new HashMap<>(job.itemErrors), job.lastHeartbeatAt, job.executionLeaseExpiresAt,
                     job.deadlineAt, job.autoFailovers, job.status, job.pausedAt);
@@ -4517,6 +4778,7 @@ public class BatchHashJobService {
             job.attempt = attempt;
             job.maxAttempts = maxAttempts; // a refused redrive must not leave the extended budget in place
             job.redrives = redrives; // nor consume a redrive
+            job.restarts = restarts; // nor consume a restart
             job.status = status; // the captured status, not a hardcoded FAILED (REQ-04 resume rollback)
             job.pausedAt = pausedAt; // a refused resume leaves the pause anchor byte-identical
             job.startedAt = startedAt;
@@ -4680,6 +4942,11 @@ public class BatchHashJobService {
          * {@code redrives}/{@code maxRedrives} and the {@code max-redrives} fence.
          */
         private int redrives;
+        /**
+         * Accepted operator restarts of this job (REQ-02); the only counter behind
+         * {@code restarts}/{@code maxRestarts} and the {@code max-restarts} fence.
+         */
+        private int restarts;
         private JobStatus status = JobStatus.QUEUED;
         private Instant startedAt;
         private Instant completedAt;

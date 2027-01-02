@@ -15,7 +15,16 @@ package com.example.utiltools.jobs;
  * <p>CANCELLING records a cancellation request that the worker (or, if it stalls, the lease reaper or
  * the shutdown drain) still has to honour: it is non-terminal, so the job keeps its quota slot and
  * stays visible to listing, and its only legal successor is CANCELLED. COMPLETED and CANCELLED are
- * terminal; FAILED is terminal only once the attempt budget is spent.</p>
+ * terminal for {@code retry}, {@code retry-failed}, {@code redrive}, {@code pause}, {@code resume}
+ * and {@code heartbeat}; FAILED is terminal only once the attempt budget is spent.</p>
+ *
+ * <p>The bounded operator restart is the one legal CANCELLED -> QUEUED edge, reachable only through
+ * {@code POST /api/v1/utils/jobs/{jobId}/restart}: a winning restart from the operator's observed
+ * generation ({@code expectedAttempt}) keeps the job id, the idempotency mapping, the stored request
+ * and every prior attempt-history row, re-enters the ordinary admission, quota and fair-lane paths
+ * as a new generation, and is refused (409 {@code JOB_RESTART_CONFLICT}) for a non-CANCELLED job, a
+ * stale {@code expectedAttempt} or a spent {@code utiltools.jobs.max-restarts} budget
+ * ({@code 0} disables the route). No other route may move a CANCELLED job.</p>
  *
  * <p>PAUSING records a pause request a RUNNING worker still has to honour at its next item boundary:
  * the worker keeps its lease, heartbeat, running slot and reserved-capacity unit until it does.

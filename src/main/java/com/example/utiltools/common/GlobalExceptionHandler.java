@@ -20,6 +20,7 @@ import com.example.utiltools.jobs.JobNotFoundException;
 import com.example.utiltools.jobs.JobPauseConflictException;
 import com.example.utiltools.jobs.JobQueueFullException;
 import com.example.utiltools.jobs.JobQuotaExceededException;
+import com.example.utiltools.jobs.JobRestartConflictException;
 import com.example.utiltools.jobs.JobRetryConflictException;
 import com.example.utiltools.resilience.CircuitBreakerOpenException;
 import com.example.utiltools.resilience.FingerprintResetConflictException;
@@ -184,6 +185,21 @@ public class GlobalExceptionHandler {
         details.put("attempt", ex.attempt());
         details.put("maxAttempts", ex.maxAttempts());
         ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "JOB_RETRY_CONFLICT", details);
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
+    }
+
+    @ExceptionHandler(JobRestartConflictException.class)
+    public ResponseEntity<ApiResponse<Void>> handleJobRestartConflict(JobRestartConflictException ex) {
+        // Bounded scalars only: jobId, the observed status, the two attempt counters and the two
+        // restart budget counters. Neither the operator reason nor any payload is surfaced.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("jobId", ex.jobId());
+        details.put("status", ex.status() != null ? ex.status().name() : null);
+        details.put("attempt", ex.attempt());
+        details.put("maxAttempts", ex.maxAttempts());
+        details.put("restarts", ex.restarts());
+        details.put("maxRestarts", ex.maxRestarts());
+        ApiResponse<Void> response = ApiResponse.error(ex.getMessage(), "JOB_RESTART_CONFLICT", details);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(response);
     }
 
