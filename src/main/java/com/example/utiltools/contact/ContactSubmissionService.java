@@ -168,6 +168,26 @@ public class ContactSubmissionService {
     /** REQ-01 (this task) default per-client ceiling on rows holding a pending dispatch slot;
      *  {@code 0} disables the budget and reproduces the pre-existing global-gate behaviour. */
     public static final int DEFAULT_MAX_PENDING_SUBMISSIONS_PER_CLIENT = 0;
+    /**
+     * REQ-01 (this task) default per-client delivery-quarantine threshold; {@code 0} disables the
+     * feature entirely (nothing is tracked, nothing is refused) and reproduces the pre-existing
+     * behaviour.
+     */
+    public static final int DEFAULT_DELIVERY_QUARANTINE_THRESHOLD = 0;
+    /** REQ-01 (this task) upper bound of the delivery-quarantine threshold. */
+    public static final int MAX_DELIVERY_QUARANTINE_THRESHOLD = 100;
+    /** REQ-01 (this task) default cooldown before the single HALF_OPEN probe is eligible. */
+    public static final long DEFAULT_DELIVERY_QUARANTINE_COOLDOWN_MS = 30000L;
+    /** REQ-01 (this task) upper bound of the delivery-quarantine cooldown. */
+    public static final long MAX_DELIVERY_QUARANTINE_COOLDOWN_MS = 3600000L;
+    /** REQ-01 (this task) default bound on the number of tracked delivery identities. */
+    public static final int DEFAULT_DELIVERY_QUARANTINE_MAX_TRACKED_CLIENTS = 1024;
+    /** REQ-01 (this task) upper bound on the number of tracked delivery identities. */
+    public static final int MAX_DELIVERY_QUARANTINE_MAX_TRACKED_CLIENTS = 100000;
+    /** REQ-06 (this task): longest operator-supplied quarantineId. */
+    public static final int MAX_QUARANTINE_ID_LENGTH = 64;
+    /** REQ-06 (this task): longest operator quarantine reset reason. */
+    public static final int MAX_QUARANTINE_REASON_LENGTH = 200;
     /** REQ-04 default capacity of the in-process purge tombstone log (newest first). */
     public static final int DEFAULT_PURGE_TOMBSTONE_CAPACITY = 100;
     /** REQ-05 (this task): fixed capacity of the in-process abort log (newest first); the oldest
@@ -206,6 +226,13 @@ public class ContactSubmissionService {
     /** REQ-01 (this task) per-client ceiling on submissions holding a pending dispatch slot;
      *  {@code 0} disables the budget. */
     private final int maxPendingSubmissionsPerClient;
+    /**
+     * REQ-02 / REQ-04 (this task): the bounded per-delivery-identity quarantine state machine. It
+     * takes no lock of its own — every call happens under {@link #registryLock}, in the same
+     * critical section as the admission reservation or the terminal transition it belongs to — and
+     * it never emits the client key it is keyed by.
+     */
+    private final ContactDeliveryQuarantineRegistry deliveryQuarantine;
     /** REQ-02 (this task) bounded per-submission deadline-extension budget; {@code 0} disables
      *  {@link #extendDeadline} entirely. */
     private final int maxDeadlineExtensions;
@@ -375,7 +402,13 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.max-deadline-extensions:1}")
             int maxDeadlineExtensions,
             @Value("${utiltools.contact.max-pending-submissions-per-client:0}")
-            int maxPendingSubmissionsPerClient) {
+            int maxPendingSubmissionsPerClient,
+            @Value("${utiltools.contact.delivery-quarantine-threshold:0}")
+            int deliveryQuarantineThreshold,
+            @Value("${utiltools.contact.delivery-quarantine-cooldown-ms:30000}")
+            long deliveryQuarantineCooldownMs,
+            @Value("${utiltools.contact.delivery-quarantine-max-tracked-clients:1024}")
+            int deliveryQuarantineMaxTrackedClients) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
                 Math.max(1, workerCount),
@@ -396,7 +429,10 @@ public class ContactSubmissionService {
                 maxClientDispatchGates,
                 maxDispatchingPerClient,
                 maxDeadlineExtensions,
-                maxPendingSubmissionsPerClient);
+                maxPendingSubmissionsPerClient,
+                deliveryQuarantineThreshold,
+                deliveryQuarantineCooldownMs,
+                deliveryQuarantineMaxTrackedClients);
     }
 
     /**
@@ -577,6 +613,35 @@ public class ContactSubmissionService {
             int defaultDeadlineSeconds, int maxClientDispatchGates,
             int maxDispatchingPerClient, int maxDeadlineExtensions,
             int maxPendingSubmissionsPerClient) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity, defaultDeadlineSeconds,
+                maxClientDispatchGates, maxDispatchingPerClient, maxDeadlineExtensions,
+                maxPendingSubmissionsPerClient, DEFAULT_DELIVERY_QUARANTINE_THRESHOLD,
+                DEFAULT_DELIVERY_QUARANTINE_COOLDOWN_MS,
+                DEFAULT_DELIVERY_QUARANTINE_MAX_TRACKED_CLIENTS);
+    }
+
+    /**
+     * Test-visible constructor with the per-client delivery quarantine explicit (REQ-01, this
+     * task): {@code deliveryQuarantineThreshold} is the consecutive current-generation dispatcher
+     * failure count that opens a client's delivery quarantine ({@code 0} disables the feature, so
+     * no entry is ever created and nothing is refused), {@code deliveryQuarantineCooldownMs} is
+     * the wait before the single {@code HALF_OPEN} probe admission becomes eligible, and
+     * {@code deliveryQuarantineMaxTrackedClients} bounds how many delivery identities may be
+     * tracked at once. Any out-of-range value fails construction naming the offending property,
+     * exactly like the startup property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds, int maxClientDispatchGates,
+            int maxDispatchingPerClient, int maxDeadlineExtensions,
+            int maxPendingSubmissionsPerClient, int deliveryQuarantineThreshold,
+            long deliveryQuarantineCooldownMs, int deliveryQuarantineMaxTrackedClients) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -625,6 +690,36 @@ public class ContactSubmissionService {
                             + " must be 0 (no per-client pending cap) or between 1 and "
                             + maxActiveSubmissionsPerClient);
         }
+        // REQ-01 (this task): the per-client delivery quarantine is either disabled
+        // (threshold 0) or bounded. One property per check, so a multi-property misconfiguration
+        // names the first offending key and fails startup instead of silently disabling the bound.
+        if (deliveryQuarantineThreshold < 0
+                || deliveryQuarantineThreshold > MAX_DELIVERY_QUARANTINE_THRESHOLD) {
+            throw new IllegalStateException(
+                    "invalid contact delivery quarantine configuration: utiltools.contact."
+                            + "delivery-quarantine-threshold=" + deliveryQuarantineThreshold
+                            + " must be 0 (disabled) or between 1 and "
+                            + MAX_DELIVERY_QUARANTINE_THRESHOLD);
+        }
+        if (deliveryQuarantineCooldownMs < 0
+                || deliveryQuarantineCooldownMs > MAX_DELIVERY_QUARANTINE_COOLDOWN_MS) {
+            throw new IllegalStateException(
+                    "invalid contact delivery quarantine configuration: utiltools.contact."
+                            + "delivery-quarantine-cooldown-ms=" + deliveryQuarantineCooldownMs
+                            + " must be between 0 and " + MAX_DELIVERY_QUARANTINE_COOLDOWN_MS);
+        }
+        if (deliveryQuarantineMaxTrackedClients < 1
+                || deliveryQuarantineMaxTrackedClients
+                        > MAX_DELIVERY_QUARANTINE_MAX_TRACKED_CLIENTS) {
+            throw new IllegalStateException(
+                    "invalid contact delivery quarantine configuration: utiltools.contact."
+                            + "delivery-quarantine-max-tracked-clients="
+                            + deliveryQuarantineMaxTrackedClients + " must be between 1 and "
+                            + MAX_DELIVERY_QUARANTINE_MAX_TRACKED_CLIENTS);
+        }
+        this.deliveryQuarantine = new ContactDeliveryQuarantineRegistry(
+                deliveryQuarantineThreshold, deliveryQuarantineCooldownMs,
+                deliveryQuarantineMaxTrackedClients);
         if (retryBackoffBaseMs <= 0 || retryBackoffMaxMs < retryBackoffBaseMs
                 || retryScanIntervalMs <= 0) {
             throw new IllegalArgumentException(
@@ -896,6 +991,51 @@ public class ContactSubmissionService {
         }
     }
 
+    /**
+     * REQ-06 (this task): the read-only delivery-quarantine projection. One {@link #registryLock}
+     * section, no journal entry and no counter change, so polling it cannot advance a submission
+     * or a quarantine. Entries are keyed only by the opaque {@code quarantineId} — never by the
+     * client key, never by a submission payload — and are bounded by
+     * {@code delivery-quarantine-max-tracked-clients}.
+     *
+     * @return the effective threshold, cooldown and bound, the bounded aggregates and the entries
+     */
+    public ContactDeliveryQuarantineStatusResponse deliveryQuarantineStatus() {
+        synchronized (registryLock) {
+            return deliveryQuarantine.status();
+        }
+    }
+
+    /**
+     * REQ-06 (this task): the one bounded operator exit from a quarantine. Both fields are
+     * validated here as well, before the map is touched, so a malformed id can never be used as an
+     * existence oracle; the controller's bean validation answers the same bounds with 400 first.
+     * The reset itself answers 404 for an unknown or evicted id (and for every id while the
+     * feature is disabled), 409 {@code PROBE_IN_FLIGHT} while a {@code HALF_OPEN} probe owns the
+     * entry, 409 {@code NOT_QUARANTINED} for a {@code CLOSED} entry, and otherwise closes the
+     * entry and increments {@code operatorResetCount}. No journal entry is opened or closed.
+     *
+     * @param quarantineId the opaque id observed on the status route
+     * @param reason       the bounded operator reason (1..200 printable characters)
+     * @return the closed entry projection
+     */
+    public ContactDeliveryQuarantineEntryResponse resetDeliveryQuarantine(String quarantineId,
+            String reason) {
+        synchronized (registryLock) {
+            if (quarantineId == null || quarantineId.isBlank()
+                    || quarantineId.length() > MAX_QUARANTINE_ID_LENGTH) {
+                throw new IllegalArgumentException("quarantineId must be 1.."
+                        + MAX_QUARANTINE_ID_LENGTH + " printable characters");
+            }
+            if (reason == null || reason.isBlank()
+                    || reason.length() > MAX_QUARANTINE_REASON_LENGTH) {
+                throw new IllegalArgumentException("reason must be 1.."
+                        + MAX_QUARANTINE_REASON_LENGTH + " printable characters");
+            }
+            return deliveryQuarantine.reset(quarantineId);
+        }
+    }
+
     /** REQ-01: the per-client gate projection, always read under {@link #registryLock}. */
     private ContactClientDispatchGateResponse clientGateSnapshot(ClientDispatchSuspension gate) {
         return new ContactClientDispatchGateResponse(true, gate.suspensionId(),
@@ -950,6 +1090,92 @@ public class ContactSubmissionService {
         if (clientGate != null) {
             throw ContactDispatchSuspendedException.suspended(clientGate.suspendedAt());
         }
+    }
+
+    /**
+     * REQ-03 (this task): the per-delivery-identity quarantine fence. Called from the same
+     * admission sites the dispatch fence above already guards, immediately after it and before any
+     * capacity is reserved, so the frozen precedence holds (process-wide gate, per-client gate,
+     * delivery quarantine, then quota / pending budget / queue) and a refusal mutates nothing at
+     * all: no row, idempotency mapping, attempt generation, journal entry, quota charge, pending
+     * slot, redrive budget, lane entry or quarantine entry.
+     *
+     * <p>Called only under {@link #registryLock}, so the gate and the probe claim it authorises are
+     * one atomic decision. The client key is normalized exactly as the quota and gate accounting
+     * normalize it, and it is never surfaced by the refusal.</p>
+     */
+    private void requireDeliveryQuarantineOpenLocked(String clientKey) {
+        deliveryQuarantine.requireAdmissionOpen(normalizeClientKey(clientKey),
+                Instant.now(clock), this::probeOwnerLiveLocked);
+    }
+
+    /**
+     * REQ-05 (this task): liveness of a claimed probe token, read under {@link #registryLock}. The
+     * token still owns a live attempt only while the row exists, is still at that generation and
+     * epoch, and is still {@code DISPATCHING}: anything else means no path can deliver its outcome,
+     * so the gate-time repair may release the probe instead of stranding the client.
+     */
+    private boolean probeOwnerLiveLocked(String submissionId, int generation, long epoch) {
+        MutableSubmission owner = submissionId == null ? null : submissions.get(submissionId);
+        return owner != null && owner.attempt == generation
+                && owner.dispatchEpoch == epoch
+                && owner.status == ContactStatus.DISPATCHING;
+    }
+
+    /**
+     * REQ-04 (this task): claims the client's single {@code HALF_OPEN} probe for an admission that
+     * has already reserved every other resource, keyed by the {@code (submissionId, generation,
+     * epoch)} token the row already carries. A no-op unless the entry is quarantined, holds no
+     * probe and is at or past {@code nextProbeAt}, so of many simultaneous admissions at cooldown
+     * expiry exactly one becomes the probe and the rest are refused by the fence. Called only under
+     * {@link #registryLock}, from inside the same lock section as the admission.
+     */
+    private void claimProbeLocked(String clientKey, String submissionId, int generation) {
+        MutableSubmission row = submissions.get(submissionId);
+        if (row == null) {
+            return;
+        }
+        deliveryQuarantine.claimProbe(normalizeClientKey(clientKey), submissionId, generation,
+                row.dispatchEpoch, Instant.now(clock));
+    }
+
+    /**
+     * REQ-04 (this task): releases a probe whose admission was rolled back or whose attempt ended
+     * without a delivery outcome (cancel, pause, deadline expiry, reaping, operator abort), exactly
+     * once and only for the current owner. A no-op when this row owns no probe, so a double release
+     * or a stale token can never clear another attempt's probe. Called only under
+     * {@link #registryLock}.
+     */
+    private void releaseProbeLocked(MutableSubmission submission, int generation, long epoch) {
+        deliveryQuarantine.releaseProbe(normalizeClientKey(submission.clientKey),
+                submission.submissionId, generation, epoch, Instant.now(clock));
+    }
+
+    /**
+     * REQ-02 / REQ-05 (this task): the one dispatch terminal funnel into the quarantine state
+     * machine. Only a current-generation countable failure ({@code CONTACT_DISPATCH_FAILED} or
+     * {@code CONTACT_DELIVERY_LEASE_EXPIRED}) increments the streak; a {@code DELIVERED} outcome
+     * resets it (and closes the entry when it owned the probe). Every other outcome — a cancel, a
+     * pause, a deadline expiry, a reap, an operator abort — is a probe rollback, never a failure.
+     * The {@code (submissionId, generation, epoch)} token fences a late completion from a reaped,
+     * superseded or post-probe attempt, which therefore cannot change the current state. Called
+     * only under {@link #registryLock}, after the row's own terminal fields are final.
+     */
+    private void recordDeliveryOutcomeLocked(MutableSubmission submission, int generation,
+            long epoch, ContactStatus target, String error, Instant now) {
+        String clientKey = normalizeClientKey(submission.clientKey);
+        if (target == ContactStatus.DELIVERED) {
+            deliveryQuarantine.recordSuccess(clientKey, submission.submissionId, generation, epoch,
+                    now);
+            return;
+        }
+        if (CONTACT_DISPATCH_FAILED.equals(error)
+                || CONTACT_DELIVERY_LEASE_EXPIRED.equals(error)) {
+            deliveryQuarantine.recordFailure(clientKey, submission.submissionId, generation, epoch,
+                    now);
+            return;
+        }
+        deliveryQuarantine.releaseProbe(clientKey, submission.submissionId, generation, epoch, now);
     }
 
     /**
@@ -1026,6 +1252,9 @@ public class ContactSubmissionService {
             // before any capacity, row, index entry, charge or journal entry exists. An idempotent
             // replay of an existing row already returned above and is therefore still served.
             requireDispatchGateOpenLocked(resolvedClient);
+            // REQ-03 (this task): the quarantine fence sits directly behind the two dispatch
+            // gates, inside the same registryLock section, before capacity is reserved.
+            requireDeliveryQuarantineOpenLocked(resolvedClient);
             reserveAdmissionLocked(resolvedClient);
             MutableSubmission submission = new MutableSubmission(UUID.randomUUID().toString(), name,
                     email, message, key, fingerprint, admittedAt,
@@ -1044,6 +1273,11 @@ public class ContactSubmissionService {
                 markChargedLocked(submission);
                 admitAttemptLocked(submission, 1);
                 enqueueLocked(submission.submissionId, 1, resolvedClient);
+                // REQ-04 (this task): every reservation succeeded, so this admission may now
+                // claim the client's single HALF_OPEN probe slot (a no-op unless the entry is
+                // probe-eligible). The token is the (id, generation, epoch) already stamped on
+                // the row, so no new field is needed.
+                claimProbeLocked(resolvedClient, submission.submissionId, 1);
             } catch (RuntimeException e) {
                 // INV-C4: atomic rollback — close the opened journal entry, drop the row and its
                 // lane entry, release the reserved charge. The code is taken from the failure
@@ -1413,6 +1647,10 @@ public class ContactSubmissionService {
             // mutation and outside the try below, so the refusal opens and closes no journal entry
             // (INV-G2).
             requireDispatchGateOpenLocked(submission.clientKey);
+            // REQ-03 (this task): the delivery-quarantine fence sits directly behind the dispatch
+            // gates, in the same registryLock section and before any capacity is reserved, so a
+            // refusal mutates nothing and writes no journal entry.
+            requireDeliveryQuarantineOpenLocked(submission.clientKey);
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
             Instant previousDeadlineAt = submission.deadlineAt;
@@ -1449,6 +1687,9 @@ public class ContactSubmissionService {
                 submission.attemptRequestIds.put(nextAttempt, requestId);
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+                // REQ-04 (this task): the admission is complete, so it may claim the client's
+                // single HALF_OPEN probe slot; the rollback below releases it again.
+                claimProbeLocked(submission.clientKey, submission.submissionId, nextAttempt);
                 // INV-EX2: budget and record move only after the admission fully succeeded, so a
                 // refusal can never spend budget, append a record or leak a slot.
                 submission.deadlineExtensions = previousDeadlineExtensions + 1;
@@ -1555,6 +1796,10 @@ public class ContactSubmissionService {
             // The check runs before the row is snapshotted or any counter is touched, and it sits
             // outside the try below so the refusal is never journaled (INV-G2).
             requireDispatchGateOpenLocked(submission.clientKey);
+            // REQ-03 (this task): the delivery-quarantine fence sits directly behind the dispatch
+            // gates, in the same registryLock section and before any capacity is reserved, so a
+            // refusal mutates nothing and writes no journal entry.
+            requireDeliveryQuarantineOpenLocked(submission.clientKey);
             int nextAttempt = submission.attempt + 1;
             // REQ-01 (this task): the retrying caller's request id is captured here, under the
             // lock, before the attempt is handed to the executor.
@@ -1586,6 +1831,9 @@ public class ContactSubmissionService {
                 submission.attemptRequestIds.put(nextAttempt, requestId);
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+                // REQ-04 (this task): the admission is complete, so it may claim the client's
+                // single HALF_OPEN probe slot; the rollback below releases it again.
+                claimProbeLocked(submission.clientKey, submission.submissionId, nextAttempt);
             } catch (RuntimeException e) {
                 if (!reserved) {
                     // A gate-refused retry mutates no row and no counter (INV-CQ1); the attempt is
@@ -1661,6 +1909,10 @@ public class ContactSubmissionService {
             // the attempt budget could be extended or the redrive counter spent. Outside the try
             // below, so the refusal opens and closes no journal entry (INV-G2).
             requireDispatchGateOpenLocked(submission.clientKey);
+            // REQ-03 (this task): the delivery-quarantine fence sits directly behind the dispatch
+            // gates, in the same registryLock section and before any capacity is reserved, so a
+            // refusal mutates nothing and writes no journal entry.
+            requireDeliveryQuarantineOpenLocked(submission.clientKey);
             int previousAttempt = submission.attempt;
             int previousMaxAttempts = submission.maxAttempts;
             String previousError = submission.error;
@@ -1698,6 +1950,9 @@ public class ContactSubmissionService {
                 admitAttemptLocked(submission, nextAttempt);
                 submission.redrives = previousRedrives + 1;
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+                // REQ-04 (this task): the admission is complete, so it may claim the client's
+                // single HALF_OPEN probe slot; the rollback below releases it again.
+                claimProbeLocked(submission.clientKey, submission.submissionId, nextAttempt);
             } catch (RuntimeException e) {
                 if (!reserved) {
                     // A gate-refused redrive mutates no row and no counter (INV-CQ1); the attempt
@@ -1831,6 +2086,10 @@ public class ContactSubmissionService {
                         "Illegal contact transition " + submission.status + " -> PAUSED");
             }
             Instant now = Instant.now(clock);
+            // REQ-04 (this task): a pause ends the hand-off without a delivery outcome, so a probe
+            // this attempt owns is released exactly once - before the epoch bump below invalidates
+            // its token - so the pause can never wedge the client's quarantine.
+            releaseProbeLocked(submission, submission.attempt, submission.dispatchEpoch);
             submission.status = ContactStatus.PAUSED;
             // REQ-04: the epoch bump fences every hand-off queued before this pause.
             submission.dispatchEpoch++;
@@ -1901,6 +2160,10 @@ public class ContactSubmissionService {
             }
             // Gate 5: a closed operator gate refuses before any write at all (INV-CQ1).
             requireDispatchGateOpenLocked(submission.clientKey);
+            // REQ-03 (this task): the delivery-quarantine fence sits directly behind the dispatch
+            // gates, in the same registryLock section and before any capacity is reserved, so a
+            // refusal mutates nothing and writes no journal entry.
+            requireDeliveryQuarantineOpenLocked(submission.clientKey);
             // Gate 6: the pending slot is re-taken only after the capacity check passes, so a
             // refused resume leaves pendingHeld, the epoch and the lane ring untouched.
             reservePendingSlotLocked(submission.clientKey);
@@ -1917,6 +2180,9 @@ public class ContactSubmissionService {
             // REQ-03: the same generation is re-queued under the new epoch, so the fair
             // dispatcher serves it like any admitted attempt.
             enqueueLocked(submission.submissionId, submission.attempt, submission.clientKey);
+            // REQ-04 (this task): a resumed row is an admission of the same generation under a
+            // fresh epoch, so it competes for the client's single HALF_OPEN probe slot too.
+            claimProbeLocked(submission.clientKey, submission.submissionId, submission.attempt);
             return snapshot(submission);
         }
     }
@@ -2320,6 +2586,15 @@ public class ContactSubmissionService {
                         }
                         // Per-client gate: only this client loses its remaining turns.
                         blockedThisScan.add(clientKey);
+                    } catch (ContactDeliveryQuarantinedException e) {
+                        // REQ-03 (this task): the delivery quarantine is a client-scoped refusal
+                        // like the quota, pending-budget and per-client dispatch gates, so the
+                        // scan defers exactly as it does under the dispatch gate: only the
+                        // attempted row's schedule moves, no attempt is burned, no journal entry
+                        // is opened, and the other clients keep their turns in this scan.
+                        deferLocked(candidate, now);
+                        lastAttemptedClient = clientKey;
+                        blockedThisScan.add(clientKey);
                     }
                 }
             }
@@ -2442,6 +2717,10 @@ public class ContactSubmissionService {
             // deferral writes no journal entry (INV-G2); the scanner's per-row catch pushes the
             // row's nextRetryAt to the next backoff slot.
             requireDispatchGateOpenLocked(submission.clientKey);
+            // REQ-03 (this task): the delivery-quarantine fence sits directly behind the dispatch
+            // gates, in the same registryLock section and before any capacity is reserved, so a
+            // refusal mutates nothing and writes no journal entry.
+            requireDeliveryQuarantineOpenLocked(submission.clientKey);
             nextAttempt = submission.attempt + 1;
             String previousError = submission.error;
             Instant previousCompletedAt = submission.completedAt;
@@ -2469,6 +2748,9 @@ public class ContactSubmissionService {
                 submission.attemptRequestIds.put(nextAttempt, AUTO_RETRY_REQUEST_ID);
                 admitAttemptLocked(submission, nextAttempt);
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
+                // REQ-04 (this task): the admission is complete, so it may claim the client's
+                // single HALF_OPEN probe slot; the rollback below releases it again.
+                claimProbeLocked(submission.clientKey, submission.submissionId, nextAttempt);
             } catch (RuntimeException e) {
                 if (!reserved) {
                     // REQ-05 (this task): a per-client pending-budget refusal is journal-free, so
@@ -2738,6 +3020,12 @@ public class ContactSubmissionService {
             failQuietly(submission, generation, error);
         }
         releaseChargeLocked(submission);
+        // REQ-02 / REQ-03 / REQ-04 / REQ-05 (this task): the single delivery-quarantine outcome
+        // funnel. Fenced by the attempt generation and the probe ownership the transition above
+        // was decided on, so a late completion from a reaped, superseded or post-probe attempt
+        // cannot close a newly opened quarantine or move the current failure count.
+        recordDeliveryOutcomeLocked(submission, generation, submission.dispatchEpoch, target, error,
+                now);
     }
 
     // ---------------------------------------------------------------------
@@ -2789,6 +3077,10 @@ public class ContactSubmissionService {
      * its charge are dropped together (REQ-04).
      */
     private void rollbackAdmissionLocked(MutableSubmission submission) {
+        // REQ-04 (this task): a rolled-back admission never reaches a delivery outcome, so a probe
+        // it claimed is released here (a no-op when this row owns no probe), before the row leaves
+        // the registry.
+        releaseProbeLocked(submission, submission.attempt, submission.dispatchEpoch);
         withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
         submissions.remove(submission.submissionId);
         ClientScopedKey scoped = scopedKey(submission);
@@ -2806,6 +3098,9 @@ public class ContactSubmissionService {
      * automatic retry leaves the durable submission exactly as it was.
      */
     private void releaseAdmissionLocked(MutableSubmission submission, int generation) {
+        // REQ-04 (this task): a refused admission (quota, pending budget, queue or a gate) releases
+        // its probe exactly once, so a probe the downstream gates refused never wedges the client.
+        releaseProbeLocked(submission, generation, submission.dispatchEpoch);
         withdrawLaneEntryLocked(submission.submissionId, generation);
         releaseChargeLocked(submission);
     }
