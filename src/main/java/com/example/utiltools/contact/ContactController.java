@@ -81,6 +81,11 @@ public class ContactController {
                             description = "CONTACT_QUOTA_EXCEEDED: the caller already holds "
                                     + "utiltools.contact.max-active-submissions-per-client "
                                     + "non-terminal submissions",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                            description = "CONTACT_PENDING_LIMIT_EXCEEDED: the caller already holds "
+                                    + "utiltools.contact.max-pending-submissions-per-client "
+                                    + "submissions with a pending dispatch slot",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> submit(
@@ -216,7 +221,9 @@ public class ContactController {
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
                             description = "CONTACT_QUEUE_FULL or CONTACT_QUOTA_EXCEEDED: no "
-                                    + "admission slot was reservable; the FAILED row is unchanged",
+                                    + "admission slot was reservable, or the caller is at "
+                                    + "utiltools.contact.max-pending-submissions-per-client "
+                                    + "(CONTACT_PENDING_LIMIT_EXCEEDED); the FAILED row is unchanged",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> extendDeadline(
@@ -238,7 +245,8 @@ public class ContactController {
                                     + "attempt budget does not allow a retry",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
-                            description = "CONTACT_QUEUE_FULL: retry cannot reserve a dispatch slot",
+                            description = "CONTACT_QUEUE_FULL or CONTACT_PENDING_LIMIT_EXCEEDED: "
+                                    + "retry cannot reserve a dispatch slot",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> retry(
@@ -267,8 +275,9 @@ public class ContactController {
                                     + "redrive budget is exhausted",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
-                            description = "CONTACT_QUEUE_FULL: redrive cannot reserve a dispatch "
-                                    + "slot; the DEAD_LETTERED row is unchanged",
+                            description = "CONTACT_QUEUE_FULL or CONTACT_PENDING_LIMIT_EXCEEDED: "
+                                    + "redrive cannot reserve a dispatch slot; the DEAD_LETTERED "
+                                    + "row is unchanged",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> redrive(
@@ -410,7 +419,10 @@ public class ContactController {
                     + "the quota charge is released exactly once and the route still answers 409 "
                     + "CONTACT_TRANSITION_CONFLICT. A closed process-wide or per-client dispatch "
                     + "gate is 409 CONTACT_DISPATCH_SUSPENDED and a full pending pool is 429 "
-                    + "CONTACT_QUEUE_FULL; both restore a byte-identical PAUSED snapshot.",
+                    + "CONTACT_QUEUE_FULL; a caller at "
+                    + "utiltools.contact.max-pending-submissions-per-client is 429 "
+                    + "CONTACT_PENDING_LIMIT_EXCEEDED. All three restore a byte-identical PAUSED "
+                    + "snapshot.",
             responses = {
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
                             description = "Resumed: the DISPATCHING snapshot at the same attempt "
@@ -429,8 +441,9 @@ public class ContactController {
                                     + "CONTACT_DISPATCH_SUSPENDED: a closed dispatch gate",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class))),
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
-                            description = "CONTACT_QUEUE_FULL: the pending pool is full, so the "
-                                    + "PAUSED snapshot is restored unchanged",
+                            description = "CONTACT_QUEUE_FULL or CONTACT_PENDING_LIMIT_EXCEEDED: "
+                                    + "the pending pool is full or the caller is at its per-client "
+                                    + "pending ceiling, so the PAUSED snapshot is restored unchanged",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
     public ResponseEntity<ApiResponse<ContactSubmissionResponse>> resume(
@@ -503,7 +516,10 @@ public class ContactController {
             description = "Read-only operator aggregate of the contact dispatch workflow: the configured "
                     + "utiltools.contact.max-redrives budget, the DEAD_LETTERED count, how many of those "
                     + "rows have spent that redrive budget, how many rows are QUEUED or DISPATCHING, and "
-                    + "the pending dispatch gate (workers + queue capacity). An empty registry answers "
+                    + "the pending dispatch gate (workers + queue capacity). "
+                    + "maxPendingSubmissionsPerClient is the effective "
+                    + "utiltools.contact.max-pending-submissions-per-client per-client pending ceiling "
+                    + "(0 = no per-client pending budget). An empty registry answers "
                     + "200 with zero counts (never 404). purgedCount is the tombstone count of the purge "
                     + "log, read from the same registry snapshot, so the DEAD_LETTERED and purged "
                     + "populations reconcile. Pure read: no row, pendingAttempts counter or "

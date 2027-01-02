@@ -103,6 +103,9 @@ public class ContactSubmissionService {
     /** Bounded code an admission refused by the per-client quota gate is journaled under. */
     public static final String CONTACT_QUOTA_EXCEEDED = "CONTACT_QUOTA_EXCEEDED";
 
+    /** Bounded code an admission refused by the per-client pending budget is journaled under. */
+    public static final String CONTACT_PENDING_LIMIT_EXCEEDED = "CONTACT_PENDING_LIMIT_EXCEEDED";
+
     /** Bounded code an admission refused by the global dispatch gate is journaled under. */
     public static final String CONTACT_QUEUE_FULL = "CONTACT_QUEUE_FULL";
 
@@ -162,6 +165,9 @@ public class ContactSubmissionService {
     /** REQ-01 default per-client cap on in-flight {@code DISPATCHING} attempts; {@code 0} disables
      *  the cap entirely and reproduces the unlimited execution share. */
     public static final int DEFAULT_MAX_DISPATCHING_PER_CLIENT = 0;
+    /** REQ-01 (this task) default per-client ceiling on rows holding a pending dispatch slot;
+     *  {@code 0} disables the budget and reproduces the pre-existing global-gate behaviour. */
+    public static final int DEFAULT_MAX_PENDING_SUBMISSIONS_PER_CLIENT = 0;
     /** REQ-04 default capacity of the in-process purge tombstone log (newest first). */
     public static final int DEFAULT_PURGE_TOMBSTONE_CAPACITY = 100;
     /** REQ-05 (this task): fixed capacity of the in-process abort log (newest first); the oldest
@@ -197,6 +203,9 @@ public class ContactSubmissionService {
     /** REQ-01 per-client cap on attempts handed to a worker and not yet returned; {@code 0}
      *  disables the cap. */
     private final int maxDispatchingPerClient;
+    /** REQ-01 (this task) per-client ceiling on submissions holding a pending dispatch slot;
+     *  {@code 0} disables the budget. */
+    private final int maxPendingSubmissionsPerClient;
     /** REQ-02 (this task) bounded per-submission deadline-extension budget; {@code 0} disables
      *  {@link #extendDeadline} entirely. */
     private final int maxDeadlineExtensions;
@@ -364,7 +373,9 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.max-dispatching-per-client:0}")
             int maxDispatchingPerClient,
             @Value("${utiltools.contact.max-deadline-extensions:1}")
-            int maxDeadlineExtensions) {
+            int maxDeadlineExtensions,
+            @Value("${utiltools.contact.max-pending-submissions-per-client:0}")
+            int maxPendingSubmissionsPerClient) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
                 Math.max(1, workerCount),
@@ -384,7 +395,8 @@ public class ContactSubmissionService {
                 defaultDeadlineSeconds,
                 maxClientDispatchGates,
                 maxDispatchingPerClient,
-                maxDeadlineExtensions);
+                maxDeadlineExtensions,
+                maxPendingSubmissionsPerClient);
     }
 
     /**
@@ -542,6 +554,29 @@ public class ContactSubmissionService {
             int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
             int defaultDeadlineSeconds, int maxClientDispatchGates,
             int maxDispatchingPerClient, int maxDeadlineExtensions) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity, defaultDeadlineSeconds,
+                maxClientDispatchGates, maxDispatchingPerClient, maxDeadlineExtensions,
+                DEFAULT_MAX_PENDING_SUBMISSIONS_PER_CLIENT);
+    }
+
+    /**
+     * Test-visible constructor with the per-client pending budget explicit (REQ-01, this task):
+     * {@code maxPendingSubmissionsPerClient} is the per-client ceiling on submissions that hold a
+     * pending dispatch slot; {@code 0} disables the budget and any value outside
+     * {@code 0..maxActiveSubmissionsPerClient} fails construction, exactly like the startup
+     * property validation.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds, int maxClientDispatchGates,
+            int maxDispatchingPerClient, int maxDeadlineExtensions,
+            int maxPendingSubmissionsPerClient) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -555,6 +590,7 @@ public class ContactSubmissionService {
         this.maxRedrives = maxRedrives;
         this.maxActiveSubmissionsPerClient = maxActiveSubmissionsPerClient;
         this.maxDispatchingPerClient = maxDispatchingPerClient;
+        this.maxPendingSubmissionsPerClient = maxPendingSubmissionsPerClient;
         this.maxDeadlineExtensions = maxDeadlineExtensions;
         this.purgeTombstoneCapacity = purgeTombstoneCapacity;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
@@ -574,6 +610,19 @@ public class ContactSubmissionService {
                     "invalid contact dispatch concurrency configuration: utiltools.contact."
                             + "max-dispatching-per-client=" + maxDispatchingPerClient
                             + " must be 0 (no per-client dispatch cap) or between 1 and "
+                            + maxActiveSubmissionsPerClient);
+        }
+        // REQ-01 (this task): the per-client pending budget is either disabled (0) or a positive
+        // ceiling inside the per-client admission quota; an out-of-range value fails startup
+        // instead of silently disabling or over-committing the bound.
+        if (maxPendingSubmissionsPerClient < 0
+                || (maxPendingSubmissionsPerClient > 0
+                    && maxPendingSubmissionsPerClient > maxActiveSubmissionsPerClient)) {
+            throw new IllegalStateException(
+                    "invalid contact pending admission configuration: utiltools.contact."
+                            + "max-pending-submissions-per-client="
+                            + maxPendingSubmissionsPerClient
+                            + " must be 0 (no per-client pending cap) or between 1 and "
                             + maxActiveSubmissionsPerClient);
         }
         if (retryBackoffBaseMs <= 0 || retryBackoffMaxMs < retryBackoffBaseMs
@@ -1091,7 +1140,8 @@ public class ContactSubmissionService {
             }
             return new ContactQuarantineStatusResponse(maxRedrives, deadLettered, redriveExhausted,
                     pending, workerCount + queueCapacity, submissions.size(),
-                    maxActiveSubmissionsPerClient, maxDispatchingPerClient, purgeLog.size());
+                    maxActiveSubmissionsPerClient, maxDispatchingPerClient,
+                    maxPendingSubmissionsPerClient, purgeLog.size());
         }
     }
 
@@ -1853,7 +1903,7 @@ public class ContactSubmissionService {
             requireDispatchGateOpenLocked(submission.clientKey);
             // Gate 6: the pending slot is re-taken only after the capacity check passes, so a
             // refused resume leaves pendingHeld, the epoch and the lane ring untouched.
-            reservePendingSlotLocked();
+            reservePendingSlotLocked(submission.clientKey);
             submission.pendingHeld = true;
             submission.status = ContactStatus.DISPATCHING;
             // REQ-04: a fresh epoch fences the pre-pause hand-off of this same generation.
@@ -2254,6 +2304,13 @@ public class ContactSubmissionService {
                         deferLocked(candidate, now);
                         lastAttemptedClient = clientKey;
                         blockedThisScan.add(clientKey);
+                    } catch (ContactPendingLimitExceededException e) {
+                        // REQ-05 (this task): the per-client pending budget is a client-scoped
+                        // refusal like the quota gate — defer only the attempted row, skip the
+                        // client's remaining candidates in this scan, and rotate away from it.
+                        deferLocked(candidate, now);
+                        lastAttemptedClient = clientKey;
+                        blockedThisScan.add(clientKey);
                     } catch (ContactDispatchSuspendedException e) {
                         deferLocked(candidate, now);
                         lastAttemptedClient = clientKey;
@@ -2414,6 +2471,12 @@ public class ContactSubmissionService {
                 enqueueLocked(submission.submissionId, nextAttempt, submission.clientKey);
             } catch (RuntimeException e) {
                 if (!reserved) {
+                    // REQ-05 (this task): a per-client pending-budget refusal is journal-free, so
+                    // a client parked at its cap cannot inflate the journal once per scan and the
+                    // deferred row keeps its attempt, status and schedule untouched.
+                    if (e instanceof ContactPendingLimitExceededException) {
+                        throw e;
+                    }
                     // REQ-04: nothing was mutated, so only the refused attempt itself is recorded.
                     journalRejectedAdmission(submission, nextAttempt, AUTO_RETRY_REQUEST_ID, e);
                     throw e;
@@ -2693,6 +2756,15 @@ public class ContactSubmissionService {
         if (active >= maxActiveSubmissionsPerClient) {
             throw new ContactQuotaExceededException(maxActiveSubmissionsPerClient, active);
         }
+        // REQ-03 (this task): the per-client pending budget sits between the quota and the global
+        // gate, so one client can never consume every pending slot while another still has room.
+        if (maxPendingSubmissionsPerClient > 0) {
+            int pending = pendingForClientLocked(clientKey);
+            if (pending >= maxPendingSubmissionsPerClient) {
+                throw new ContactPendingLimitExceededException(
+                        maxPendingSubmissionsPerClient, pending);
+            }
+        }
         if (pendingAttempts >= workerCount + queueCapacity) {
             throw new ContactQueueFullException();
         }
@@ -2780,14 +2852,57 @@ public class ContactSubmissionService {
     }
 
     /**
+     * REQ-02 (this task): client key -> rows of that client currently holding a pending slot,
+     * derived on demand from the single source of truth {@code pendingHeld}. No second mutable
+     * counter and no retained per-client map exist, so the derived count can never drift from
+     * {@code pendingAttempts}; the scan is bounded by {@code maxRetainedSubmissions}.
+     *
+     * <p>Called only under {@link #registryLock}.</p>
+     */
+    private Map<String, Integer> pendingByClientLocked() {
+        Map<String, Integer> pending = new HashMap<>();
+        for (MutableSubmission submission : submissions.values()) {
+            if (!submission.pendingHeld) {
+                continue;
+            }
+            String key = submission.clientKey == null
+                    ? ClientKeyResolver.UNKNOWN_CLIENT : submission.clientKey;
+            pending.merge(key, 1, Integer::sum);
+        }
+        return pending;
+    }
+
+    /**
+     * REQ-02 (this task): the named client's count of rows holding a pending slot, derived from
+     * {@code pendingHeld} exactly like {@link #pendingByClientLocked()}.
+     *
+     * <p>Called only under {@link #registryLock}.</p>
+     */
+    private int pendingForClientLocked(String clientKey) {
+        String key = clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
+        return pendingByClientLocked().getOrDefault(key, 0);
+    }
+
+    /**
      * REQ-03 (this task): re-takes one {@code pendingAttempts} slot for a resumed row, after the
      * capacity check has passed. The {@code workerCount + queueCapacity} gate is the same one
      * new admissions use, so a resumed row can never push the pool past its ceiling; the caller
      * sets {@code pendingHeld} right after, so a refused resume leaves no counter residue.
      *
+     * <p>REQ-03 (this task): a resume also re-takes a per-client pending slot, so it re-checks the
+     * per-client pending budget before the global gate — the same ordered pair the admission gate
+     * applies, minus the quota gate (a {@code PAUSED} row keeps its quota charge).</p>
+     *
      * <p>Called only under {@link #registryLock}.</p>
      */
-    private void reservePendingSlotLocked() {
+    private void reservePendingSlotLocked(String clientKey) {
+        if (maxPendingSubmissionsPerClient > 0) {
+            int pending = pendingForClientLocked(clientKey);
+            if (pending >= maxPendingSubmissionsPerClient) {
+                throw new ContactPendingLimitExceededException(
+                        maxPendingSubmissionsPerClient, pending);
+            }
+        }
         if (pendingAttempts >= workerCount + queueCapacity) {
             throw new ContactQueueFullException();
         }
@@ -3042,6 +3157,47 @@ public class ContactSubmissionService {
     }
 
     /**
+     * REQ-02 / REQ-07 (this task): the named client's derived pending count (rows holding a
+     * pending slot); test seam for the per-client pending budget.
+     */
+    int pendingAttemptsForClient(String clientKey) {
+        synchronized (registryLock) {
+            return pendingForClientLocked(clientKey);
+        }
+    }
+
+    /** The global pending counter, read under the lock that guards it; test seam (REQ-02). */
+    int pendingAttemptsTotal() {
+        synchronized (registryLock) {
+            return pendingAttempts;
+        }
+    }
+
+    /**
+     * REQ-02 (this task): the conservation assertion — the derived per-client pending counts sum
+     * exactly to {@code pendingAttempts}, no entry is negative and no entry refers to a client
+     * with zero pending rows. Throws {@link IllegalStateException} naming both totals otherwise,
+     * so any divergence between the derived count and the global counter is loud.
+     */
+    void assertPendingConservation() {
+        synchronized (registryLock) {
+            Map<String, Integer> derived = pendingByClientLocked();
+            int sum = 0;
+            for (Map.Entry<String, Integer> entry : derived.entrySet()) {
+                if (entry.getValue() == null || entry.getValue() <= 0) {
+                    throw new IllegalStateException("pending conservation violated: client entry "
+                            + "is not positive (" + entry.getValue() + ")");
+                }
+                sum += entry.getValue();
+            }
+            if (sum != pendingAttempts) {
+                throw new IllegalStateException("pending conservation violated: derived=" + sum
+                        + ", pendingAttempts=" + pendingAttempts);
+            }
+        }
+    }
+
+    /**
      * Number of {@link #pollNextLocked()} sweeps the dispatcher has run; test seam for the
      * no-busy-spin assertion (DOD-03), since a parked dispatcher sweeps no further.
      */
@@ -3281,6 +3437,9 @@ public class ContactSubmissionService {
     private static String admissionErrorCode(RuntimeException cause, String fallback) {
         if (cause instanceof ContactQuotaExceededException) {
             return CONTACT_QUOTA_EXCEEDED;
+        }
+        if (cause instanceof ContactPendingLimitExceededException) {
+            return CONTACT_PENDING_LIMIT_EXCEEDED;
         }
         if (cause instanceof ContactQueueFullException) {
             return CONTACT_QUEUE_FULL;

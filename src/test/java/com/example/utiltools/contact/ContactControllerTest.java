@@ -263,7 +263,7 @@ class ContactControllerTest {
     @DisplayName("GET " + BASE + "/quarantine-status projects the redrive budget and mutates nothing")
     void quarantineStatusReportsAggregateWithoutMutatingCalls() throws Exception {
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 7));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -276,6 +276,7 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.data.retainedSubmissionCount").value(5))
                 .andExpect(jsonPath("$.data.maxActiveSubmissionsPerClient").value(20))
                 .andExpect(jsonPath("$.data.maxDispatchingPerClient").value(2))
+                .andExpect(jsonPath("$.data.maxPendingSubmissionsPerClient").value(2))
                 .andExpect(jsonPath("$.data.purgedCount").value(7))
                 .andExpect(jsonPath("$.data.id").doesNotExist())
                 .andExpect(jsonPath("$.data.status").doesNotExist())
@@ -302,7 +303,7 @@ class ContactControllerTest {
         when(service.get("quarantine-status"))
                 .thenThrow(new ContactSubmissionNotFoundException("quarantine-status"));
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 7));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -318,7 +319,7 @@ class ContactControllerTest {
      * DOD-06 / REQ-01: the projection carries the effective
      * {@code utiltools.contact.max-dispatching-per-client} cap as {@code maxDispatchingPerClient}
      * - {@code 0}, the disabled default, as well as a configured value - and widens no other
-     * surface: the {@code data} object is exactly the nine aggregate components, every value is an
+     * surface: the {@code data} object is exactly the ten aggregate components, every value is an
      * integer count, and no client key, submission id or payload field reaches the JSON body.
      */
     @Test
@@ -326,7 +327,7 @@ class ContactControllerTest {
     void quarantineStatusCarriesMaxDispatchingPerClientWithoutClientKeys() throws Exception {
         for (int cap : new int[] {0, 2}) {
             when(service.quarantineStatus()).thenReturn(
-                    new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, cap, 7));
+                    new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, cap, 0, 7));
 
             String body = mockMvc.perform(get(BASE + "/quarantine-status"))
                     .andExpect(status().isOk())
@@ -340,7 +341,7 @@ class ContactControllerTest {
             assertThat(names).containsExactlyInAnyOrder(
                     "maxRedrives", "deadLetteredCount", "redriveExhaustedCount", "pendingCount",
                     "pendingDispatchGate", "retainedSubmissionCount", "maxActiveSubmissionsPerClient",
-                    "maxDispatchingPerClient", "purgedCount");
+                    "maxDispatchingPerClient", "maxPendingSubmissionsPerClient", "purgedCount");
             data.forEach(value -> assertThat(value.isInt()).isTrue());
         }
     }

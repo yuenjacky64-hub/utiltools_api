@@ -6,6 +6,7 @@ import com.example.utiltools.bulkhead.BulkheadQuarantineNotFoundException;
 import com.example.utiltools.contact.ContactDispatchGateConflictException;
 import com.example.utiltools.contact.ContactDispatchSuspendedException;
 import com.example.utiltools.contact.ContactIdempotencyConflictException;
+import com.example.utiltools.contact.ContactPendingLimitExceededException;
 import com.example.utiltools.contact.ContactQueueFullException;
 import com.example.utiltools.contact.ContactQuotaExceededException;
 import com.example.utiltools.contact.ContactSubmissionNotFoundException;
@@ -301,6 +302,19 @@ public class GlobalExceptionHandler {
         details.put("activeSubmissions", ex.activeSubmissions());
         ApiResponse<Void> response =
                 ApiResponse.error(ex.getMessage(), "CONTACT_QUOTA_EXCEEDED", details);
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
+    }
+
+    @ExceptionHandler(ContactPendingLimitExceededException.class)
+    public ResponseEntity<ApiResponse<Void>> handleContactPendingLimitExceeded(
+            ContactPendingLimitExceededException ex) {
+        // Bounded integers only: the effective per-client pending ceiling and the client's own
+        // current pending count, never the client key, a submission id or any row payload.
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("limit", ex.limit());
+        details.put("pending", ex.pending());
+        ApiResponse<Void> response =
+                ApiResponse.error(ex.getMessage(), "CONTACT_PENDING_LIMIT_EXCEEDED", details);
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(response);
     }
 
