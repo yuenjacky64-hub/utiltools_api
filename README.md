@@ -151,7 +151,7 @@ utiltools_api/
 | `POST` | `/api/v1/utils/datetime/convert` | Convert epoch timestamp or ISO string to target timezone & pattern (caps: input 256, targetTimeZone 64, customPattern 128, inputFormat 32 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `POST` | `/api/v1/utils/datetime/diff` | Calculate duration & difference between two datetime points (caps: start 256, end 256 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `POST` | `/api/v1/utils/datetime/shift` | Add or subtract a duration in a target IANA timezone (DST- and month-end-aware) (caps: input 256, targetTimeZone 64, customPattern 128 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
-| `POST` | `/api/v1/utils/datetime/duration` | Parse an ISO-8601 duration into components and total seconds, or format signed seconds/nanos back to canonical ISO-8601 text |
+| `POST` | `/api/v1/utils/datetime/duration` | Parse an ISO-8601 duration into components and total seconds, or format signed seconds/nanos back to canonical ISO-8601 text (caps: input 64 chars; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `POST` | `/api/v1/utils/datetime/business-days` | Add or subtract a signed number of business days in a target IANA timezone, skipping weekends and an optional ISO `yyyy-MM-dd` holiday list (DST wall-clock preserving) (caps: input 256, targetTimeZone 64, customPattern 128 chars, holidays max 366 entries; over-limit returns 400 VALIDATION_ERROR before journaling) |
 | `POST` | `/api/v1/utils/datetime/business-days/between` | Count `calendarDays`, `businessDays`, `weekendDays` and `holidayDays` over a `startDate`..`endDate` ISO range (`inclusive` defaults to `true`) using the `/datetime/business-days` rules — Saturdays and Sundays are weekends, and a holiday counts only when it falls on a weekday, so a weekend holiday is never double-counted; `businessDays = calendarDays - weekendDays - holidayDays`, holidays are deduped (max 366), the span is bounded at 40,000 days and a reversed range, malformed date or blank holiday entry is a `400 BAD_REQUEST`; journalled as `DATETIME_BUSINESS_DAYS_BETWEEN` |
 | `POST` | `/api/v1/utils/datetime/range` | Enumerate a bounded, ordered list of `yyyy-MM-dd` dates between two dates with a `DAYS`/`WEEKS`/`MONTHS`/`YEARS` unit, positive `step` (1–1000) and inclusive/exclusive end (max 1000 points) |
@@ -616,7 +616,10 @@ curl "http://localhost:8080/api/v1/utils/datetime/timezones?prefix=Asia&limit=3"
 Turns an ISO-8601 duration into components plus total seconds (`PARSE`), or turns signed seconds/nanos back into
 canonical ISO-8601 text (`FORMAT`). Parsing accepts an optional leading `+`/`-` and the week, day, hour, minute and
 second designators, including fractional seconds (`P2W`, `P1DT2H30M`, `PT1.5S`, `PT0S`); weeks are expanded into
-days. Calendar-dependent units (`P1Y`, `P1M`), a bare `P`, and malformed or overlong input are rejected with HTTP 400.
+days. `input` is capped at 64 characters by bean validation, so an over-limit `input` returns HTTP 400 with `error`
+`VALIDATION_ERROR` and the detail `input must be at most 64 characters` before the call is journalled; malformed or
+unsupported-unit input within the cap and calendar-dependent units (`P1Y`, `P1M`) or a bare `P` still return 400
+`BAD_REQUEST` and are journalled as `FAILED`.
 Every call is journalled as `DATETIME_DURATION` and replays deterministically.
 
 ```bash

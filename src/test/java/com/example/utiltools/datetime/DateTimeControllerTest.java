@@ -830,6 +830,63 @@ class DateTimeControllerTest {
     }
 
     @Test
+    @DisplayName("POST /api/v1/utils/datetime/duration - should reject a 65-character input with 400 VALIDATION_ERROR before journaling")
+    void shouldRejectOverLongDurationInputBeforeJournaling() throws Exception {
+        String overLong = "P" + "1".repeat(64);
+
+        String parseBody = """
+                {"action": "PARSE", "input": "%s"}
+                """.formatted(overLong);
+
+        String formatBody = """
+                {"action": "FORMAT", "seconds": -5400, "input": "%s"}
+                """.formatted(overLong);
+
+        int before = auditJournal.size();
+
+        mockMvc.perform(post("/api/v1/utils/datetime/duration")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(parseBody))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", org.hamcrest.Matchers.hasItem("input must be at most 64 characters")));
+
+        mockMvc.perform(post("/api/v1/utils/datetime/duration")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(formatBody))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.details", org.hamcrest.Matchers.hasItem("input must be at most 64 characters")));
+
+        assertThat(auditJournal.size()).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/datetime/duration - should accept a valid 64-character input at the length cap boundary")
+    void shouldAcceptDurationInputAtLengthCapBoundary() throws Exception {
+        String boundary = "P" + "0".repeat(30) + "1" + "W" + "0".repeat(29) + "1" + "D";
+        assertThat(boundary).hasSize(64);
+
+        String body = """
+                {"action": "PARSE", "input": "%s"}
+                """.formatted(boundary);
+
+        mockMvc.perform(post("/api/v1/utils/datetime/duration")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.action").value("PARSE"))
+                .andExpect(jsonPath("$.data.input").value(boundary))
+                .andExpect(jsonPath("$.data.iso").value("P8D"))
+                .andExpect(jsonPath("$.data.days").value(8))
+                .andExpect(jsonPath("$.data.totalSeconds").value(691200))
+                .andExpect(jsonPath("$.error").doesNotExist());
+    }
+
+    @Test
     @DisplayName("POST /api/v1/utils/datetime/business-days - skips the weekend and the holiday list")
     void shouldCalculateBusinessDaysSkippingWeekendAndHolidays() throws Exception {
         String weekend = """
