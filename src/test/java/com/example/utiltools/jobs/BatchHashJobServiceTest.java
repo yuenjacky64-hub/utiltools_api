@@ -3867,7 +3867,8 @@ class BatchHashJobServiceTest {
                     before.maxAttempts(), before.attempts(), after.executionLeaseExpiresAt(),
                     after.lastHeartbeatAt(), before.completedItems(), before.deadlineAt(),
                     before.succeededItems(), before.failedItems(), before.redrives(),
-                    before.autoFailovers(), before.maxRedrives()));
+                    before.autoFailovers(), before.maxRedrives(), before.pausedAt(),
+                    before.restarts(), before.maxRestarts()));
         } finally {
             crypto.unblock("c");
         }
@@ -7595,6 +7596,562 @@ class BatchHashJobServiceTest {
         // The read is a pure projection: clamping and windowing never mutate the stored log.
         assertThat(service.forceCancelLog(100)).isEqualTo(window);
         assertThat((Collection<?>) readField(service, "forceCancelLog")).hasSize(100);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Operator-fenced restart of cancelled jobs (UTILTOOLS-260): REQ-01 … REQ-05.
+    // ---------------------------------------------------------------------------------------------
+
+    /** Restart fixture: explicit budgets, one client slot unless overridden, no clock games. */
+    private BatchHashJobService restartService(CryptoService crypto, int maxAttempts, int maxRestarts,
+            int workerCount, int queueCapacity, int maxActiveJobsPerClient) {
+        return new BatchHashJobService(crypto, workerCount, queueCapacity, 300, maxAttempts, 30, 5000, 10,
+                maxActiveJobsPerClient, 0L, 1000, 0, 0, 0, 100, 0L, maxRestarts, Clock.systemUTC(), null);
+    }
+
+    /** Runs {@code restart} expecting the bounded conflict and returns it for field-level assertions. */
+    private JobRestartConflictException restartConflictFrom(String jobId, int expectedAttempt) {
+        try {
+            service.restart(jobId, expectedAttempt, "operator restarted a cancelled job");
+        } catch (JobRestartConflictException e) {
+            return e;
+        }
+        throw new AssertionError("Expected JobRestartConflictException for job " + jobId);
+    }
+
+    /** Byte-level view of a polled snapshot, so a refusal can be proven to change nothing. */
+    private static String restartSnapshotJson(BatchHashJobResponse response) {
+        try {
+            return new ObjectMapper().findAndRegisterModules().writeValueAsString(response);
+        } catch (Exception e) {
+            throw new IllegalStateException("cannot serialize the job snapshot", e);
+        }
+    }
+
+    /** DOD-01 / REQ-01, REQ-02: the accepted edge keeps the job, buys attempt+1 and the batch completes. */
+    @Test
+    @DisplayName("restart - a CANCELLED job is requeued at attempt+1, keeps its identity and completes")
+    void shouldRestartCancelledJobAndRequeueAttemptPlusOne() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 10, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, "restart-key"));
+        // Pause first so the cancelled job carries a real attempt-history row to preserve.
+        service.pause(queued.jobId(), 1, "operator pause before the cancel");
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(cancelled.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(cancelled.attempt()).isEqualTo(1);
+        assertThat(cancelled.maxAttempts()).isEqualTo(1);
+        assertThat(cancelled.restarts()).isZero();
+        assertThat(cancelled.maxRestarts()).isEqualTo(3);
+        assertThat(cancelled.attempts()).hasSize(1);
+        assertThat(cancelled.attempts().get(0).status()).isEqualTo(JobStatus.CANCELLED);
+
+        BatchHashJobResponse restarted = service.restart(queued.jobId(), 1, "cancelled by mistake");
+
+        assertThat(restarted.jobId()).isEqualTo(cancelled.jobId());
+        assertThat(restarted.idempotencyKey()).isEqualTo("restart-key");
+        assertThat(restarted.createdAt()).isEqualTo(cancelled.createdAt());
+        assertThat(restarted.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(restarted.attempt()).isEqualTo(2);
+        assertThat(restarted.maxAttempts()).isEqualTo(2); // extended only because 2 > 1
+        assertThat(restarted.restarts()).isEqualTo(1);
+        assertThat(restarted.maxRestarts()).isEqualTo(3);
+        assertThat(restarted.error()).isNull();
+        assertThat(restarted.results()).isNull();
+        assertThat(restarted.startedAt()).isNull();
+        assertThat(restarted.completedAt()).isNull();
+        assertThat(restarted.completedItems()).isZero();
+        assertThat(restarted.succeededItems()).isEmpty();
+        assertThat(restarted.failedItems()).isEmpty();
+        assertThat(restarted.attempts()).isEqualTo(cancelled.attempts()); // history preserved
+
+        // The requeued generation really runs: the released worker hashes it to COMPLETED.
+        releaseHash.countDown();
+        BatchHashJobResponse completed = awaitStatus(queued.jobId(), JobStatus.COMPLETED);
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        assertThat(completed.attempt()).isEqualTo(2);
+        assertThat(completed.restarts()).isEqualTo(1);
+        assertThat(completed.completedItems()).isEqualTo(1);
+        assertThat(completed.results()).hasSize(1);
+        assertThat(completed.attempts()).hasSize(2);
+        assertThat(completed.attempts().get(0).status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(completed.attempts().get(1).status()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(service.restartLog(100)).hasSize(1);
+    }
+
+    /** DOD-01 / REQ-02: a budget already wider than the new attempt is never shortened. */
+    @Test
+    @DisplayName("restart - maxAttempts stays at the configured budget when it already exceeds attempt+1")
+    void shouldKeepMaxAttemptsWhenItAlreadyExceedsTheNewAttempt() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                5, 3, 1, 10, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("wide-budget"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(cancelled.maxAttempts()).isEqualTo(5);
+
+        BatchHashJobResponse restarted = service.restart(queued.jobId(), 1, "operator restarted it");
+
+        assertThat(restarted.attempt()).isEqualTo(2);
+        assertThat(restarted.maxAttempts()).isEqualTo(5); // 2 < 5, so the budget is untouched
+        assertThat(restarted.restarts()).isEqualTo(1);
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        BatchHashJobResponse completed = awaitStatus(queued.jobId(), JobStatus.COMPLETED);
+        assertThat(completed.maxAttempts()).isEqualTo(5);
+    }
+
+    /**
+     * DOD-02 / REQ-01, REQ-02: a stale fence, a non-CANCELLED row and a spent restart budget each
+     * answer 409 with a byte-identical snapshot, no restart record and no budget consumed.
+     */
+    @Test
+    @DisplayName("restart - stale fence, non-CANCELLED job and spent budget are 409 and change nothing")
+    void shouldRejectStaleNonCancelledAndSpentRestartBudgetWith409AndByteIdenticalSnapshot() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        // One restart permitted per job, so the second restart of the same row is over budget.
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                3, 1, 1, 10, 1000);
+
+        BatchHashJobResponse completed = awaitStatus(
+                service.submit(new BatchHashRequest("SHA-256", List.of("done"), null, null)).jobId(),
+                JobStatus.COMPLETED);
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(cancelled.status()).isEqualTo(JobStatus.CANCELLED);
+
+        // Non-CANCELLED: the COMPLETED row is refused with its own status reported back.
+        String completedBefore = restartSnapshotJson(service.getJob(completed.jobId()));
+        JobRestartConflictException completedConflict = restartConflictFrom(completed.jobId(), 1);
+        assertThat(completedConflict.jobId()).isEqualTo(completed.jobId());
+        assertThat(completedConflict.status()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(completedConflict.restarts()).isZero();
+        assertThat(completedConflict.maxRestarts()).isEqualTo(1);
+        assertThat(restartSnapshotJson(service.getJob(completed.jobId()))).isEqualTo(completedBefore);
+
+        // Stale fence: the operator still believes the cancelled generation is attempt 2.
+        String cancelledBefore = restartSnapshotJson(service.getJob(queued.jobId()));
+        JobRestartConflictException staleConflict = restartConflictFrom(queued.jobId(), 2);
+        assertThat(staleConflict.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(staleConflict.attempt()).isEqualTo(1);
+        assertThat(staleConflict.restarts()).isZero();
+        assertThat(restartSnapshotJson(service.getJob(queued.jobId()))).isEqualTo(cancelledBefore);
+        assertThat(service.restartLog(100)).isEmpty(); // no record, no budget consumed
+
+        // The one permitted restart is accepted and spends the whole budget.
+        BatchHashJobResponse restarted = service.restart(queued.jobId(), 1, "operator restarted it");
+        assertThat(restarted.attempt()).isEqualTo(2);
+        assertThat(restarted.restarts()).isEqualTo(1);
+        assertThat(service.restartLog(100)).hasSize(1);
+
+        // Cancel the restarted generation: it is CANCELLED again, but the budget is spent.
+        BatchHashJobResponse secondCancel = service.cancel(queued.jobId());
+        assertThat(secondCancel.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(secondCancel.attempt()).isEqualTo(2);
+        assertThat(secondCancel.restarts()).isEqualTo(1);
+        String spentBefore = restartSnapshotJson(service.getJob(queued.jobId()));
+        JobRestartConflictException spentConflict = restartConflictFrom(queued.jobId(), 2);
+        assertThat(spentConflict.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(spentConflict.attempt()).isEqualTo(2);
+        assertThat(spentConflict.restarts()).isEqualTo(1);
+        assertThat(spentConflict.maxRestarts()).isEqualTo(1);
+        assertThat(restartSnapshotJson(service.getJob(queued.jobId()))).isEqualTo(spentBefore);
+        assertThat(service.restartLog(100)).hasSize(1); // the refused restart appended nothing
+
+        // An unknown id keeps the pre-existing 404 path and appends nothing either.
+        assertThatThrownBy(() -> service.restart("does-not-exist", 1, "operator restarted it"))
+                .isInstanceOf(JobNotFoundException.class);
+        assertThat(service.restartLog(100)).hasSize(1);
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+    }
+
+    /** DOD-02 / REQ-03: a closed admission gate refuses the restart with 409 and changes nothing. */
+    @Test
+    @DisplayName("restart - a closed global admission gate refuses the restart with 409 unchanged")
+    void shouldRefuseRestartWith409WhenAdmissionGateIsClosed() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                2, 3, 1, 10, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(cancelled.status()).isEqualTo(JobStatus.CANCELLED);
+
+        String before = restartSnapshotJson(service.getJob(cancelled.jobId()));
+        JobAdmissionGateResponse gate = service.suspendAdmission("planned maintenance");
+
+        assertThatThrownBy(() -> service.restart(cancelled.jobId(), 1, "operator restarted it"))
+                .isInstanceOf(JobAdmissionSuspendedException.class);
+        // Byte-identical snapshot, no record, and no reservation left behind by the refusal.
+        assertThat(restartSnapshotJson(service.getJob(cancelled.jobId()))).isEqualTo(before);
+        assertThat(service.restartLog(100)).isEmpty();
+        assertThat(service.activeJobsForClient(ClientKeyResolver.UNKNOWN_CLIENT)).isEqualTo(1);
+        assertThat(service.reservedCapacityForTests()).isEqualTo(1); // only the parked blocker
+
+        // Once the gate resumes, the very same restart is accepted.
+        service.resumeAdmission(gate.suspensionId());
+        BatchHashJobResponse restarted = service.restart(cancelled.jobId(), 1, "operator restarted it");
+        assertThat(restarted.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(restarted.attempt()).isEqualTo(2);
+        assertThat(restarted.restarts()).isEqualTo(1);
+        assertThat(service.restartLog(100)).hasSize(1);
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+    }
+
+    /** DOD-02 / REQ-03: a queue-full refusal restores the exact CANCELLED snapshot and appends nothing. */
+    @Test
+    @DisplayName("restart - a queue-full refusal restores the exact CANCELLED snapshot and consumes nothing")
+    void shouldRollbackRestartToExactCancelledSnapshotWhenQueueFull() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 1, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        // One worker parked inside hash(), one job filling the single queue slot: capacity saturates.
+        BatchHashJobResponse filler = service.submit(
+                new BatchHashRequest("SHA-256", List.of("filler"), null, null));
+        assertThat(service.getJob(filler.jobId()).status()).isEqualTo(JobStatus.QUEUED);
+
+        String before = restartSnapshotJson(service.getJob(cancelled.jobId()));
+        int activeBefore = service.activeJobsForClient(ClientKeyResolver.UNKNOWN_CLIENT);
+        int capacityBefore = service.reservedCapacityForTests();
+
+        assertThatThrownBy(() -> service.restart(cancelled.jobId(), 1, "operator restarted it"))
+                .isInstanceOf(JobQueueFullException.class)
+                .hasMessageContaining("queue-capacity=1");
+
+        // Byte-identical restoration, no second release and no record for the refused restart.
+        assertThat(restartSnapshotJson(service.getJob(cancelled.jobId()))).isEqualTo(before);
+        assertThat(service.getJob(cancelled.jobId()).status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(service.getJob(cancelled.jobId()).restarts()).isZero();
+        assertThat(service.activeJobsForClient(ClientKeyResolver.UNKNOWN_CLIENT))
+                .isEqualTo(activeBefore);
+        assertThat(service.reservedCapacityForTests()).isEqualTo(capacityBefore);
+        assertThat(service.restartLog(100)).isEmpty();
+
+        // Capacity is intact: once the queue drains, the very same restart is accepted.
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        assertThat(awaitStatus(filler.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        BatchHashJobResponse restarted = service.restart(cancelled.jobId(), 1, "operator restarted it");
+        assertThat(restarted.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(restarted.attempt()).isEqualTo(2);
+        assertThat(restarted.restarts()).isEqualTo(1);
+        assertThat(service.restartLog(100)).hasSize(1);
+    }
+
+    /** DOD-02 / REQ-03: a quota-exhausted refusal restores the snapshot and leaks no client slot. */
+    @Test
+    @DisplayName("restart - a quota-exhausted refusal restores the exact snapshot and releases the slot")
+    void shouldRollbackRestartAndReleaseQuotaWhenClientQuotaExhausted() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        // Two active jobs per client: the parked blocker and the queued filler fill the budget.
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 10, 2);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(service.activeJobsForClient(ClientKeyResolver.UNKNOWN_CLIENT)).isEqualTo(1);
+        // The cancelled job's charge was returned by cancel, so the filler re-takes the only free slot.
+        BatchHashJobResponse filler = service.submit(
+                new BatchHashRequest("SHA-256", List.of("filler"), null, null));
+        assertThat(service.activeJobsForClient(ClientKeyResolver.UNKNOWN_CLIENT)).isEqualTo(2);
+
+        String before = restartSnapshotJson(service.getJob(cancelled.jobId()));
+        int capacityBefore = service.reservedCapacityForTests();
+
+        assertThatThrownBy(() -> service.restart(cancelled.jobId(), 1, "operator restarted it"))
+                .isInstanceOf(JobQuotaExceededException.class);
+
+        assertThat(restartSnapshotJson(service.getJob(cancelled.jobId()))).isEqualTo(before);
+        assertThat(service.getJob(cancelled.jobId()).restarts()).isZero();
+        assertThat(service.activeJobsForClient(ClientKeyResolver.UNKNOWN_CLIENT)).isEqualTo(2);
+        assertThat(service.reservedCapacityForTests()).isEqualTo(capacityBefore);
+        assertThat(service.restartLog(100)).isEmpty();
+
+        // Once the client's slots drain, the same restart is admitted and completes.
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        assertThat(awaitStatus(filler.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        awaitActiveJobs(ClientKeyResolver.UNKNOWN_CLIENT, 0);
+        BatchHashJobResponse restarted = service.restart(cancelled.jobId(), 1, "operator restarted it");
+        assertThat(restarted.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(restarted.attempt()).isEqualTo(2);
+        assertThat(awaitStatus(cancelled.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+    }
+
+    /** DOD-05 / REQ-04: exactly one payload-free record per accepted restart, none for a refusal. */
+    @Test
+    @DisplayName("restart log - exactly one record per accepted restart and none for a refusal")
+    void shouldAppendExactlyOneRestartRecordPerAcceptedRestart() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 10, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        service.cancel(queued.jobId());
+
+        BatchHashJobResponse first = service.restart(queued.jobId(), 1, "first operator restart");
+        assertThat(first.attempt()).isEqualTo(2);
+        assertThat(first.maxAttempts()).isEqualTo(2);
+        assertThat(first.restarts()).isEqualTo(1);
+        assertThat(service.restartLog(100)).hasSize(1);
+
+        service.cancel(queued.jobId());
+        BatchHashJobResponse second = service.restart(queued.jobId(), 2, "second operator restart");
+        assertThat(second.attempt()).isEqualTo(3);
+        assertThat(second.maxAttempts()).isEqualTo(3);
+        assertThat(second.restarts()).isEqualTo(2);
+
+        List<JobRestartRecord> log = service.restartLog(100);
+        assertThat(log).hasSize(2); // exactly one record per accepted restart, newest first
+        JobRestartRecord newest = log.get(0);
+        assertThat(newest.jobId()).isEqualTo(queued.jobId());
+        assertThat(newest.previousAttempt()).isEqualTo(2);
+        assertThat(newest.newAttempt()).isEqualTo(3);
+        assertThat(newest.previousMaxAttempts()).isEqualTo(2);
+        assertThat(newest.newMaxAttempts()).isEqualTo(3);
+        assertThat(newest.restarts()).isEqualTo(2);
+        assertThat(newest.reason()).isEqualTo("second operator restart");
+        assertThat(newest.restartedAt()).isNotNull();
+        JobRestartRecord oldest = log.get(1);
+        assertThat(oldest.previousAttempt()).isEqualTo(1);
+        assertThat(oldest.newAttempt()).isEqualTo(2);
+        assertThat(oldest.previousMaxAttempts()).isEqualTo(1);
+        assertThat(oldest.newMaxAttempts()).isEqualTo(2);
+        assertThat(oldest.restarts()).isEqualTo(1);
+        assertThat(oldest.reason()).isEqualTo("first operator restart");
+        assertThat(oldest.restartedAt()).isNotNull();
+
+        // A stale fence appends nothing: the log is still the two accepted records.
+        assertThat(restartConflictFrom(queued.jobId(), 1).status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(service.restartLog(100)).hasSize(2);
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+    }
+
+    /** DOD-05 / REQ-04: newest-first, clamped windows, eight payload-free components, pure read. */
+    @Test
+    @DisplayName("restart log - newest-first, limit clamped to 1..100, eight payload-free components")
+    void shouldListRestartRecordsNewestFirstClampedAndPayloadFree() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                1, 5, 1, 10, 1000);
+
+        // An empty log answers an empty list, never an error.
+        assertThat(service.restartLog(20)).isEmpty();
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        for (int generation = 1; generation <= 3; generation++) {
+            service.cancel(queued.jobId());
+            service.restart(queued.jobId(), generation, "restart round " + generation);
+        }
+
+        List<JobRestartRecord> all = service.restartLog(100);
+        assertThat(all).hasSize(3);
+        assertThat(all).extracting(JobRestartRecord::newAttempt).containsExactly(4, 3, 2); // newest first
+        assertThat(all).extracting(JobRestartRecord::reason)
+                .containsExactly("restart round 3", "restart round 2", "restart round 1");
+
+        // limit is clamped to 1..100 on both ends.
+        assertThat(service.restartLog(1)).containsExactly(all.get(0));
+        assertThat(service.restartLog(0)).containsExactly(all.get(0));
+        assertThat(service.restartLog(-7)).containsExactly(all.get(0));
+        assertThat(service.restartLog(500)).isEqualTo(all);
+
+        // INV-RS-5: the eight permitted scalars and nothing else - no payload, secret or client key.
+        assertThat(Arrays.stream(JobRestartRecord.class.getRecordComponents())
+                .map(component -> component.getName()).toList())
+                .containsExactly("jobId", "previousAttempt", "newAttempt", "previousMaxAttempts",
+                        "newMaxAttempts", "restarts", "reason", "restartedAt");
+
+        // The read is a pure projection: neither the log nor the job snapshot moves.
+        BatchHashJobResponse snapshotBefore = service.getJob(queued.jobId());
+        assertThat(service.restartLog(20)).isEqualTo(all);
+        assertThat(service.restartLog(20)).isEqualTo(all);
+        assertThat(service.getJob(queued.jobId())).isEqualTo(snapshotBefore);
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+    }
+
+    /** DOD-05 / REQ-05: a same-key submit after the restart resolves to the restarted job's live row. */
+    @Test
+    @DisplayName("restart - a same-idempotency-key submit resolves to the restarted job, not a second one")
+    void shouldResolveSameIdempotencyKeyToTheRestartedJob() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                2, 3, 1, 10, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("duplicate"), null, "dup-key"));
+        service.cancel(queued.jobId());
+        BatchHashJobResponse restarted = service.restart(queued.jobId(), 1, "operator restarted it");
+        assertThat(restarted.attempt()).isEqualTo(2);
+
+        // The very same submission now answers the restarted job's *live* snapshot.
+        BatchHashJobResponse duplicated = service.submit(
+                new BatchHashRequest("SHA-256", List.of("duplicate"), null, "dup-key"));
+        assertThat(duplicated.jobId()).isEqualTo(queued.jobId());
+        assertThat(duplicated.status()).isEqualTo(JobStatus.QUEUED);
+        assertThat(duplicated.attempt()).isEqualTo(2);
+        assertThat(duplicated.restarts()).isEqualTo(1);
+        assertThat(service.listJobs(null, 100)).hasSize(2); // the blocker and that one job, no copy
+
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        BatchHashJobResponse completed = awaitStatus(queued.jobId(), JobStatus.COMPLETED);
+        BatchHashJobResponse afterCompletion = service.submit(
+                new BatchHashRequest("SHA-256", List.of("duplicate"), null, "dup-key"));
+        assertThat(afterCompletion.jobId()).isEqualTo(queued.jobId());
+        assertThat(afterCompletion.status()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(afterCompletion.results()).hasSize(1);
+        assertThat(afterCompletion.restarts()).isEqualTo(completed.restarts());
+        assertThat(service.listJobs(null, 100)).hasSize(2);
+    }
+
+    /** DOD-06 / REQ-01, REQ-02: default 3, 0 disables the route, a negative budget fails construction. */
+    @Test
+    @DisplayName("max-restarts - defaults to 3, disables restart at 0 and rejects a negative budget")
+    void shouldDefaultMaxRestartsToThreeDisableAtZeroAndRejectNegative() throws Exception {
+        // Default budget on the backward-compatible constructor.
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = new BatchHashJobService(
+                new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"), 1, 10, 300, 1);
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(cancelled.maxRestarts()).isEqualTo(3);
+        assertThat(service.restart(queued.jobId(), 1, "operator restarted it").restarts()).isEqualTo(1);
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+
+        // 0 disables: an otherwise eligible cancelled job answers 409 and nothing is appended.
+        CountDownLatch enteredDisabled = new CountDownLatch(1);
+        CountDownLatch releaseDisabled = new CountDownLatch(1);
+        service = restartService(
+                new RetryCryptoService(null, 0, enteredDisabled, releaseDisabled, "blocked"),
+                1, 0, 1, 10, 1000);
+        BatchHashJobResponse disabledBlocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredDisabled.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse disabledQueued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse disabledCancelled = service.cancel(disabledQueued.jobId());
+        assertThat(disabledCancelled.maxRestarts()).isZero();
+        String disabledBefore = restartSnapshotJson(service.getJob(disabledCancelled.jobId()));
+        JobRestartConflictException disabledConflict =
+                restartConflictFrom(disabledCancelled.jobId(), 1);
+        assertThat(disabledConflict.status()).isEqualTo(JobStatus.CANCELLED);
+        assertThat(disabledConflict.maxRestarts()).isZero();
+        assertThat(restartSnapshotJson(service.getJob(disabledCancelled.jobId())))
+                .isEqualTo(disabledBefore);
+        assertThat(service.restartLog(100)).isEmpty();
+        releaseDisabled.countDown();
+        assertThat(awaitStatus(disabledBlocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+
+        // A negative budget is a startup failure, not a silently disabled switch.
+        assertThatThrownBy(() -> restartService(
+                new RetryCryptoService(null, 0, null, null, null), 1, -1, 1, 10, 1000))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("max-restarts");
+    }
+
+    /** DOD-06 / REQ-04: restarts/maxRestarts are additive on every status and old shapes still work. */
+    @Test
+    @DisplayName("restart projections - on every status, old constructor shapes report 0/0")
+    void shouldExposeRestartProjectionsAdditivelyAndKeepOldConstructorShapes() throws Exception {
+        CountDownLatch enteredHash = new CountDownLatch(1);
+        CountDownLatch releaseHash = new CountDownLatch(1);
+        service = restartService(new RetryCryptoService(null, 0, enteredHash, releaseHash, "blocked"),
+                1, 3, 1, 10, 1000);
+
+        BatchHashJobResponse blocker = service.submit(
+                new BatchHashRequest("SHA-256", List.of("blocked"), null, null));
+        assertThat(enteredHash.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)).isTrue();
+        BatchHashJobResponse queued = service.submit(
+                new BatchHashRequest("SHA-256", List.of("to-restart"), null, null));
+        BatchHashJobResponse cancelled = service.cancel(queued.jobId());
+        assertThat(cancelled.restarts()).isZero();
+        assertThat(cancelled.maxRestarts()).isEqualTo(3);
+
+        BatchHashJobResponse restarted = service.restart(queued.jobId(), 1, "operator restarted it");
+        assertThat(restarted.restarts()).isEqualTo(1);
+        assertThat(restarted.maxRestarts()).isEqualTo(3);
+        // The same projections are on the listing payload and the polled row.
+        assertThat(service.listJobs(null, 100)).filteredOn(job -> job.jobId().equals(queued.jobId()))
+                .singleElement()
+                .satisfies(job -> {
+                    assertThat(job.restarts()).isEqualTo(1);
+                    assertThat(job.maxRestarts()).isEqualTo(3);
+                });
+        releaseHash.countDown();
+        assertThat(awaitStatus(blocker.jobId(), JobStatus.COMPLETED).results()).hasSize(1);
+        BatchHashJobResponse completed = awaitStatus(queued.jobId(), JobStatus.COMPLETED);
+        assertThat(completed.status()).isEqualTo(JobStatus.COMPLETED);
+        assertThat(completed.restarts()).isEqualTo(1);
+        assertThat(completed.maxRestarts()).isEqualTo(3);
+
+        // The pre-restart 22-argument snapshot constructor still compiles and reports 0/0.
+        BatchHashJobResponse preRestart = new BatchHashJobResponse("job-old", "key", JobStatus.COMPLETED,
+                1, List.of(new HashResponse("SHA-256", "abc", false)), null, Instant.now(), Instant.now(),
+                Instant.now(), 1, 3, List.of(), null, null, 1, null, List.of(0), List.of(), 0, 0, 0,
+                null);
+        assertThat(preRestart.restarts()).isZero();
+        assertThat(preRestart.maxRestarts()).isZero();
     }
 
     /**

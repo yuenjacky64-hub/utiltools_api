@@ -102,6 +102,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/jobs/{jobId}/retry-failed` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/heartbeat` → `BatchHashJobResponse`, journal `BATCH_HASH`.
    - `POST /api/v1/utils/jobs/{jobId}/redrive` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - `POST /api/v1/utils/jobs/{jobId}/restart` → `BatchHashJobResponse`, journal `BATCH_HASH`.
+   - `GET /api/v1/utils/jobs/restarts` → `List<JobRestartRecord>`, no journalled operation.
    - `GET /api/v1/utils/jobs/force-cancels` → `List<JobForceCancelRecord>`, no journalled operation.
    - `POST /api/v1/utils/jobs/{jobId}/force-cancel` → `BatchHashJobResponse`, no journalled operation.
    - `POST /api/v1/utils/jobs/{jobId}/pause` → `BatchHashJobResponse`, no journalled operation.
@@ -436,6 +438,9 @@ com.example.utiltools/
 │   ├── JobQuotaExceededException.java
 │   ├── JobRedriveRecord.java
 │   ├── JobRedriveRequest.java
+│   ├── JobRestartConflictException.java
+│   ├── JobRestartRecord.java
+│   ├── JobRestartRequest.java
 │   ├── JobResumeRequest.java
 │   ├── JobRetryConflictException.java
 │   ├── JobRetryFailedItemsRequest.java
@@ -1152,6 +1157,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 144 | `POST /api/v1/utils/bulkhead/drain/resume` | `BulkheadStatusController.resumeDrain` | `@PostMapping("/bulkhead/drain/resume")` | `BulkheadDrainResumeRequest` | `BulkheadDrainGateResponse` | `—` |
 | 146 | `POST /api/v1/utils/contact/submissions/{id}/pause` | `ContactController.pause` | `@PostMapping("/{id}/pause")` | `ContactPauseRequest` | `ContactSubmissionResponse` | `—` |
 | 147 | `POST /api/v1/utils/contact/submissions/{id}/resume` | `ContactController.resume` | `@PostMapping("/{id}/resume")` | `ContactResumeRequest` | `ContactSubmissionResponse` | `—` |
+| 148 | `POST /api/v1/utils/jobs/{jobId}/restart` | `BatchJobController.restart` | `@PostMapping("/{jobId}/restart")` | `JobRestartRequest` | `BatchHashJobResponse` | `BATCH_HASH` |
+| 149 | `GET /api/v1/utils/jobs/restarts` | `BatchJobController.restarts` | `@GetMapping("/restarts")` | `—` | `List<JobRestartRecord>` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
@@ -1176,6 +1183,36 @@ accepts only a `FAILED` job whose `attempt == expectedAttempt` (the generation t
 - Refusal order is `400` → `404` → `409` → `429`; the covering tests are
   `BatchJobControllerTest.shouldRedriveExhaustedJobAndMapEveryRefusal` and
   `BatchJobControllerTest.shouldPersistTheAcceptedRedriveThroughTheRealService`.
+
+The jobs restart route above is documented for the same reason. `POST /api/v1/utils/jobs/{jobId}/restart`
+is the sole legal `CANCELLED -> QUEUED` edge of the job state machine: it restarts a cancelled batch-hash
+job in place — same `jobId`, idempotency key, stored request, `createdAt` and prior attempt-history rows —
+with `{ "expectedAttempt": n, "reason": "..." }` (`expectedAttempt` `@NotNull` `@Min(1)`, `reason`
+`@NotBlank`, 1..200 printable non-control characters, `@Size(max = 200)`), so an accidental or premature
+cancellation stays recoverable while the original key is still bound to the job.
+
+- `202` with the requeued snapshot: `QUEUED`, `attempt == expectedAttempt + 1` (the new generation fence),
+  `maxAttempts` extended to `max(current maxAttempts, new attempt)` only when the new attempt would otherwise
+  exceed it, `restarts + 1`, terminal and progress fields cleared, the job back in the same client lane
+  through the existing admission, quota and fair-lane paths; exactly one payload-free `JobRestartRecord`
+  (`jobId`, `previousAttempt`, `newAttempt`, `previousMaxAttempts`, `newMaxAttempts`, `restarts`, `reason`,
+  `restartedAt`) is appended.
+- `400` `VALIDATION_ERROR` — raised before the service sees the request; a missing `reason` or a
+  missing/`null`/below-1 `expectedAttempt` refuses exactly like the redrive route.
+- `404` `JOB_NOT_FOUND` — unknown or already evicted job id.
+- `409` `JOB_RESTART_CONFLICT` — a stale `expectedAttempt`, a non-`CANCELLED` job, a spent restart budget
+  (`restarts >= utiltools.jobs.max-restarts`; the property defaults to `3` and `0` disables the route) or a
+  closed admission gate: the snapshot, budget and log are left byte-identical.
+- `429` `QUEUE_FULL` or `JOB_QUOTA_EXCEEDED` — admission or enqueue refused; the exact pre-call `CANCELLED`
+  snapshot is restored, every reservation is released exactly once, no attempt and no restart is consumed and
+  no restart record is appended.
+- Concurrent restarts from one `CANCELLED` generation serialize on the registry lock: exactly one caller
+  wins, the losers observe the 409 with the snapshot unchanged. After a successful restart, a
+  same-idempotency-key submission resolves to the restarted job's live snapshot, never to a second job or
+  the old `CANCELLED` state.
+- `GET /api/v1/utils/jobs/restarts` is a pure read of the bounded in-memory restart log (newest 100
+  retained, `limit` clamped to `1..100`, default `20`): accepted restarts only, newest first, payload-free;
+  an empty log answers `200` with an empty list, never `404`. It never journals and never mutates a job.
 
 The JSON patch generation route above is documented here because its limits and refusal contract are not
 implied by the `@ApiResponses` block alone. `POST /api/v1/utils/json/patch/generate` compares `jsonA` with

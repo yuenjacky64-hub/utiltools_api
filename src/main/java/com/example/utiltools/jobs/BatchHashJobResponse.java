@@ -73,6 +73,13 @@ import java.util.List;
  * attempt number, and reports a null execution lease. Being nullable it is simply absent from the
  * JSON on every other status, and the 21-component constructor of the previous shape still compiles
  * and reports null.</p>
+ *
+ * <p>{@code restarts} and {@code maxRestarts} are the additive operator-restart projection
+ * ({@code REQ-04}): {@code maxRestarts} is the effective {@code utiltools.jobs.max-restarts} budget
+ * ({@code 0} disables the route) and {@code restarts} is how many accepted
+ * {@code POST /api/v1/utils/jobs/{jobId}/restart} calls this job has consumed. Both are primitives,
+ * so they are serialised on every status, and the 22-component constructor of the previous shape
+ * still compiles and reports {@code 0}/{@code 0}.</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record BatchHashJobResponse(
@@ -97,8 +104,26 @@ public record BatchHashJobResponse(
         int autoFailovers,
         int redrives,
         int maxRedrives,
-        Instant pausedAt
+        Instant pausedAt,
+        int restarts,
+        int maxRestarts
 ) {
+
+    /**
+     * Backward-compatible constructor for callers compiled against the 22-component pause shape:
+     * such a caller cannot express a restart count or budget, so both are {@code 0}.
+     */
+    public BatchHashJobResponse(String jobId, String idempotencyKey, JobStatus status, int itemCount,
+            List<HashResponse> results, String error, Instant createdAt, Instant startedAt,
+            Instant completedAt, int attempt, int maxAttempts, List<JobAttempt> attempts,
+            Instant executionLeaseExpiresAt, Instant lastHeartbeatAt, int completedItems,
+            Instant deadlineAt, List<Integer> succeededItems, List<Integer> failedItems,
+            int autoFailovers, int redrives, int maxRedrives, Instant pausedAt) {
+        this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
+                attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt, completedItems,
+                deadlineAt, succeededItems, failedItems, autoFailovers, redrives, maxRedrives, pausedAt,
+                0, 0);
+    }
 
     /**
      * Backward-compatible constructor for callers compiled against the 21-component redrive shape:
@@ -112,7 +137,7 @@ public record BatchHashJobResponse(
             int autoFailovers, int redrives, int maxRedrives) {
         this(jobId, idempotencyKey, status, itemCount, results, error, createdAt, startedAt, completedAt,
                 attempt, maxAttempts, attempts, executionLeaseExpiresAt, lastHeartbeatAt, completedItems,
-                deadlineAt, succeededItems, failedItems, autoFailovers, redrives, maxRedrives, null);
+                deadlineAt, succeededItems, failedItems, autoFailovers, redrives, maxRedrives, null, 0, 0);
     }
 
     /**

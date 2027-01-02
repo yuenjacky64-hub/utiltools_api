@@ -142,6 +142,26 @@ public class BatchJobController {
         return ApiResponse.success(jobService.redriveLog(limit), "Job redrives retrieved");
     }
 
+    @GetMapping("/restarts")
+    @Operation(summary = "List accepted operator restarts",
+            description = "Read-only operator view of the bounded, in-memory restart log: accepted "
+                    + "POST /api/v1/utils/jobs/{jobId}/restart records only, newest first, capped by limit "
+                    + "(clamped to 1..100, default 20). The log holds the newest "
+                    + "100 records - the oldest is dropped first - and dies with the process. Every element is "
+                    + "payload-free (jobId, previousAttempt, newAttempt, previousMaxAttempts, newMaxAttempts, "
+                    + "restarts, reason, restartedAt): no item text, secretKey, fingerprint, digest or request "
+                    + "body is exposed; reason is only the operator's own validated 1..200-character string. An "
+                    + "empty log answers 200 with an empty list (never 404). The literal path is matched before "
+                    + "GET /{jobId}, so it is never shadowed by a job id lookup")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                    description = "Accepted restart records, newest first, at most the clamped limit")
+    })
+    public ApiResponse<List<JobRestartRecord>> restarts(
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        return ApiResponse.success(jobService.restartLog(limit), "Job restarts retrieved");
+    }
+
     @GetMapping("/force-cancels")
     @Operation(summary = "List winning operator force-cancels",
             description = "Read-only operator view of the bounded, in-memory force-cancel log: winning "
@@ -391,5 +411,55 @@ public class BatchJobController {
                     + "then fails the attempt and POST /api/v1/utils/jobs/{jobId}/retry starts attempt+1)")
     public ApiResponse<BatchHashJobResponse> heartbeat(@PathVariable String jobId) {
         return ApiResponse.success(jobService.heartbeat(jobId), "Execution lease renewed");
+    }
+
+    @PostMapping("/{jobId}/restart")
+    @Operation(summary = "Restart a cancelled batch hash job",
+            description = "Operator-fenced recovery for the one state no other jobs route can move: "
+                    + "CANCELLED, which retry, retry-failed, redrive, pause, resume and heartbeat all refuse. "
+                    + "This is the single legal CANCELLED -> QUEUED edge. The body carries expectedAttempt (the "
+                    + "cancelled generation the operator observed, 1-based) and reason (1..200 printable "
+                    + "characters). On acceptance the job keeps its jobId, idempotency-key mapping, stored "
+                    + "request, createdAt and prior attempt-history rows; attempt becomes expectedAttempt+1 as "
+                    + "the new generation fence, maxAttempts extends only when the new attempt would otherwise "
+                    + "exceed it, the per-job restart counter increments, terminal and progress fields "
+                    + "(startedAt, completedAt, error, results, checkpoint, failedItems, itemErrors, lease "
+                    + "fields, pausedAt) are cleared, a fresh deadline window starts at the restart instant and "
+                    + "the job re-enters the ordinary admission, quota and fair-lane paths. Returns 202 with the "
+                    + "requeued snapshot, 400 VALIDATION_ERROR for a missing or non-positive expectedAttempt or a "
+                    + "missing, blank, over-long or control-bearing reason (validation runs before any lookup), "
+                    + "404 JOB_NOT_FOUND for an unknown or evicted id, 409 JOB_RESTART_CONFLICT for a "
+                    + "non-CANCELLED job, a stale expectedAttempt or a spent utiltools.jobs.max-restarts budget "
+                    + "(the whole snapshot is left byte-identical, nothing is logged and no budget is "
+                    + "consumed), 409 JOB_ADMISSION_SUSPENDED when a global or per-client admission gate is "
+                    + "closed (nothing is mutated), and 429 QUEUE_FULL or JOB_QUOTA_EXCEEDED when quota or the "
+                    + "lane refuses the requeue (the exact CANCELLED snapshot is restored and every reservation "
+                    + "is released exactly once). utiltools.jobs.max-restarts=0 disables the route (always "
+                    + "409). Each accepted restart appends one payload-free record to "
+                    + "GET /api/v1/utils/jobs/restarts")
+    @io.swagger.v3.oas.annotations.responses.ApiResponses({
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "202",
+                    description = "Requeued as QUEUED with attempt+1 and restarts+1; jobId, idempotency "
+                            + "mapping, stored request and attempt history preserved, terminal and progress "
+                            + "fields cleared"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                    description = "VALIDATION_ERROR - expectedAttempt is missing, null or below 1, or reason is "
+                            + "missing, blank, over 200 characters or carries a control character"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                    description = "JOB_NOT_FOUND - unknown or already evicted job id"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                    description = "JOB_RESTART_CONFLICT - non-CANCELLED job, stale expectedAttempt or spent "
+                            + "max-restarts budget (nothing is mutated); JOB_ADMISSION_SUSPENDED - a global or "
+                            + "per-client admission gate is closed (nothing is mutated)"),
+            @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                    description = "QUEUE_FULL or JOB_QUOTA_EXCEEDED - the restart is refused and the CANCELLED "
+                            + "snapshot is restored exactly, with no attempt and no restart consumed")
+    })
+    public ResponseEntity<ApiResponse<BatchHashJobResponse>> restart(@PathVariable String jobId,
+            @Valid @RequestBody JobRestartRequest request) {
+        return ResponseEntity.status(HttpStatus.ACCEPTED)
+                .body(ApiResponse.success(
+                        jobService.restart(jobId, request.expectedAttempt(), request.reason()),
+                        "Job restarted"));
     }
 }
