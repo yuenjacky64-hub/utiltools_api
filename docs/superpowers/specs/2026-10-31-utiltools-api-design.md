@@ -200,6 +200,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `POST /api/v1/utils/contact/submissions/{id}/redrive` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
    - `POST /api/v1/utils/contact/submissions/{id}/heartbeat` → `ContactSubmissionResponse`, journal `CONTACT_HEARTBEAT`.
    - `DELETE /api/v1/utils/contact/submissions/{id}` → `ContactSubmissionResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/submissions/{id}/pause` → `ContactSubmissionResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/submissions/{id}/resume` → `ContactSubmissionResponse`, no journalled operation.
    - `GET /api/v1/utils/contact/submissions/quarantine-status` → `ContactQuarantineStatusResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/submissions/{id}/abort` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
    - `GET /api/v1/utils/contact/submissions/aborts` → `ContactAbortLogResponse`, no journalled operation.
@@ -940,6 +942,35 @@ first, readable newest first through `GET /api/v1/utils/contact/submissions/dead
 (`limit` default `20`, clamped to `1..100`) with the effective `capacity`. Repeated polling mutates
 nothing, and the literal `deadline-extensions` segment resolves ahead of `GET /{id}`.
 
+`PAUSED` is the fourth non-terminal contact state and the only per-row hold: it replaces neither the
+process-wide nor the per-client dispatch gate (which keep blocking all future admissions) and is
+reached only through `POST /api/v1/utils/contact/submissions/{id}/pause` (`{"attempt": n, "reason":
+"..."}`, `attempt` `@NotNull` `@Min(1)`, `reason` 1..200 printable non-control characters). The legal
+edges are `QUEUED -> PAUSED`, `DISPATCHING -> PAUSED` only while `dispatchStarted` is `false`,
+`PAUSED -> DISPATCHING` on resume, `PAUSED -> CANCELLED` and `PAUSED -> FAILED` for deadline expiry.
+A `PAUSED` row is non-terminal: it retains its per-client active quota charge, its `deadlineAt`, its
+open `CONTACT_SUBMIT` journal entry and its `attempt` generation, and owns no `pendingAttempts` slot,
+no lane entry, no worker, no `lastHeartbeatAt` and no `executionLeaseExpiresAt`. Pause releases the
+`pendingAttempts` slot exactly once, stamps `pausedAt` / `pauseReason` on the snapshot and bumps the
+row's dispatch epoch; a repeat pause at the same attempt is idempotent (`200`, zero writes). A stale
+attempt, a terminal row, or a `DISPATCHING` row whose `dispatchStarted` is `true` is `409
+CONTACT_TRANSITION_CONFLICT` and leaves the snapshot, every counter, the lane ring and the epoch
+byte-identical. `POST /api/v1/utils/contact/submissions/{id}/resume` (`{"attempt": n}`) returns the
+row to `DISPATCHING` at the same attempt with a fresh `lastHeartbeatAt` / `executionLeaseExpiresAt`,
+clears `pausedAt` / `pauseReason`, re-takes exactly one `pendingAttempts` slot, never charges the
+client quota a second time and bumps the epoch again - so a hand-off queued before the pause can
+never deliver after a same-attempt resume (`runAttempt`, `finishAttempt` and `reEnqueue` accept only
+the current epoch and the current `DISPATCHING` generation). Expiry wins over resume: a `deadlineAt`
+at or before now transitions `PAUSED -> FAILED` with `CONTACT_DEADLINE_EXCEEDED`, closes the
+`CONTACT_SUBMIT` entry exactly once, releases the quota charge exactly once and still answers `409
+CONTACT_TRANSITION_CONFLICT`; a closed gate is `409 CONTACT_DISPATCH_SUSPENDED` and a full pending
+pool is `429 CONTACT_QUEUE_FULL`, both restoring a byte-identical `PAUSED` snapshot. Cancel
+(`DELETE`), the shutdown drain and the deadline sweep while `PAUSED` each reach a terminal state
+without dispatching, without a second pending-slot decrement, with exactly one journal close and
+exactly one quota release. Neither route opens a new `OperationType` or a journal entry of its own,
+and `GET /api/v1/utils/contact/submissions/quarantine-status` counts a `PAUSED` row as retained and
+quota-holding but not pending, so the per-client ceiling still refuses the next admission.
+
 ### 4.3 Route × DTO × journal contract
 One row per shipped route, derived from the controller annotations and the `auditedOperations` seam — no hand-written
 route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens no journal entry". Verified by
@@ -1092,6 +1123,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 142 | `GET /api/v1/utils/bulkhead/drain` | `BulkheadStatusController.drainGate` | `@GetMapping("/bulkhead/drain")` | `—` | `BulkheadDrainGateResponse` | `—` |
 | 143 | `POST /api/v1/utils/bulkhead/drain/suspend` | `BulkheadStatusController.suspendDrain` | `@PostMapping("/bulkhead/drain/suspend")` | `BulkheadDrainSuspendRequest` | `BulkheadDrainGateResponse` | `—` |
 | 144 | `POST /api/v1/utils/bulkhead/drain/resume` | `BulkheadStatusController.resumeDrain` | `@PostMapping("/bulkhead/drain/resume")` | `BulkheadDrainResumeRequest` | `BulkheadDrainGateResponse` | `—` |
+| 146 | `POST /api/v1/utils/contact/submissions/{id}/pause` | `ContactController.pause` | `@PostMapping("/{id}/pause")` | `ContactPauseRequest` | `ContactSubmissionResponse` | `—` |
+| 147 | `POST /api/v1/utils/contact/submissions/{id}/resume` | `ContactController.resume` | `@PostMapping("/{id}/resume")` | `ContactResumeRequest` | `ContactSubmissionResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it

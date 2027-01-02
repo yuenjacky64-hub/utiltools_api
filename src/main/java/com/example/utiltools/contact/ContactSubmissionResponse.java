@@ -25,6 +25,10 @@ import java.time.Instant;
  *       applies; set at admission and moved only by an operator deadline extension
  *       ({@code POST /{id}/deadline/extend}), never by retry, redrive or heartbeat, omitted from
  *       JSON when no bound applies</li>
+ *   <li>{@code pausedAt} / {@code pauseReason} — operator pause bookkeeping (REQ-05): stamped by
+ *       {@code POST /{id}/pause}, present only while the row is {@code PAUSED} and omitted from
+ *       JSON otherwise (cleared on resume and on any terminal transition). Neither field carries
+ *       any payload or client-key data.</li>
  * </ul>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -38,8 +42,21 @@ public record ContactSubmissionResponse(
         int attempt,
         int maxAttempts,
         ContactAttempt currentAttempt,
-        Instant deadlineAt
+        Instant deadlineAt,
+        Instant pausedAt,
+        String pauseReason
 ) {
+
+    /**
+     * Backward-compatible constructor for the call sites that predate the operator pause: such a
+     * snapshot carries no pause bookkeeping and serializes exactly as before.
+     */
+    public ContactSubmissionResponse(String id, ContactStatus status, String name, String email,
+            String message, String idempotencyKey, int attempt, int maxAttempts,
+            ContactAttempt currentAttempt, Instant deadlineAt) {
+        this(id, status, name, email, message, idempotencyKey, attempt, maxAttempts,
+                currentAttempt, deadlineAt, null, null);
+    }
 
     /**
      * Backward-compatible constructor for the call sites that predate the total-life bound: such a
