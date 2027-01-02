@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
@@ -216,6 +217,11 @@ class ContactPendingBudgetAdmissionPathTest {
         // --- client-dz fails once, so it becomes due at the third scan's instant.
         clock.advance(1);
         Instant t4 = clock.instant();
+        // Every earlier dispatch (ha1, ha2 and the scan-1 admission of client-bz) must already be
+        // parked past the one-shot failure check before the failure is armed; otherwise a worker
+        // that is still on its way into dispatch under load could steal the armed failure and
+        // leave dz-1 parked instead of FAILED.
+        awaitCondition(() -> held.parkedCount() == 3);
         held.failNext.set(true);
         ContactSubmissionResponse d1 = local.submit(request("dz-1", "d first"), "client-dz");
         awaitCondition(() -> local.get(d1.id()).status() == ContactStatus.FAILED);
@@ -569,6 +575,7 @@ class ContactPendingBudgetAdmissionPathTest {
 
         private final ConcurrentLinkedQueue<String> handOffs = new ConcurrentLinkedQueue<>();
         private final Object monitor = new Object();
+        private final AtomicInteger parked = new AtomicInteger();
         private boolean open;
         volatile boolean holdAll;
         volatile boolean failAll;
@@ -576,6 +583,11 @@ class ContactPendingBudgetAdmissionPathTest {
 
         List<String> handOffs() {
             return new ArrayList<>(handOffs);
+        }
+
+        /** Dispatch calls that already passed the one-shot failure check and are parked. */
+        int parkedCount() {
+            return parked.get();
         }
 
         void park() {
@@ -599,8 +611,13 @@ class ContactPendingBudgetAdmissionPathTest {
             }
             if (holdAll) {
                 synchronized (monitor) {
-                    while (!open) {
-                        monitor.wait(60_000L);
+                    parked.incrementAndGet();
+                    try {
+                        while (!open) {
+                            monitor.wait(60_000L);
+                        }
+                    } finally {
+                        parked.decrementAndGet();
                     }
                 }
             }
