@@ -65,7 +65,7 @@ class ContactPauseResumeControllerTest {
     @Test
     @DisplayName("DOD-10: POST {id}/pause answers 200 with the PAUSED snapshot and its 400/404/409 "
             + "envelopes")
-    void pauseReturnsPausedSnapshotAndErrorEnvelopes() throws Exception {
+    void pauseRouteReturnsPausedSnapshotAndErrorEnvelopes() throws Exception {
         Instant at = Instant.parse("2026-01-01T00:00:10Z");
         when(service.pause("sub-1", 1, REASON)).thenReturn(pausedSnapshot("sub-1", 1, at));
 
@@ -157,7 +157,7 @@ class ContactPauseResumeControllerTest {
     @Test
     @DisplayName("DOD-11: POST {id}/resume answers 200 with the DISPATCHING snapshot at the same "
             + "attempt and its 400/404/409/429 envelopes")
-    void resumeReturnsDispatchingSnapshotAndErrorEnvelopes() throws Exception {
+    void resumeRouteReturnsDispatchingSnapshotAndErrorEnvelopes() throws Exception {
         Instant at = Instant.parse("2026-01-01T00:00:20Z");
         when(service.resume("sub-1", 1)).thenReturn(resumedSnapshot("sub-1", 1, at));
 

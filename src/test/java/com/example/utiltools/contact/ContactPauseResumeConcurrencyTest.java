@@ -56,7 +56,7 @@ class ContactPauseResumeConcurrencyTest {
     @Test
     @DisplayName("DOD-05: the hand-off queued before the pause and before the same-attempt resume is "
             + "fenced out, and exactly one current-epoch dispatch invokes the dispatcher and finishes")
-    void staleHandOffIsFencedOutAndOnlyTheCurrentEpochDispatches() throws Exception {
+    void staleHandoffIsFencedAfterPauseAndSameAttemptResume() throws Exception {
         ParkDispatcher dispatcher = new ParkDispatcher();
         dispatchers.add(dispatcher);
         ContactSubmissionService service = new ContactSubmissionService(dispatcher, 1, 1, 0L, 3,
