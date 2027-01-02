@@ -26,6 +26,9 @@ package com.example.utiltools.contact;
  * {@code purgedCount} is the tombstone count of the purge log (REQ-05), read from the same registry
  * snapshot, so the operator can reconcile the {@code DEAD_LETTERED} and purged populations: a
  * quarantine that was purged is counted here instead of in {@code deadLetteredCount}.
+ * {@code maxPauseSeconds} is the effective {@code utiltools.contact.max-pause-seconds} bound on how
+ * long a submission may stay {@code PAUSED} ({@code 0} = no pause-expiry bound), readable next to
+ * the counts it bounds without any submission, counter, tombstone or journal row changing.
  *
  * <p>The body is counts only: no submission id, name, email, message, attempt or lease deadline is
  * carried here and no journal entry is opened for it, so the projection cannot widen the exposure
@@ -41,5 +44,6 @@ public record ContactQuarantineStatusResponse(
         int maxActiveSubmissionsPerClient,
         int maxDispatchingPerClient,
         int maxPendingSubmissionsPerClient,
-        int purgedCount) {
+        int purgedCount,
+        int maxPauseSeconds) {
 }

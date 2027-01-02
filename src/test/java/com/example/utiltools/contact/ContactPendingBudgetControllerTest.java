@@ -120,7 +120,7 @@ class ContactPendingBudgetControllerTest {
     @DisplayName("DOD-11: GET quarantine-status reports maxPendingSubmissionsPerClient for 0 and a configured value")
     void quarantineStatusReportsMaxPendingSubmissionsPerClient() throws Exception {
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 0, 0, 2, 9, 2, 20, 2, 0, 0));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 0, 0, 2, 9, 2, 20, 2, 0, 0, 0));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -135,7 +135,7 @@ class ContactPendingBudgetControllerTest {
 
         // The configured value is projected verbatim, next to the gate it subdivides.
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 0, 0, 1, 9, 1, 20, 2, 2, 0));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 0, 0, 1, 9, 1, 20, 2, 2, 0, 0));
 
         MvcResult configured = mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -151,7 +151,8 @@ class ContactPendingBudgetControllerTest {
         assertThat(fieldNames).containsExactly("maxRedrives", "deadLetteredCount",
                 "redriveExhaustedCount", "pendingCount", "pendingDispatchGate",
                 "retainedSubmissionCount", "maxActiveSubmissionsPerClient",
-                "maxDispatchingPerClient", "maxPendingSubmissionsPerClient", "purgedCount");
+                "maxDispatchingPerClient", "maxPendingSubmissionsPerClient", "purgedCount",
+                "maxPauseSeconds");
         assertThat(configured.getResponse().getContentAsString()).doesNotContain(NAME, EMAIL,
                 MESSAGE, "client");
 

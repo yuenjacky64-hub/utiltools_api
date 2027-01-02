@@ -20,6 +20,7 @@ import java.time.Clock;
 import com.example.utiltools.scheduling.MaintenancePassGuard;
 import com.example.utiltools.scheduling.MaintenancePass;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -113,6 +114,18 @@ public class ContactSubmissionService {
      *  bound ({@code deadlineSeconds} or {@code utiltools.contact.default-deadline-seconds}). */
     public static final String CONTACT_DEADLINE_EXCEEDED = "CONTACT_DEADLINE_EXCEEDED";
 
+    /**
+     * REQ-02 (this task): bounded error code the pause-expiry sweep stamps when an abandoned
+     * {@code PAUSED} row outlived {@code utiltools.contact.max-pause-seconds}. The boundary is
+     * inclusive ({@code pausedAt + max-pause-seconds <= now}) and only an actual {@code PAUSED}
+     * row is eligible; the deadline sweep runs first, so a row past both bounds fails with
+     * {@link #CONTACT_DEADLINE_EXCEEDED} (deadline precedence). The transition carries
+     * {@code nextRetryAt = null} and closes the generation's {@code CONTACT_SUBMIT} entry and the
+     * per-client quota charge exactly once; manual {@code /retry} stays governed by the existing
+     * retry rules.
+     */
+    public static final String CONTACT_PAUSE_EXPIRED = "CONTACT_PAUSE_EXPIRED";
+
     /** Audit failure detail stamped when an attempt-ceiling failure is quarantined as
      *  {@code DEAD_LETTERED}: it closes the attempt's {@code CONTACT_SUBMIT} entry exactly
      *  once (INV-C2), distinct from the bounded row error the attempt already carries. */
@@ -203,6 +216,12 @@ public class ContactSubmissionService {
     /** REQ-02 (this task) default per-submission deadline-extension budget; {@code 0} disables
      *  the route and a negative value fails startup. */
     private static final int DEFAULT_MAX_DEADLINE_EXTENSIONS = 1;
+    /**
+     * REQ-01 (this task) default bound on how long a submission may stay {@code PAUSED};
+     * {@code 0} disables pause expiry entirely and leaves a {@code PAUSED} row untouched at any
+     * age, while a negative value fails startup naming the property.
+     */
+    public static final int DEFAULT_MAX_PAUSE_SECONDS = 0;
     private static final long DRAIN_AWAIT_SECONDS = 30;
 
     private final ContactDispatcher dispatcher;
@@ -236,6 +255,14 @@ public class ContactSubmissionService {
     /** REQ-02 (this task) bounded per-submission deadline-extension budget; {@code 0} disables
      *  {@link #extendDeadline} entirely. */
     private final int maxDeadlineExtensions;
+    /**
+     * REQ-01 (this task) bound on how long a submission may stay {@code PAUSED}: {@code 0}
+     * disables pause expiry (a {@code PAUSED} row is never expired by age), a positive value lets
+     * {@link #reapExpiredPauses()} close an abandoned pause as {@code FAILED} /
+     * {@link #CONTACT_PAUSE_EXPIRED} at the inclusive boundary
+     * {@code pausedAt + max-pause-seconds <= now}.
+     */
+    private final int maxPauseSeconds;
     /** REQ-04 bounded capacity of the payload-free purge tombstone log. */
     private final int purgeTombstoneCapacity;
     /** Server-side total-life bound applied when a request omits {@code deadlineSeconds};
@@ -408,7 +435,8 @@ public class ContactSubmissionService {
             @Value("${utiltools.contact.delivery-quarantine-cooldown-ms:30000}")
             long deliveryQuarantineCooldownMs,
             @Value("${utiltools.contact.delivery-quarantine-max-tracked-clients:1024}")
-            int deliveryQuarantineMaxTrackedClients) {
+            int deliveryQuarantineMaxTrackedClients,
+            @Value("${utiltools.contact.max-pause-seconds:0}") int maxPauseSeconds) {
         // Delivery (mailing-list / SMTP / API fan-out) is out of scope: the seam is a no-op.
         this((submissionId, generation) -> { },
                 Math.max(1, workerCount),
@@ -432,7 +460,8 @@ public class ContactSubmissionService {
                 maxPendingSubmissionsPerClient,
                 deliveryQuarantineThreshold,
                 deliveryQuarantineCooldownMs,
-                deliveryQuarantineMaxTrackedClients);
+                deliveryQuarantineMaxTrackedClients,
+                maxPauseSeconds);
     }
 
     /**
@@ -632,6 +661,13 @@ public class ContactSubmissionService {
      * {@code deliveryQuarantineMaxTrackedClients} bounds how many delivery identities may be
      * tracked at once. Any out-of-range value fails construction naming the offending property,
      * exactly like the startup property validation.
+     *
+     * <p>REQ-01 (this task): {@code maxPauseSeconds} is the {@code utiltools.contact.
+     * max-pause-seconds} bound on how long a submission may stay {@code PAUSED} ({@code 0}
+     * disables pause expiry, a negative value fails construction naming the property). This
+     * 23-argument overload keeps the pre-existing meaning and passes
+     * {@link #DEFAULT_MAX_PAUSE_SECONDS}, so every existing call site means "pause expiry
+     * disabled"; the 24-argument overload below takes the bound explicitly.
      */
     public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
             long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
@@ -642,6 +678,33 @@ public class ContactSubmissionService {
             int maxDispatchingPerClient, int maxDeadlineExtensions,
             int maxPendingSubmissionsPerClient, int deliveryQuarantineThreshold,
             long deliveryQuarantineCooldownMs, int deliveryQuarantineMaxTrackedClients) {
+        this(dispatcher, workerCount, queueCapacity, retentionSeconds, maxAttempts,
+                executionLeaseSeconds, maxRetainedSubmissions, cleanupIntervalMs, clock,
+                retryBackoffBaseMs, retryBackoffMaxMs, retryScanIntervalMs, maxRedrives,
+                maxActiveSubmissionsPerClient, purgeTombstoneCapacity, defaultDeadlineSeconds,
+                maxClientDispatchGates, maxDispatchingPerClient, maxDeadlineExtensions,
+                maxPendingSubmissionsPerClient, deliveryQuarantineThreshold,
+                deliveryQuarantineCooldownMs, deliveryQuarantineMaxTrackedClients,
+                DEFAULT_MAX_PAUSE_SECONDS);
+    }
+
+    /**
+     * REQ-01 (this task): the full constructor with the {@code utiltools.contact.
+     * max-pause-seconds} bound explicit. {@code maxPauseSeconds == 0} disables pause expiry, a
+     * positive value bounds how long a row may stay {@code PAUSED} at the inclusive boundary
+     * {@code pausedAt + max-pause-seconds <= now}, and a negative value fails construction with a
+     * message naming the property.
+     */
+    public ContactSubmissionService(ContactDispatcher dispatcher, int workerCount, int queueCapacity,
+            long retentionSeconds, int maxAttempts, long executionLeaseSeconds,
+            int maxRetainedSubmissions, int cleanupIntervalMs, Clock clock,
+            int retryBackoffBaseMs, int retryBackoffMaxMs, int retryScanIntervalMs,
+            int maxRedrives, int maxActiveSubmissionsPerClient, int purgeTombstoneCapacity,
+            int defaultDeadlineSeconds, int maxClientDispatchGates,
+            int maxDispatchingPerClient, int maxDeadlineExtensions,
+            int maxPendingSubmissionsPerClient, int deliveryQuarantineThreshold,
+            long deliveryQuarantineCooldownMs, int deliveryQuarantineMaxTrackedClients,
+            int maxPauseSeconds) {
         this.dispatcher = dispatcher;
         this.workerCount = Math.max(1, workerCount);
         this.queueCapacity = Math.max(1, queueCapacity);
@@ -657,6 +720,7 @@ public class ContactSubmissionService {
         this.maxDispatchingPerClient = maxDispatchingPerClient;
         this.maxPendingSubmissionsPerClient = maxPendingSubmissionsPerClient;
         this.maxDeadlineExtensions = maxDeadlineExtensions;
+        this.maxPauseSeconds = maxPauseSeconds;
         this.purgeTombstoneCapacity = purgeTombstoneCapacity;
         this.defaultDeadlineSeconds = defaultDeadlineSeconds;
         this.maxClientDispatchGates = maxClientDispatchGates;
@@ -738,6 +802,14 @@ public class ContactSubmissionService {
             throw new IllegalStateException(
                     "invalid contact deadline extension configuration: utiltools.contact."
                             + "max-deadline-extensions=" + maxDeadlineExtensions
+                            + " must be non-negative");
+        }
+        // REQ-01 (this task): a negative pause bound is a configuration error rather than a
+        // silently disabled feature; 0 stays legal and means "pause expiry disabled".
+        if (maxPauseSeconds < 0) {
+            throw new IllegalStateException(
+                    "invalid contact pause configuration: utiltools.contact."
+                            + "max-pause-seconds=" + maxPauseSeconds
                             + " must be non-negative");
         }
         // REQ-04: a non-positive tombstone capacity would silently disable the audit trail.
@@ -1375,7 +1447,7 @@ public class ContactSubmissionService {
             return new ContactQuarantineStatusResponse(maxRedrives, deadLettered, redriveExhausted,
                     pending, workerCount + queueCapacity, submissions.size(),
                     maxActiveSubmissionsPerClient, maxDispatchingPerClient,
-                    maxPendingSubmissionsPerClient, purgeLog.size());
+                    maxPendingSubmissionsPerClient, purgeLog.size(), maxPauseSeconds);
         }
     }
 
@@ -2158,13 +2230,26 @@ public class ContactSubmissionService {
                         submission.status, submission.attempt, submission.maxAttempts,
                         "has passed its total-life deadline: " + CONTACT_DEADLINE_EXCEEDED);
             }
-            // Gate 5: a closed operator gate refuses before any write at all (INV-CQ1).
+            // Gate 5 (REQ-04, this task): the pause window elapsed while the row sat PAUSED, so
+            // expiry wins over resume exactly like the deadline gate above - the row fails with
+            // CONTACT_PAUSE_EXPIRED through the single terminalization funnel (journal closed
+            // once, quota released once, nextRetryAt suppressed) and the route answers 409
+            // CONTACT_TRANSITION_CONFLICT carrying the FAILED snapshot. Sitting before the
+            // dispatch-gate and delivery-quarantine gates is the point: a closed gate must not
+            // pin an already-expired pause.
+            if (pauseAgePassed(submission, now)) {
+                terminalizeLocked(submission, ContactStatus.FAILED, CONTACT_PAUSE_EXPIRED, now);
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "has passed its pause window: " + CONTACT_PAUSE_EXPIRED);
+            }
+            // Gate 6: a closed operator gate refuses before any write at all (INV-CQ1).
             requireDispatchGateOpenLocked(submission.clientKey);
             // REQ-03 (this task): the delivery-quarantine fence sits directly behind the dispatch
             // gates, in the same registryLock section and before any capacity is reserved, so a
             // refusal mutates nothing and writes no journal entry.
             requireDeliveryQuarantineOpenLocked(submission.clientKey);
-            // Gate 6: the pending slot is re-taken only after the capacity check passes, so a
+            // Gate 8: the pending slot is re-taken only after the capacity check passes, so a
             // refused resume leaves pendingHeld, the epoch and the lane ring untouched.
             reservePendingSlotLocked(submission.clientKey);
             submission.pendingHeld = true;
@@ -2252,6 +2337,58 @@ public class ContactSubmissionService {
      */
     private boolean pastDeadline(MutableSubmission submission, Instant now) {
         return submission.deadlineAt != null && !submission.deadlineAt.isAfter(now);
+    }
+
+    /**
+     * REQ-02 (this task): whether an abandoned pause has outlived the configured
+     * {@code utiltools.contact.max-pause-seconds} bound. The bound {@code <= 0} short-circuits to
+     * {@code false}, so a disabled bound is a provable no-op; the status guard keeps a
+     * {@code QUEUED}, {@code DISPATCHING} or terminal row from being expired by pause age; and the
+     * boundary is <em>inclusive</em> — {@code pausedAt + max-pause-seconds == now} already
+     * expires, one nanosecond earlier does not. The frozen deadline, the lease and the heartbeat
+     * are deliberately never read here: deadline precedence is decided by sweep order alone.
+     */
+    private boolean pauseAgePassed(MutableSubmission submission, Instant now) {
+        return maxPauseSeconds > 0
+                && submission.status == ContactStatus.PAUSED
+                && submission.pausedAt != null
+                && Duration.between(submission.pausedAt, now)
+                        .compareTo(Duration.ofSeconds(maxPauseSeconds)) >= 0;
+    }
+
+    /**
+     * REQ-02 / REQ-05 (this task): fails every genuinely {@code PAUSED} submission whose pause
+     * window has elapsed. Runs <em>after</em> {@link #reapExpiredDeadlines()} and <em>before</em>
+     * {@link #reapStaleDispatching()} inside the same guarded pass, so a row past both its
+     * deadline and its pause window is failed as {@code CONTACT_DEADLINE_EXCEEDED} and is never
+     * seen here (deadline precedence).
+     *
+     * <p>The transition goes through {@link #terminalizeLocked(MutableSubmission, ContactStatus,
+     * String, Instant)}, which clears {@code pausedAt} and {@code pauseReason}, drops the
+     * {@code nextRetryAt} schedule (the {@code CONTACT_PAUSE_EXPIRED} exclusion in
+     * {@link #computeNextRetryAt}), withdraws any lane entry, closes the generation's
+     * {@code CONTACT_SUBMIT} entry exactly once and releases the per-client quota charge exactly
+     * once. A {@code PAUSED} row owns no worker handle, no lease, no heartbeat and no pending
+     * slot, so there is nothing to interrupt and no capacity to return. A disabled bound, a
+     * not-yet-due row, a non-{@code PAUSED} row and a {@code PAUSED} row with a null
+     * {@code pausedAt} are all skipped before any write, and the sweep then returns {@code 0}.</p>
+     *
+     * @return the number of rows transitioned to {@code FAILED} by this sweep
+     */
+    int reapExpiredPauses() {
+        int reaped;
+        synchronized (registryLock) {
+            Instant now = Instant.now(clock);
+            reaped = 0;
+            for (MutableSubmission submission : submissions.values()) {
+                if (!pauseAgePassed(submission, now)) {
+                    continue;
+                }
+                terminalizeLocked(submission, ContactStatus.FAILED, CONTACT_PAUSE_EXPIRED, now);
+                reaped++;
+            }
+        }
+        return reaped;
     }
 
     /**
@@ -2359,10 +2496,13 @@ public class ContactSubmissionService {
     }
 
     /**
-     * REQ-05: one guarded pass, deadline sweep first — deadline expiry wins over lease expiry.
+     * REQ-05: one guarded pass, deadline sweep first — deadline expiry wins over lease expiry and
+     * over pause-window expiry (REQ-02 / REQ-03, this task): the pause sweep runs second, before
+     * the stale-dispatch sweep, so a row past both its deadline and its pause window is failed as
+     * {@code CONTACT_DEADLINE_EXCEEDED}.
      */
     int reapPass() {
-        return reapExpiredDeadlines() + reapStaleDispatching();
+        return reapExpiredDeadlines() + reapExpiredPauses() + reapStaleDispatching();
     }
 
     /**
@@ -2793,6 +2933,10 @@ public class ContactSubmissionService {
         // REQ-06: a deadline failure never schedules a retry (INV-D2) - the bound is spent.
         if (error == null || CONTACT_SUBMISSION_CANCELLED.equals(error)
                 || CONTACT_DEADLINE_EXCEEDED.equals(error)
+                // REQ-03 (this task): a pause-expired failure never schedules an automatic
+                // retry either - the pause window is spent, and the automatic scanner must not
+                // requeue it. Manual /retry stays governed by the existing retry rules.
+                || CONTACT_PAUSE_EXPIRED.equals(error)
                 || submission.attempt >= submission.maxAttempts) {
             return null;
         }

@@ -17,6 +17,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,6 +73,10 @@ class AuditJournalCapacityConcurrencyTest {
             for (int round = 0; round < rounds; round++) {
                 AuditEntry target = succeededEntry(journal, "req-race-" + round);
                 CyclicBarrier barrier = new CyclicBarrier(2);
+                // Round 0 holds admission back until the claim attempt has run, so the claim path is
+                // exercised deterministically even when admission traffic wins every blind race;
+                // rounds 1..39 stay fully racy.
+                CountDownLatch claimAttempted = new CountDownLatch(round == 0 ? 1 : 0);
                 Future<ReplayClaim> claimer = pool.submit(() -> {
                     barrier.await();
                     try {
@@ -79,10 +84,13 @@ class AuditJournalCapacityConcurrencyTest {
                     } catch (ReplayConflictException lostRace) {
                         // The entry was legitimately gone (or already claimed) before the claim ran.
                         return null;
+                    } finally {
+                        claimAttempted.countDown();
                     }
                 });
                 Future<?> admitter = pool.submit(() -> {
                     barrier.await();
+                    claimAttempted.await(10, TimeUnit.SECONDS);
                     for (int i = 0; i < 3; i++) {
                         journal.tryBegin(OperationType.CRYPTO_HASH, hashRequest(),
                                 "req-admit-" + i);

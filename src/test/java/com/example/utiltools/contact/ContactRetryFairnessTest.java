@@ -330,12 +330,85 @@ class ContactRetryFairnessTest {
     //  Harness
     // ---------------------------------------------------------------------
 
+    /**
+     * DOD-08 / REQ-03: a pause-expired {@code FAILED} row carries {@code nextRetryAt = null}, so no
+     * automatic scan ever requeues it, while manual {@code /retry} below {@code maxAttempts} stays
+     * governed by the existing retry rules and still accepts it.
+     */
+    @Test
+    @DisplayName("DOD-08: the automatic retry scanner never requeues a CONTACT_PAUSE_EXPIRED row, "
+            + "while manual /retry below maxAttempts still accepts it")
+    void pauseExpiredRowIsNeverRequeuedByTheAutomaticScanner() {
+        startPauseBoundedService(1, 2, 6, 1, 20, 5);
+
+        // A held worker parks the target as a pre-dispatch row, so it can be paused and expired.
+        dispatcher.holdDispatches();
+        ContactSubmissionResponse holder =
+                service.submit(request("holder-pause", "held attempt"), "client-holder");
+        dispatcher.succeedIds.add(holder.id());
+        awaitCondition(() -> pendingAttempts() == 1);
+        ContactSubmissionResponse target =
+                service.submit(request("p-expired", "abandoned pause"), "client-a");
+        awaitCondition(() -> pendingAttempts() == 2);
+
+        service.pause(target.id(), 1, "operator paused the row");
+        clock.advance(5);
+        assertThat(service.reapExpiredPauses()).isEqualTo(1);
+
+        ContactSubmissionResponse expired = service.get(target.id());
+        assertThat(expired.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(expired.currentAttempt().error())
+                .isEqualTo(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+        assertThat(expired.attempt()).isEqualTo(1);
+        assertThat((Object) rowField(target.id(), "nextRetryAt")).isNull();
+
+        dispatcher.release();
+        awaitCondition(() -> pendingAttempts() == 0);
+        String beforeScans = rowSignature(target.id(), true);
+        int callsBeforeScans = dispatcher.calls().size();
+
+        // Three scans well past the 1 s backoff: the row is never due and is never requeued.
+        for (int scan = 0; scan < 3; scan++) {
+            clock.advance(60);
+            assertThat(service.retryDueSubmissions(clock.instant()))
+                    .as("scan %d admitted nothing", scan).isZero();
+        }
+        assertThat(rowSignature(target.id(), true)).isEqualTo(beforeScans);
+        assertThat(service.get(target.id()).attempt()).isEqualTo(1);
+        assertThat(dispatcher.calls()).hasSize(callsBeforeScans);
+
+        // Manual /retry is untouched by the pause-expiry suppression: attempt 2 is admitted.
+        AuditJournalService journal = newJournal();
+        service.setAuditJournal(journal);
+        dispatcher.succeedIds.add(target.id());
+        ContactSubmissionResponse retried = service.retry(target.id());
+        assertThat(retried.attempt()).isEqualTo(2);
+        assertThat(retried.status()).isIn(ContactStatus.QUEUED, ContactStatus.DISPATCHING);
+        pollUntil(target.id(), ContactStatus.DELIVERED);
+        awaitCondition(() -> pendingAttempts() == 0);
+        assertThat(service.get(target.id()).attempt()).isEqualTo(2);
+        assertThat((Object) rowField(target.id(), "error")).isNull();
+        assertThat(activeSubmissionsOf("client-a")).isZero();
+        assertThat(dispatcher.calls()).hasSize(callsBeforeScans + 1);
+    }
+
     private ContactSubmissionService startFairService(int workerCount, int queueCapacity,
             int maxAttempts, int backoffSeconds, int maxActive) {
         dispatcher = new FairDispatcher();
         service = new ContactSubmissionService(dispatcher, workerCount, queueCapacity, 0L,
                 maxAttempts, LEASE_SECONDS, 1000, 0, clock, backoffSeconds * 1000,
                 backoffSeconds * 1000, 1000, 3, maxActive);
+        return service;
+    }
+
+    /** The same baseline with the {@code utiltools.contact.max-pause-seconds} bound pinned. */
+    private ContactSubmissionService startPauseBoundedService(int workerCount, int queueCapacity,
+            int maxAttempts, int backoffSeconds, int maxActive, int maxPauseSeconds) {
+        dispatcher = new FairDispatcher();
+        service = new ContactSubmissionService(dispatcher, workerCount, queueCapacity, 0L,
+                maxAttempts, LEASE_SECONDS, 1000, 0, clock, backoffSeconds * 1000,
+                backoffSeconds * 1000, 1000, 3, maxActive, 100, 0, 5, 0, 1, 0, 0, 30_000, 1024,
+                maxPauseSeconds);
         return service;
     }
 
