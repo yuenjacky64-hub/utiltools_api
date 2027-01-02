@@ -188,8 +188,7 @@ public class ContactController {
                             description = "Effective configuration, bounded aggregates and entries",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
-    public ResponseEntity<ApiResponse<ContactDeliveryQuarantineStatusResponse>>
-            deliveryQuarantineStatus() {
+    public ResponseEntity<ApiResponse<ContactDeliveryQuarantineStatusResponse>> deliveryQuarantineStatus() {
         return ResponseEntity.ok(ApiResponse.success(service.deliveryQuarantineStatus()));
     }
 
@@ -219,8 +218,8 @@ public class ContactController {
                                     + "PROBE_IN_FLIGHT or NOT_QUARANTINED",
                             content = @Content(schema = @Schema(implementation = ApiResponse.class)))
             })
-    public ResponseEntity<ApiResponse<ContactDeliveryQuarantineEntryResponse>>
-            resetDeliveryQuarantine(@Valid @RequestBody ContactDeliveryQuarantineResetRequest request) {
+    public ResponseEntity<ApiResponse<ContactDeliveryQuarantineEntryResponse>> resetDeliveryQuarantine(
+            @Valid @RequestBody ContactDeliveryQuarantineResetRequest request) {
         return ResponseEntity.ok(ApiResponse.success(
                 service.resetDeliveryQuarantine(request.quarantineId(), request.reason())));
     }

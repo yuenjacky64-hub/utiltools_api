@@ -210,6 +210,8 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    - `GET /api/v1/utils/contact/submissions/aborts` → `ContactAbortLogResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/submissions/{id}/deadline/extend` → `ContactSubmissionResponse`, journal `CONTACT_SUBMIT`.
    - `GET /api/v1/utils/contact/submissions/deadline-extensions` → `ContactDeadlineExtensionLogResponse`, no journalled operation.
+   - `GET /api/v1/utils/contact/submissions/delivery-quarantine` → `ContactDeliveryQuarantineStatusResponse`, no journalled operation.
+   - `POST /api/v1/utils/contact/submissions/delivery-quarantine/reset` → `ContactDeliveryQuarantineEntryResponse`, no journalled operation.
    - `GET /api/v1/utils/contact/dispatch` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/suspend` → `ContactDispatchGateResponse`, no journalled operation.
    - `POST /api/v1/utils/contact/dispatch/resume` → `ContactDispatchGateResponse`, no journalled operation.
@@ -538,6 +540,13 @@ com.example.utiltools/
 │   ├── ContactDeadlineExtendRequest.java
 │   ├── ContactDeadlineExtensionLogResponse.java
 │   ├── ContactDeadlineExtensionRecord.java
+│   ├── ContactDeliveryQuarantineConflictException.java
+│   ├── ContactDeliveryQuarantineEntryResponse.java
+│   ├── ContactDeliveryQuarantineNotFoundException.java
+│   ├── ContactDeliveryQuarantineRegistry.java
+│   ├── ContactDeliveryQuarantineResetRequest.java
+│   ├── ContactDeliveryQuarantineStatusResponse.java
+│   ├── ContactDeliveryQuarantinedException.java
 │   ├── ContactDispatchGateConflictException.java
 │   ├── ContactDispatchGateController.java
 │   ├── ContactDispatchGateResponse.java
@@ -1004,6 +1013,39 @@ reports the effective bound as `maxPendingSubmissionsPerClient` (`0` = no per-cl
 alongside the existing global pending gate and `maxDispatchingPerClient`, and no new route, no new
 `OperationType` and no second pending counter are introduced.
 
+The per-client delivery quarantine isolates one failing delivery identity instead of letting it burn
+its own attempts and retry-scanner turns: consecutive current-generation dispatcher failures
+(`CONTACT_DISPATCH_FAILED` and `CONTACT_DELIVERY_LEASE_EXPIRED` only) increment the client's
+`consecutiveFailures` under the existing `registryLock` and open the entry at
+`utiltools.contact.delivery-quarantine-threshold` (default `0` = disabled and nothing tracked;
+otherwise `1..100`), with `utiltools.contact.delivery-quarantine-cooldown-ms` (default `30000`, range
+`0..3600000`) as the cooldown and
+`utiltools.contact.delivery-quarantine-max-tracked-clients` (default `1024`, range `1..100000`) as the
+bounded map size; an out-of-range value fails startup naming the exact property. While the entry is
+`OPEN` - and while a `HALF_OPEN` probe is already in flight - every non-idempotent admission path
+(submit, manual retry, redrive, deadline extension and the automatic retry scan) is refused side
+effect free with `429 CONTACT_DELIVERY_QUARANTINED` carrying `Retry-After` and the bounded details
+`quarantineId`, `retryAfterSeconds` and `threshold`, never a client key. At or after `nextProbeAt`
+exactly one admission wins the `HALF_OPEN` probe under the registry lock and owns it with a
+`(submissionId, generation, epoch)` token; concurrent admissions stay refused, probe success closes
+the entry with `consecutiveFailures` reset, probe failure reopens it with a fresh cooldown, and
+rollback (quota/queue/pending/gate refusal), cancel, pause and deadline expiry each release the probe
+exactly once so the client never wedges. A late completion from a reaped, superseded or post-probe
+attempt matches neither the attempt generation nor the probe token and mutates nothing. Only `CLOSED`
+entries are evicted under `max-tracked-clients`; an excess failure for a new client is dropped and
+counted in `capacityRefusalCount` rather than evicting live `OPEN`/`HALF_OPEN` state. Each
+`CLOSED -> OPEN` edge re-mints the opaque `quarantineId`. The read-only
+`GET /api/v1/utils/contact/submissions/delivery-quarantine` reports the effective `threshold`,
+`cooldownMs`, `maxTrackedClients`, the bounded aggregates (`trackedCount`, `openCount`,
+`halfOpenCount`, `probeInFlightCount`, `capacityRefusalCount`) and entries keyed only by
+`quarantineId` (`state`, `consecutiveFailures`, `openedAt`, `nextProbeAt`, `halfOpen`,
+`probeInFlight`, `operatorResetCount`), never a client key or submission payload;
+`POST /api/v1/utils/contact/submissions/delivery-quarantine/reset` closes the named entry with
+`400 VALIDATION_ERROR` before any lookup, `404 CONTACT_DELIVERY_QUARANTINE_NOT_FOUND` for an unknown,
+evicted or disabled-feature id, and `409 CONTACT_DELIVERY_QUARANTINE_CONFLICT` with `details.kind`
+`PROBE_IN_FLIGHT` or `NOT_QUARANTINED`. Both routes open no journal entry and add no
+`OperationType`, and the existing dispatch-gate and dead-letter quarantine contracts are unchanged.
+
 ### 4.3 Route × DTO × journal contract
 One row per shipped route, derived from the controller annotations and the `auditedOperations` seam — no hand-written
 route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens no journal entry". Verified by
@@ -1160,6 +1202,8 @@ route list. `—` means "no request body" (`GET`/`DELETE`) or "this route opens 
 | 147 | `POST /api/v1/utils/contact/submissions/{id}/resume` | `ContactController.resume` | `@PostMapping("/{id}/resume")` | `ContactResumeRequest` | `ContactSubmissionResponse` | `—` |
 | 148 | `POST /api/v1/utils/jobs/{jobId}/restart` | `BatchJobController.restart` | `@PostMapping("/{jobId}/restart")` | `JobRestartRequest` | `BatchHashJobResponse` | `BATCH_HASH` |
 | 149 | `GET /api/v1/utils/jobs/restarts` | `BatchJobController.restarts` | `@GetMapping("/restarts")` | `—` | `List<JobRestartRecord>` | `—` |
+| 150 | `GET /api/v1/utils/contact/submissions/delivery-quarantine` | `ContactController.deliveryQuarantineStatus` | `@GetMapping("/delivery-quarantine")` | `—` | `ContactDeliveryQuarantineStatusResponse` | `—` |
+| 151 | `POST /api/v1/utils/contact/submissions/delivery-quarantine/reset` | `ContactController.resetDeliveryQuarantine` | `@PostMapping("/delivery-quarantine/reset")` | `ContactDeliveryQuarantineResetRequest` | `ContactDeliveryQuarantineEntryResponse` | `—` |
 
 The two jobs redrive routes above are documented here because their refusal contract is not implied by the
 `@ApiResponses` block alone. `POST /api/v1/utils/jobs/{jobId}/redrive` is the sole exit from an exhausted job: it
