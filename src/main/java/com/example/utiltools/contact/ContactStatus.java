@@ -12,6 +12,14 @@ import java.util.Set;
  *   <li>{@code DISPATCHING -> FAILED} (dispatcher threw, or the execution lease expired and the
  *       reaper terminalized the attempt)</li>
  *   <li>{@code QUEUED -> CANCELLED} (shutdown drain)</li>
+ *   <li>{@code QUEUED -> PAUSED} (operator pause, {@code POST /{id}/pause})</li>
+ *   <li>{@code DISPATCHING -> PAUSED} (operator pause of a pre-dispatch attempt: only while
+ *       {@code dispatchStarted} is false, the same runtime fence pre-dispatch cancellation uses)</li>
+ *   <li>{@code PAUSED -> DISPATCHING} (operator resume, {@code POST /{id}/resume}: the same
+ *       attempt continues with a fresh execution lease and a fresh dispatch epoch)</li>
+ *   <li>{@code PAUSED -> CANCELLED} ({@code DELETE /{id}} or the shutdown drain)</li>
+ *   <li>{@code PAUSED -> FAILED} (deadline expiry only: the deadline sweep, or a resume that finds
+ *       {@code deadlineAt} at or before now)</li>
  *   <li>{@code DISPATCHING -> CANCELLED} (pre-dispatch withdrawal: only reachable before the
  *       worker enters the dispatcher — the service's {@code dispatchStarted} fence is the runtime
  *       witness; an in-flight dispatch still terminalizes {@code DELIVERED}/{@code FAILED})</li>
@@ -33,6 +41,9 @@ import java.util.Set;
  * </ul>
  *
  * <p>{@code DELIVERED} and {@code CANCELLED} are terminal: no edge leaves them.
+ * {@code PAUSED} is <em>not</em> terminal: it retains the submission's per-client active quota
+ * charge, but it owns no {@code pendingAttempts} slot, no lane entry, no worker, no heartbeat and
+ * no execution lease.
  * {@code DEAD_LETTERED} has exactly one outgoing edge — the operator-only redrive — and is
  * otherwise terminal: {@code cancel()} and {@code retry()} both refuse it with
  * {@code CONTACT_TRANSITION_CONFLICT} (409), and the automatic retry scanner never scans it.
@@ -47,6 +58,14 @@ public enum ContactStatus {
     DELIVERED,
     FAILED,
     CANCELLED,
+    /**
+     * Operator-paused: the row is held out of the dispatch pool without spending an attempt, so a
+     * later resume continues the <em>same</em> attempt. It holds the per-client quota charge (the
+     * client may not park unlimited rows) but no {@code pendingAttempts} slot, no lane entry, no
+     * worker, no heartbeat and no execution lease. Non-terminal: only a resume, a cancellation
+     * (operator {@code DELETE} or the shutdown drain) or deadline expiry leaves it.
+     */
+    PAUSED,
     /** Quarantined: either a retryable attempt-ceiling failure ({@code CONTACT_DISPATCH_FAILED} /
      *  {@code CONTACT_DELIVERY_LEASE_EXPIRED}) or an operator abort of an in-flight generation
      *  ({@code CONTACT_OPERATOR_ABORTED}). Both origins are ordinary {@code DEAD_LETTERED} rows
@@ -73,8 +92,10 @@ public enum ContactStatus {
      */
     public boolean allows(ContactStatus from, ContactStatus to) {
         return switch (from) {
-            case QUEUED -> to == DISPATCHING || to == CANCELLED;
-            case DISPATCHING -> to == DELIVERED || to == FAILED || to == DEAD_LETTERED || to == CANCELLED;
+            case QUEUED -> to == DISPATCHING || to == CANCELLED || to == PAUSED;
+            case DISPATCHING -> to == DELIVERED || to == FAILED || to == DEAD_LETTERED
+                    || to == CANCELLED || to == PAUSED; // PAUSED only while dispatchStarted is false
+            case PAUSED -> to == DISPATCHING || to == CANCELLED || to == FAILED; // FAILED: expiry only
             case FAILED -> to == QUEUED; // bounded retry, enforced by the service's attempt counter
             case DEAD_LETTERED -> to == QUEUED; // operator redrive, bounded by max-redrives
             case DELIVERED, CANCELLED -> false;

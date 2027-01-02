@@ -354,6 +354,91 @@ public class ContactController {
                 service.abort(id, request.attempt(), request.reason())));
     }
 
+    @PostMapping("/{id}/pause")
+    @Operation(
+            summary = "Hold one pre-dispatch submission out of the dispatch pool (operator-only)",
+            description = "Attempt-fenced per-row pause that replaces neither the process-wide nor "
+                    + "the per-client dispatch gate: it holds exactly one QUEUED row (or a "
+                    + "DISPATCHING row whose worker has not entered the dispatcher) in the "
+                    + "non-terminal PAUSED state at the body's attempt generation, spending no "
+                    + "attempt. Pause releases the row's pendingAttempts slot exactly once and "
+                    + "withdraws its waiting lane entry, clears the heartbeat, execution lease and "
+                    + "worker handle, keeps the per-client active quota charge and the open "
+                    + "CONTACT_SUBMIT journal entry, stamps pausedAt / pauseReason and bumps the "
+                    + "row's dispatch epoch so a hand-off queued before the pause can never "
+                    + "deliver. A repeat pause at the same attempt is idempotent (200 with the "
+                    + "stored PAUSED snapshot, zero writes); an in-flight dispatch, a terminal row "
+                    + "or a stale attempt generation is 409 CONTACT_TRANSITION_CONFLICT and leaves "
+                    + "the snapshot, counters, lane ring and epoch byte-identical.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Paused (or already paused at this attempt): the PAUSED "
+                                    + "snapshot with pausedAt and pauseReason",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                            description = "Missing or non-positive attempt generation, or a missing, "
+                                    + "blank, oversize or control-character reason "
+                                    + "(VALIDATION_ERROR)",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_SUBMISSION_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_TRANSITION_CONFLICT: not QUEUED or pre-dispatch "
+                                    + "DISPATCHING, an in-flight dispatch, or a stale attempt "
+                                    + "generation",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactSubmissionResponse>> pause(
+            @PathVariable("id") String id,
+            @Valid @RequestBody ContactPauseRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(
+                service.pause(id, request.attempt(), request.reason())));
+    }
+
+    @PostMapping("/{id}/resume")
+    @Operation(
+            summary = "Release one PAUSED submission back into the dispatch pool (operator-only)",
+            description = "Attempt-fenced resume of a PAUSED row at the same attempt generation: "
+                    + "the row returns to DISPATCHING with a fresh lastHeartbeatAt and "
+                    + "executionLeaseExpiresAt, pausedAt / pauseReason are cleared, exactly one "
+                    + "pendingAttempts slot is re-taken and the per-client quota is never charged "
+                    + "twice (the charge was retained across the pause). The dispatch epoch is "
+                    + "bumped again, so the hand-off queued before the pause stays fenced out. If "
+                    + "deadlineAt is at or before now, expiry wins over resume: the row fails with "
+                    + "CONTACT_DEADLINE_EXCEEDED, its CONTACT_SUBMIT entry is closed exactly once, "
+                    + "the quota charge is released exactly once and the route still answers 409 "
+                    + "CONTACT_TRANSITION_CONFLICT. A closed process-wide or per-client dispatch "
+                    + "gate is 409 CONTACT_DISPATCH_SUSPENDED and a full pending pool is 429 "
+                    + "CONTACT_QUEUE_FULL; both restore a byte-identical PAUSED snapshot.",
+            responses = {
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
+                            description = "Resumed: the DISPATCHING snapshot at the same attempt "
+                                    + "with the fresh execution lease",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "400",
+                            description = "Missing or non-positive attempt generation "
+                                    + "(VALIDATION_ERROR)",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "404",
+                            description = "CONTACT_SUBMISSION_NOT_FOUND",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "409",
+                            description = "CONTACT_TRANSITION_CONFLICT: not PAUSED, a stale attempt "
+                                    + "generation, or a deadline that already expired; or "
+                                    + "CONTACT_DISPATCH_SUSPENDED: a closed dispatch gate",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class))),
+                    @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "429",
+                            description = "CONTACT_QUEUE_FULL: the pending pool is full, so the "
+                                    + "PAUSED snapshot is restored unchanged",
+                            content = @Content(schema = @Schema(implementation = ApiResponse.class)))
+            })
+    public ResponseEntity<ApiResponse<ContactSubmissionResponse>> resume(
+            @PathVariable("id") String id,
+            @Valid @RequestBody ContactResumeRequest request) {
+        return ResponseEntity.ok(ApiResponse.success(service.resume(id, request.attempt())));
+    }
+
     @PostMapping("/{id}/heartbeat")
     @Operation(
             summary = "Renew the execution lease of a live dispatch attempt",

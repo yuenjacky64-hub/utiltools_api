@@ -135,6 +135,8 @@ public class ContactSubmissionService {
     public static final int MAX_DISPATCH_SUSPENSION_REASON_LENGTH = 200;
     /** REQ-01 (this task): longest operator abort reason, mirrored by the request record. */
     public static final int MAX_ABORT_REASON_LENGTH = 200;
+    /** REQ-02 (this task): longest operator pause reason, mirrored by the request record. */
+    public static final int MAX_PAUSE_REASON_LENGTH = 200;
     /** REQ-01 (this task): longest suspend/resume token, mirrored by the request record. */
     public static final int MAX_DISPATCH_SUSPENSION_ID_LENGTH = 64;
     /** REQ-01 (this task): longest operator-supplied selector submissionId (bounded like the tokens). */
@@ -990,7 +992,7 @@ public class ContactSubmissionService {
                 // REQ-01 (this task): the caller's request id is captured with the row, before the
                 // attempt is handed to the executor, so a pooled worker can never mislabel it.
                 submission.attemptRequestIds.put(1, RequestContext.get());
-                submission.charged = true;
+                markChargedLocked(submission);
                 admitAttemptLocked(submission, 1);
                 enqueueLocked(submission.submissionId, 1, resolvedClient);
             } catch (RuntimeException e) {
@@ -1052,6 +1054,11 @@ public class ContactSubmissionService {
      * so the equality is complete), {@code pendingCount} the {@code QUEUED} and {@code DISPATCHING}
      * rows, and {@code pendingDispatchGate} the {@code workerCount + queueCapacity} admission gate
      * they are bounded by.</p>
+     *
+     * <p>REQ-05 (this task): a {@code PAUSED} row is retained and quota-holding but <em>not</em>
+     * pending — {@code pendingCount} keeps counting only {@code QUEUED} and {@code DISPATCHING},
+     * while {@code retainedSubmissionCount} ({@code submissions.size()}) includes the paused rows, so the
+     * capacity lie (T-PR-1) is visible in both directions.</p>
      *
      * <p>Pure read (INV-QS-C3): nothing is dispatched or enqueued, {@code pendingAttempts} is not
      * touched, no row or lease field is written, the clock is not read for eviction and no
@@ -1376,7 +1383,7 @@ public class ContactSubmissionService {
                 reserved = true;
                 // REQ-03: the extended attempt is charged to the row's client until its next
                 // terminal transition.
-                submission.charged = true;
+                markChargedLocked(submission);
                 // INV-EX3: strictly forward, because the old value is <= now and extensionSeconds
                 // is at least 1 second.
                 submission.deadlineAt = now.plusSeconds(extensionSeconds);
@@ -1515,7 +1522,7 @@ public class ContactSubmissionService {
                 reserved = true;
                 // REQ-02 / REQ-04: the re-admitted attempt is charged to the row's client until
                 // its next terminal transition.
-                submission.charged = true;
+                markChargedLocked(submission);
                 submission.attempt = nextAttempt;
                 submission.status = ContactStatus.QUEUED;
                 submission.startedAt = null;
@@ -1625,7 +1632,7 @@ public class ContactSubmissionService {
                 reserved = true;
                 // REQ-02 / REQ-04: the redriven attempt is charged to the row's client until its
                 // next terminal transition.
-                submission.charged = true;
+                markChargedLocked(submission);
                 // REQ-03: the redrive extends the budget by exactly one attempt, so the
                 // quarantined row is admissible again as attempt+1 (and only once).
                 submission.maxAttempts = nextAttempt;
@@ -1692,7 +1699,9 @@ public class ContactSubmissionService {
             switch (submission.status) {
                 case CANCELLED:
                     return snapshot(submission); // idempotent repeat cancel: zero writes
-                case QUEUED, DISPATCHING:
+                // REQ-01 (this task): a PAUSED row has no in-flight dispatch, so it is drained
+                // like a QUEUED one (the dispatchStarted fence never applies to it).
+                case QUEUED, DISPATCHING, PAUSED:
                     if (submission.status == ContactStatus.DISPATCHING && submission.dispatchStarted) {
                         // The in-flight dispatch won the fence race; its completion still
                         // terminalizes DELIVERED / FAILED normally (INV-C-05).
@@ -1709,6 +1718,156 @@ public class ContactSubmissionService {
                             "terminal state: cancellation refused");
             }
             throw new IllegalStateException("unreachable: all contact statuses handled");
+        }
+    }
+
+    /**
+     * Operator-fenced pause (REQ-01 / REQ-02): holds one pre-dispatch submission out of the
+     * dispatch pool without spending an attempt, so the same generation can be resumed later.
+     *
+     * <p>The gates run in the fixed order of the design table, under {@link #registryLock} and
+     * before the first mutation, so every refusal leaves the snapshot, {@code pausedAt},
+     * {@code pauseReason}, the counters, the lane ring, {@code dispatchEpoch} and the journal
+     * untouched (INV-PA-6): an unknown id is {@link ContactSubmissionNotFoundException} (404); a
+     * repeat pause of a {@code PAUSED} row at the body's attempt is idempotent and answers the
+     * stored snapshot with zero writes; a row that is neither {@code QUEUED} nor a pre-dispatch
+     * {@code DISPATCHING} (an in-flight dispatch owns the {@code dispatchStarted} fence) is a
+     * {@link ContactTransitionConflictException} (409), as is a stale generation
+     * ({@code submission.attempt != attempt}).</p>
+     *
+     * <p>Pause frees the row's {@code pendingAttempts} slot through the single guarded release, so
+     * it is decremented exactly once, and withdraws its waiting lane entry — but it keeps the
+     * per-client quota charge and the open {@code CONTACT_SUBMIT} journal entry, because the
+     * attempt did not end. No journal entry is opened or closed here and no new
+     * {@code OperationType} is declared; the epoch bump fences every hand-off queued before the
+     * pause out of the dispatcher (REQ-04).</p>
+     *
+     * @param submissionId the submission id
+     * @param attempt      the pre-dispatch generation the operator believes it is pausing
+     * @param reason       the validated operator reason (1..200 printable characters)
+     * @return a {@code PAUSED} snapshot carrying {@code pausedAt} and {@code pauseReason}
+     */
+    public ContactSubmissionResponse pause(String submissionId, int attempt, String reason) {
+        synchronized (registryLock) {
+            MutableSubmission submission = requireSubmissionLocked(submissionId); // gate 2 -> 404
+            // Gate 3: an idempotent repeat pause writes nothing — no epoch bump, no second
+            // pending-slot release, no second lane withdrawal (REQ-02).
+            if (submission.status == ContactStatus.PAUSED && submission.attempt == attempt) {
+                return snapshot(submission);
+            }
+            // Gate 5: a dispatch that already entered the dispatcher owns its own completion path
+            // and is never paused out from under itself.
+            if (submission.status == ContactStatus.DISPATCHING && submission.dispatchStarted) {
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "dispatch in flight: pause refused");
+            }
+            // Gate 4: only a pre-dispatch row is pausable; terminal rows and a quarantined row keep
+            // their status.
+            if (submission.status != ContactStatus.QUEUED
+                    && submission.status != ContactStatus.DISPATCHING) {
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "may only be paused while QUEUED or pre-dispatch DISPATCHING");
+            }
+            // Gate 6: the generation fence — a stale operator view cannot pause a newer attempt.
+            if (submission.attempt != attempt) {
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "stale attempt generation");
+            }
+            if (!submission.status.allows(submission.status, ContactStatus.PAUSED)) {
+                throw new IllegalStateException(
+                        "Illegal contact transition " + submission.status + " -> PAUSED");
+            }
+            Instant now = Instant.now(clock);
+            submission.status = ContactStatus.PAUSED;
+            // REQ-04: the epoch bump fences every hand-off queued before this pause.
+            submission.dispatchEpoch++;
+            submission.pausedAt = now;
+            submission.pauseReason = reason;
+            // The paused attempt owns no worker, heartbeat or execution lease; startedAt and
+            // completedAt stay as they were because the attempt itself did not end.
+            submission.lastHeartbeatAt = null;
+            submission.executionLeaseExpiresAt = null;
+            submission.dispatchWorker = null;
+            submission.dispatchStarted = false;
+            // REQ-01: the paused row holds no lane entry and no pending slot; the quota charge and
+            // the open CONTACT_SUBMIT entry are retained.
+            withdrawLaneEntryLocked(submission.submissionId, submission.attempt);
+            releasePendingLocked(submission);
+            return snapshot(submission);
+        }
+    }
+
+    /**
+     * Operator-fenced resume (REQ-03): releases a {@code PAUSED} row back into the dispatch pool at
+     * the <em>same</em> attempt, with a fresh execution lease and a fresh dispatch epoch, so no
+     * attempt is spent and no pre-pause hand-off can deliver.
+     *
+     * <p>The gates run in the fixed order of the design table, under {@link #registryLock}: an
+     * unknown id is {@link ContactSubmissionNotFoundException} (404); a row that is not
+     * {@code PAUSED}, or a stale generation, is a {@link ContactTransitionConflictException} (409)
+     * that leaves the row byte-identical; a row whose {@code deadlineAt} is at or before now is
+     * <em>failed</em> with {@code CONTACT_DEADLINE_EXCEEDED} — expiry wins over resume, closing the
+     * generation's {@code CONTACT_SUBMIT} entry exactly once and releasing the quota charge exactly
+     * once — and the route still answers 409 {@code CONTACT_TRANSITION_CONFLICT}. A closed
+     * process-wide or per-client dispatch gate refuses with 409 {@code CONTACT_DISPATCH_SUSPENDED}
+     * and a full pending pool with 429 {@code CONTACT_QUEUE_FULL}, both before any write, so the
+     * {@code PAUSED} snapshot is restored byte-identically: the same {@code pausedAt},
+     * {@code pauseReason}, {@code attempt} and {@code deadlineAt}, no epoch bump, no lane entry and
+     * no counter change.</p>
+     *
+     * <p>Resume never charges the quota a second time (the charge was retained across the pause) and
+     * re-takes exactly one {@code pendingAttempts} slot, because that slot is the capacity pause
+     * released.</p>
+     *
+     * @param submissionId the submission id
+     * @param attempt      the paused generation the operator believes it is resuming
+     * @return a {@code DISPATCHING} snapshot at the same attempt with a fresh lease
+     */
+    public ContactSubmissionResponse resume(String submissionId, int attempt) {
+        synchronized (registryLock) {
+            MutableSubmission submission = requireSubmissionLocked(submissionId); // gate 2 -> 404
+            if (submission.status != ContactStatus.PAUSED) { // gate 3 -> 409
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "may only be resumed while PAUSED");
+            }
+            if (submission.attempt != attempt) { // gate 3 -> 409 (generation fence)
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "stale attempt generation");
+            }
+            Instant now = Instant.now(clock);
+            // Gate 4 (REQ-03): expiry wins over resume. The paused row fails with the bounded
+            // deadline code through the single terminalization funnel — journal closed once, quota
+            // released once — and the route answers 409 CONTACT_TRANSITION_CONFLICT.
+            if (pastDeadline(submission, now)) {
+                terminalizeLocked(submission, ContactStatus.FAILED, CONTACT_DEADLINE_EXCEEDED, now);
+                throw new ContactTransitionConflictException(submission.submissionId,
+                        submission.status, submission.attempt, submission.maxAttempts,
+                        "has passed its total-life deadline: " + CONTACT_DEADLINE_EXCEEDED);
+            }
+            // Gate 5: a closed operator gate refuses before any write at all (INV-CQ1).
+            requireDispatchGateOpenLocked(submission.clientKey);
+            // Gate 6: the pending slot is re-taken only after the capacity check passes, so a
+            // refused resume leaves pendingHeld, the epoch and the lane ring untouched.
+            reservePendingSlotLocked();
+            submission.pendingHeld = true;
+            submission.status = ContactStatus.DISPATCHING;
+            // REQ-04: a fresh epoch fences the pre-pause hand-off of this same generation.
+            submission.dispatchEpoch++;
+            submission.lastHeartbeatAt = now;
+            submission.executionLeaseExpiresAt = now.plusSeconds(executionLeaseSeconds);
+            submission.dispatchWorker = null;
+            submission.dispatchStarted = false;
+            submission.pausedAt = null;
+            submission.pauseReason = null;
+            // REQ-03: the same generation is re-queued under the new epoch, so the fair
+            // dispatcher serves it like any admitted attempt.
+            enqueueLocked(submission.submissionId, submission.attempt, submission.clientKey);
+            return snapshot(submission);
         }
     }
 
@@ -1813,6 +1972,14 @@ public class ContactSubmissionService {
                             && captured.thread() != Thread.currentThread()) {
                         captured.thread().interrupt();
                     }
+                    reaped++;
+                } else if (submission.status == ContactStatus.PAUSED) {
+                    // REQ-01 (this task): a paused row expires like any other row. No worker
+                    // handle exists, so there is nothing to interrupt, and the funnel closes the
+                    // generation's CONTACT_SUBMIT entry and releases the quota charge exactly once
+                    // (the pending slot already went back at pause).
+                    terminalizeLocked(submission, ContactStatus.FAILED,
+                            CONTACT_DEADLINE_EXCEEDED, now);
                     reaped++;
                 } else if (submission.status == ContactStatus.FAILED) {
                     submission.nextRetryAt = null;
@@ -1971,6 +2138,10 @@ public class ContactSubmissionService {
                     case DISPATCHING -> terminalizeLocked(submission,
                             submission.dispatchStarted ? ContactStatus.FAILED
                                     : ContactStatus.CANCELLED,
+                            CONTACT_SUBMISSION_CANCELLED, Instant.now(clock));
+                    // REQ-01 (this task): a paused row never dispatched, so it is drained exactly
+                    // like a queued one.
+                    case PAUSED -> terminalizeLocked(submission, ContactStatus.CANCELLED,
                             CONTACT_SUBMISSION_CANCELLED, Instant.now(clock));
                     default -> { } // terminal: nothing to drain
                 }
@@ -2227,7 +2398,7 @@ public class ContactSubmissionService {
                 reserved = true;
                 // REQ-02 / REQ-04: the automatic retry is charged to the row's client exactly
                 // like a manual one.
-                submission.charged = true;
+                markChargedLocked(submission);
                 submission.attempt = nextAttempt;
                 submission.status = ContactStatus.QUEUED;
                 submission.startedAt = null;
@@ -2317,6 +2488,9 @@ public class ContactSubmissionService {
     private void admitAttemptLocked(MutableSubmission submission, int generation) {
         Instant now = Instant.now(clock);
         submission.status = ContactStatus.DISPATCHING;
+        // REQ-04 (this task): every generation starts a fresh dispatch epoch, so a hand-off queued
+        // before a pause (or for an older generation) can never be mistaken for this one.
+        submission.dispatchEpoch++;
         submission.dispatchStarted = false; // new generation: the fence is reset with it
         submission.dispatchWorker = null; // REQ-01: no handle can be inherited by a new generation
         submission.startedAt = now;
@@ -2339,14 +2513,16 @@ public class ContactSubmissionService {
      * finally} (REQ-03) before the worker returns to the pool — the next task on that executor
      * thread starts with {@code isInterrupted() == false} (INV-C9).</p>
      */
-    private void runAttempt(String submissionId, int generation) {
+    private void runAttempt(String submissionId, int generation, int epoch) {
         Thread self = Thread.currentThread();
         String attemptRequestId;
         synchronized (registryLock) {
             MutableSubmission submission = submissions.get(submissionId);
             if (submission == null || submission.attempt != generation
+                    || submission.dispatchEpoch != epoch
                     || submission.status != ContactStatus.DISPATCHING) {
-                return; // fenced out: evicted, reaped, superseded, or cancelled — a late
+                return; // fenced out: evicted, reaped, superseded, cancelled, or queued under an
+                        // epoch a pause or a same-attempt resume has since bumped (REQ-04) — a late
                         // task is a no-op and never touches the dispatcher or the counters
             }
             // REQ-03 fence write: under registryLock, immediately before the dispatcher call,
@@ -2404,7 +2580,7 @@ public class ContactSubmissionService {
             // the next task this pooled thread runs.
             Thread.interrupted();
         }
-        finishAttempt(submissionId, generation, success, boundedError);
+        finishAttempt(submissionId, generation, epoch, success, boundedError);
     }
 
     /**
@@ -2412,12 +2588,15 @@ public class ContactSubmissionService {
      * a late completion from a reaped or superseded attempt must not overwrite the terminal
      * (or newer) state, its error, or its completion time (REQ-07).
      */
-    private void finishAttempt(String submissionId, int generation, boolean success, String boundedError) {
+    private void finishAttempt(String submissionId, int generation, int epoch, boolean success,
+            String boundedError) {
         synchronized (registryLock) {
             MutableSubmission submission = submissions.get(submissionId);
             if (submission == null || submission.attempt != generation
+                    || submission.dispatchEpoch != epoch
                     || submission.status != ContactStatus.DISPATCHING) {
-                return; // fenced out: the reaper or a newer generation already owns this row
+                return; // fenced out: the reaper, a pause, a same-attempt resume or a newer
+                        // generation already owns this row (REQ-04)
             }
             terminalizeLocked(submission, success ? ContactStatus.DELIVERED : ContactStatus.FAILED,
                     success ? null : boundedError, Instant.now(clock));
@@ -2455,11 +2634,16 @@ public class ContactSubmissionService {
             throw new IllegalStateException(
                     "Illegal contact transition " + submission.status + " -> " + target);
         }
+        ContactStatus from = submission.status;
         submission.status = target;
         submission.completedAt = now;
         submission.error = error;
         submission.lastHeartbeatAt = null;
         submission.executionLeaseExpiresAt = null;
+        // REQ-05 (this task): pause bookkeeping is cleared on every terminal transition, so a
+        // terminal snapshot never carries pausedAt or pauseReason.
+        submission.pausedAt = null;
+        submission.pauseReason = null;
         // REQ-01: a terminal row owns no worker, so a handle can never outlive its live attempt.
         submission.dispatchWorker = null;
         // REQ-02: a retryable FAILED attempt below the budget gets its deterministic schedule;
@@ -2473,6 +2657,10 @@ public class ContactSubmissionService {
             // attempt: clear both so the dead-lettered snapshot carries only the bounded error and
             // completion time, and no later writer can read a stale dispatchStarted fence.
             submission.startedAt = null;
+            submission.dispatchStarted = false;
+        } else if (from == ContactStatus.PAUSED) {
+            // REQ-04 (this task): a terminal target reached from PAUSED owns no execution-start
+            // fence either, so no later writer can read a stale one.
             submission.dispatchStarted = false;
         }
         int generation = submission.attempt;
@@ -2510,6 +2698,18 @@ public class ContactSubmissionService {
         }
         activeSubmissions.put(clientKey, active + 1);
         pendingAttempts++;
+    }
+
+    /**
+     * REQ-01 (this task): the admission charge — one per-client quota slot and one
+     * {@code pendingAttempts} slot, taken together by {@link #reserveAdmissionLocked(String)} and
+     * released separately ({@link #releaseChargeLocked} releasing both through the guarded
+     * {@link #releasePendingLocked}). Pause releases only the pending half, which is why the two
+     * flags are tracked apart.
+     */
+    private void markChargedLocked(MutableSubmission submission) {
+        submission.charged = true;
+        submission.pendingHeld = true;
     }
 
     /**
@@ -2555,9 +2755,43 @@ public class ContactSubmissionService {
         } else {
             activeSubmissions.put(submission.clientKey, active);
         }
+        // REQ-01 (this task): the pending slot goes through its own guarded release, so a row that
+        // already handed its slot back at pause (INV-PA-3) cannot decrement the counter twice.
+        releasePendingLocked(submission);
+    }
+
+    /**
+     * REQ-01 / REQ-04 (this task): the <em>single</em> place {@code pendingAttempts} can go down.
+     * The {@code pendingHeld} flag makes the release idempotent, so pause (release pending, keep
+     * the quota charge), a terminal transition from {@code PAUSED} (release quota only — the
+     * pending slot already went at pause) and a late fenced worker (a no-op) can never
+     * double-decrement the dispatch-pool counter (INV-PA-3).
+     *
+     * <p>Called only under {@link #registryLock}.</p>
+     */
+    private void releasePendingLocked(MutableSubmission submission) {
+        if (!submission.pendingHeld) {
+            return;
+        }
+        submission.pendingHeld = false;
         if (pendingAttempts > 0) {
             pendingAttempts--;
         }
+    }
+
+    /**
+     * REQ-03 (this task): re-takes one {@code pendingAttempts} slot for a resumed row, after the
+     * capacity check has passed. The {@code workerCount + queueCapacity} gate is the same one
+     * new admissions use, so a resumed row can never push the pool past its ceiling; the caller
+     * sets {@code pendingHeld} right after, so a refused resume leaves no counter residue.
+     *
+     * <p>Called only under {@link #registryLock}.</p>
+     */
+    private void reservePendingSlotLocked() {
+        if (pendingAttempts >= workerCount + queueCapacity) {
+            throw new ContactQueueFullException();
+        }
+        pendingAttempts++;
     }
 
     // ---------------------------------------------------------------------
@@ -2577,7 +2811,10 @@ public class ContactSubmissionService {
             lanes.put(key, lane);
             laneOrder.addLast(key);
         }
-        lane.addLast(new LaneEntry(submissionId, generation));
+        // REQ-04 (this task): the entry carries the row's current dispatch epoch, so a pause or a
+        // same-attempt resume (both bump it) leaves any entry queued before them recognisably stale.
+        MutableSubmission row = submissions.get(submissionId);
+        lane.addLast(new LaneEntry(submissionId, generation, row == null ? 0 : row.dispatchEpoch));
         registryLock.notifyAll();
     }
 
@@ -2707,6 +2944,9 @@ public class ContactSubmissionService {
         String key = clientKey == null ? ClientKeyResolver.UNKNOWN_CLIENT : clientKey;
         dispatchingByClient.merge(key, 1, Integer::sum);
         dispatchedInFlight++;
+        // REQ-04 (this task): the hand-off carries the epoch the entry was queued under (through
+        // the entry), so the worker can tell a live claim from one queued before a pause or a
+        // same-attempt resume.
         return new DispatchSlot(entry, key);
     }
 
@@ -2743,7 +2983,7 @@ public class ContactSubmissionService {
         try {
             executor.execute(() -> {
                 try {
-                    runAttempt(entry.submissionId(), entry.generation());
+                    runAttempt(entry.submissionId(), entry.generation(), slot.epoch());
                 } finally {
                     attemptFinished(slot);
                 }
@@ -2764,7 +3004,8 @@ public class ContactSubmissionService {
         synchronized (registryLock) {
             MutableSubmission submission = submissions.get(entry.submissionId());
             if (submission == null || submission.status != ContactStatus.DISPATCHING
-                    || submission.attempt != entry.generation() || !submission.charged) {
+                    || submission.attempt != entry.generation() || !submission.charged
+                    || submission.dispatchEpoch != entry.epoch()) {
                 return; // the row moved on: its charge was already released exactly once (INV-CQ2)
             }
             enqueueLocked(entry.submissionId(), entry.generation(), submission.clientKey);
@@ -2869,10 +3110,13 @@ public class ContactSubmissionService {
     }
 
     private ContactSubmissionResponse snapshot(MutableSubmission submission) {
+        // REQ-05 (this task): pausedAt / pauseReason are carried by the snapshot and are null on
+        // every non-PAUSED row (cleared on resume and on every terminal transition), so the
+        // @JsonInclude(NON_NULL) response omits both for every existing row shape.
         return new ContactSubmissionResponse(submission.submissionId, submission.status,
                 submission.name, submission.email, submission.message, submission.idempotencyKey,
                 submission.attempt, submission.maxAttempts, currentAttempt(submission),
-                submission.deadlineAt);
+                submission.deadlineAt, submission.pausedAt, submission.pauseReason);
     }
 
     private ContactAttempt currentAttempt(MutableSubmission submission) {
@@ -3146,6 +3390,11 @@ public class ContactSubmissionService {
             return clientKey;
         }
 
+        /** REQ-04 (this task): the dispatch epoch this hand-off was reserved under. */
+        private int epoch() {
+            return entry.epoch();
+        }
+
         private boolean released() {
             return released;
         }
@@ -3155,7 +3404,12 @@ public class ContactSubmissionService {
         }
     }
 
-    private record LaneEntry(String submissionId, int generation) {
+    /**
+     * REQ-04 (this task): one waiting lane entry, carrying the dispatch epoch of the row at the
+     * moment it was queued. A pause or a same-attempt resume bumps that epoch, so an entry left
+     * over from an earlier epoch is recognisably stale when it is polled, handed off or re-queued.
+     */
+    private record LaneEntry(String submissionId, int generation, int epoch) {
     }
 
     /**
@@ -3237,11 +3491,32 @@ public class ContactSubmissionService {
         /** REQ-02: the normalized client this submission's non-terminal attempts are charged to. */
         String clientKey = ClientKeyResolver.UNKNOWN_CLIENT;
         /**
-         * REQ-04: whether this row currently holds one quota slot and one pending slot. Set at
-         * admission and cleared only by the single release path, so a late fenced worker or a
-         * repeated terminal transition can never release a slot twice (INV-CQ2).
+         * REQ-04: whether this row currently holds one per-client quota slot. Set at admission and
+         * cleared only by the single release path, so a late fenced worker or a repeated terminal
+         * transition can never release a slot twice (INV-CQ2). Pause and resume deliberately leave
+         * this flag alone: a PAUSED row keeps its quota charge (REQ-01).
          */
         boolean charged;
+        /**
+         * REQ-01 (this task): whether this row currently holds one {@code pendingAttempts} slot.
+         * Split out of {@link #charged} so a pause can hand the dispatch-pool slot back without
+         * giving up the per-client quota charge, and so no path can decrement the pending counter
+         * twice (INV-PA-3).
+         */
+        boolean pendingHeld;
+        /**
+         * REQ-04 (this task): the per-row dispatch epoch. Bumped on every pause and on resume (and
+         * at every new generation's admission), carried by every {@code LaneEntry}, {@code
+         * DispatchSlot} and worker hand-off, and compared under {@link #registryLock} by
+         * {@code runAttempt}, {@code finishAttempt} and {@code reEnqueue} — so a hand-off queued
+         * before a pause or before a same-attempt resume is fenced out and can never invoke the
+         * dispatcher, close the journal entry, release slots or count as an attempt (REQ-04).
+         */
+        int dispatchEpoch;
+        /** REQ-05 (this task): when this row was paused, {@code null} unless PAUSED. */
+        Instant pausedAt;
+        /** REQ-05 (this task): the operator's bounded pause reason, {@code null} unless PAUSED. */
+        String pauseReason;
 
         MutableSubmission(String submissionId, String name, String email, String message,
                 String idempotencyKey, String fingerprint, Instant createdAt, long admissionOrder,
