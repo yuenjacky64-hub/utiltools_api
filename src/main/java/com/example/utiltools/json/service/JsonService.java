@@ -19,6 +19,8 @@ import com.example.utiltools.json.dto.JsonFromNdjsonRequest;
 import com.example.utiltools.json.dto.JsonFromNdjsonResponse;
 import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
 import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateRequest;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateResponse;
 import com.example.utiltools.json.dto.JsonMergePatchRequest;
 import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPatchOperation;
@@ -1349,6 +1351,103 @@ public class JsonService {
         // Scalar values and container/scalar type mismatches replace this node; the empty pointer
         // addresses the whole root.
         tally.emit("replace", pointer, b);
+    }
+
+    /**
+     * <p>Generates the deterministic RFC 7396 JSON merge-patch document that turns {@code jsonA} into
+     * {@code jsonB}. Both documents are parsed but never mutated: a member both documents carry with
+     * an equal value is omitted, a member {@code jsonB} adds or changes is emitted in {@code jsonB}
+     * order, a member only {@code jsonA} carries is emitted as a {@code null} deletion in
+     * {@code jsonA} order, two objects recurse, and arrays and scalars replace the target value
+     * wholesale. A non-object root on either side answers {@code jsonB} as a whole-document
+     * replacement, so identical objects produce {@code {}} with {@code changed=false} while
+     * identical non-object roots still answer an applicable replacement.</p>
+     *
+     * <p>Because RFC 7396 {@code null} means "delete" rather than "set to null", a {@code jsonB}
+     * that would need a member created with JSON {@code null} is refused instead of answered: a key
+     * absent from {@code jsonA} but {@code null} in {@code jsonB}, or a {@code null} nested inside
+     * an object replacement. Deleting an existing {@code jsonA} member, and a {@code null} inside an
+     * array replacement, stay legal. Malformed documents and documents nested deeper than
+     * {@link #MAX_DEPTH} levels are rejected.</p>
+     */
+    public JsonMergePatchGenerateResponse generateMergePatch(JsonMergePatchGenerateRequest request) {
+        JsonNode a = parseTree(request.jsonA(), "jsonA");
+        JsonNode b = parseTree(request.jsonB(), "jsonB");
+        if (depthOf(a) > MAX_DEPTH) {
+            throw new IllegalArgumentException("jsonA depth must not exceed " + MAX_DEPTH);
+        }
+        if (depthOf(b) > MAX_DEPTH) {
+            throw new IllegalArgumentException("jsonB depth must not exceed " + MAX_DEPTH);
+        }
+        JsonNode patch = a.isObject() && b.isObject()
+                ? mergePatchFor(a, b, "")
+                : valuePatch(b, "", true);
+        return new JsonMergePatchGenerateResponse(patch, !a.equals(b));
+    }
+
+    /** Builds the merge-patch object for two objects; both arguments are guaranteed to be objects. */
+    private JsonNode mergePatchFor(JsonNode a, JsonNode b, String pointer) {
+        ObjectNode out = objectMapper.createObjectNode();
+        Iterator<Map.Entry<String, JsonNode>> membersB = b.fields();
+        while (membersB.hasNext()) {
+            Map.Entry<String, JsonNode> member = membersB.next();
+            String key = member.getKey();
+            JsonNode bVal = member.getValue();
+            String childPointer = pointer + "/" + escapeToken(key);
+            if (!a.has(key)) {
+                out.set(key, valuePatch(bVal, childPointer, false));
+                continue;
+            }
+            JsonNode aVal = a.get(key);
+            if (aVal.equals(bVal)) {
+                continue;
+            }
+            if (bVal.isNull()) {
+                throw unrepresentableNull(childPointer);
+            }
+            out.set(key, aVal.isObject() && bVal.isObject()
+                    ? mergePatchFor(aVal, bVal, childPointer)
+                    : valuePatch(bVal, childPointer, false));
+        }
+        // A jsonA-only member is a deletion, emitted in jsonA order and never for a shared member.
+        Iterator<Map.Entry<String, JsonNode>> membersA = a.fields();
+        while (membersA.hasNext()) {
+            String key = membersA.next().getKey();
+            if (!b.has(key)) {
+                out.putNull(key);
+            }
+        }
+        return out;
+    }
+
+    /** Emits one value wholesale, refusing any JSON null that RFC 7396 could not represent. */
+    private JsonNode valuePatch(JsonNode value, String pointer, boolean atRoot) {
+        requireRepresentable(value, pointer, atRoot);
+        return value.deepCopy();
+    }
+
+    /** Rejects JSON nulls RFC 7396 would read as deletions; array contents are copied verbatim. */
+    private void requireRepresentable(JsonNode value, String pointer, boolean atRoot) {
+        if (value.isNull()) {
+            if (!atRoot) {
+                throw unrepresentableNull(pointer);
+            }
+            return;
+        }
+        if (!value.isObject()) {
+            return;
+        }
+        Iterator<Map.Entry<String, JsonNode>> members = value.fields();
+        while (members.hasNext()) {
+            Map.Entry<String, JsonNode> member = members.next();
+            String childPointer = pointer + "/" + escapeToken(member.getKey());
+            requireRepresentable(member.getValue(), childPointer, false);
+        }
+    }
+
+    private static IllegalArgumentException unrepresentableNull(String pointer) {
+        return new IllegalArgumentException("merge patch cannot represent null at " + pointer
+                + ": RFC 7396 null means delete rather than set");
     }
 
     /** Escapes one object member name as an RFC 6901 reference token. */

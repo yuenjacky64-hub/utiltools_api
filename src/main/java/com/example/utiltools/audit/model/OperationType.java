@@ -58,6 +58,9 @@ public enum OperationType {
     JSON_FLATTEN(true),
     JSON_UNFLATTEN(true),
     JSON_MERGE_PATCH(true),
+    // A pure function of the retained request (no clock, no randomness, no secret): the emitted
+    // merge-patch document replays identically, so a stored entry verifies as VERIFIED.
+    JSON_MERGE_PATCH_GENERATE(true),
     JSON_TO_CSV(true),
     JSON_FROM_CSV(true),
     JSON_CSV_TO_JSON(true),

@@ -18,6 +18,8 @@ import com.example.utiltools.json.dto.JsonFormatRequest;
 import com.example.utiltools.json.dto.JsonFormatResponse;
 import com.example.utiltools.json.dto.JsonGeneratePatchRequest;
 import com.example.utiltools.json.dto.JsonGeneratePatchResponse;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateRequest;
+import com.example.utiltools.json.dto.JsonMergePatchGenerateResponse;
 import com.example.utiltools.json.dto.JsonMergePatchRequest;
 import com.example.utiltools.json.dto.JsonMergePatchResponse;
 import com.example.utiltools.json.dto.JsonPatchOperation;
@@ -1299,6 +1301,166 @@ class JsonServiceTest {
                     .extracting(ConstraintViolation::getMessage)
                     .containsExactly("jsonB is required");
             assertThat(validator.validate(new JsonGeneratePatchRequest("{}", "{}"))).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("Should nest merge patches, omit equal members and emit deletions in jsonA order")
+    void generateMergePatchNestsObjectsOmitEqualMembersAndDeleteInJsonAOrder() {
+        JsonMergePatchGenerateResponse response = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest(
+                        "{\"keep\":1,\"nested\":{\"same\":1},\"dropA\":2,\"dropB\":3,\"swap\":{\"x\":1}}",
+                        "{\"fresh\":{\"y\":2},\"keep\":1,\"nested\":{\"same\":1},\"swap\":{\"x\":2}}"));
+
+        assertThat(response.changed()).isTrue();
+        assertThat(response.patch()).isEqualTo(readTree(
+                "{\"fresh\":{\"y\":2},\"swap\":{\"x\":2},\"dropA\":null,\"dropB\":null}"));
+        List<String> emitted = new ArrayList<>();
+        response.patch().fieldNames().forEachRemaining(emitted::add);
+        assertThat(emitted).containsExactly("fresh", "swap", "dropA", "dropB");
+
+        JsonMergePatchResponse applied = jsonService.mergePatch(new JsonMergePatchRequest(
+                "{\"keep\":1,\"nested\":{\"same\":1},\"dropA\":2,\"dropB\":3,\"swap\":{\"x\":1}}",
+                response.patch().toString()));
+        assertThat(applied.resultJson()).isEqualTo(readTree(
+                "{\"fresh\":{\"y\":2},\"keep\":1,\"nested\":{\"same\":1},\"swap\":{\"x\":2}}"));
+    }
+
+    @Test
+    @DisplayName("Should replace arrays and scalars wholesale and accept a null inside an array")
+    void generateMergePatchReplacesArraysAndScalarsWholesale() {
+        String jsonA = "{\"list\":[1,2,3],\"scalar\":1,\"obj\":{\"x\":1},\"deep\":{\"a\":{\"b\":1}}}";
+        String jsonB = "{\"list\":[null,9],\"scalar\":\"text\",\"obj\":7,\"deep\":{\"a\":false}}";
+
+        JsonMergePatchGenerateResponse response = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest(jsonA, jsonB));
+
+        assertThat(response.changed()).isTrue();
+        assertThat(response.patch()).isEqualTo(readTree(jsonB));
+        assertThat(jsonService.mergePatch(new JsonMergePatchRequest(
+                jsonA, response.patch().toString())).resultJson()).isEqualTo(readTree(jsonB));
+    }
+
+    @Test
+    @DisplayName("Should handle root replacements, identical inputs and repeated calls identically")
+    void generateMergePatchHandlesRootReplacementsAndIdenticalInputs() {
+        String document = "{\"a\":1,\"b\":{\"c\":null}}";
+        JsonMergePatchGenerateResponse identical = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest(document, document));
+        assertThat(identical.patch()).isEqualTo(readTree("{}"));
+        assertThat(identical.changed()).isFalse();
+
+        JsonMergePatchGenerateResponse scalarIdentical = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("1", "1"));
+        assertThat(scalarIdentical.patch()).isEqualTo(readTree("1"));
+        assertThat(scalarIdentical.changed()).isFalse();
+
+        JsonMergePatchGenerateResponse objectToArray = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"a\":1}", "[1,2]"));
+        assertThat(objectToArray.patch()).isEqualTo(readTree("[1,2]"));
+        assertThat(objectToArray.changed()).isTrue();
+        assertThat(jsonService.mergePatch(new JsonMergePatchRequest(
+                "{\"a\":1}", objectToArray.patch().toString())).resultJson()).isEqualTo(readTree("[1,2]"));
+
+        JsonMergePatchGenerateResponse scalarToObject = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("\"x\"", "{\"a\":1}"));
+        assertThat(scalarToObject.patch()).isEqualTo(readTree("{\"a\":1}"));
+        assertThat(scalarToObject.changed()).isTrue();
+
+        JsonMergePatchGenerateResponse rootNull = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"a\":1}", "null"));
+        assertThat(rootNull.patch().isNull()).isTrue();
+        assertThat(rootNull.changed()).isTrue();
+        assertThat(jsonService.mergePatch(new JsonMergePatchRequest(
+                "{\"a\":1}", rootNull.patch().toString())).resultJson()).isEqualTo(readTree("null"));
+
+        JsonMergePatchGenerateResponse first = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest(document, "{\"a\":2,\"b\":{\"c\":null}}"));
+        JsonMergePatchGenerateResponse second = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest(document, "{\"a\":2,\"b\":{\"c\":null}}"));
+        assertThat(second).isEqualTo(first);
+    }
+
+    @Test
+    @DisplayName("Should refuse merge patches that would need a member created with JSON null")
+    void generateMergePatchRefusesUnrepresentableNulls() {
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"a\":1}", "{\"a\":1,\"newKey\":null}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("merge patch cannot represent null at /newKey: "
+                        + "RFC 7396 null means delete rather than set");
+
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"a\":1}", "{\"a\":1,\"a/b\":null}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("merge patch cannot represent null at /a~1b");
+
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"keep\":{\"x\":1}}", "{\"keep\":{\"x\":null}}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("merge patch cannot represent null at /keep/x");
+
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"keep\":1}", "{\"keep\":1,\"fresh\":{\"inner\":null}}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("merge patch cannot represent null at /fresh/inner");
+
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("\"x\"", "{\"a\":null}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("merge patch cannot represent null at /a");
+
+        // Deleting an existing jsonA member via null stays legal, including an already-null member.
+        JsonMergePatchGenerateResponse deleted = jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{\"a\":null,\"b\":1}", "{\"b\":1}"));
+        assertThat(deleted.patch()).isEqualTo(readTree("{\"a\":null}"));
+        assertThat(deleted.changed()).isTrue();
+    }
+
+    @Test
+    @DisplayName("Should reject malformed and depth-fenced merge-patch generation requests")
+    void generateMergePatchRejectsMalformedAndDepthFencedInput() {
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{", "{}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Invalid JSON content in jsonA: ");
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{}", "[1,")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Invalid JSON content in jsonB: ");
+
+        String deep = deepDocument(64);
+        String allowed = deepDocument(63);
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest(deep, "{}")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("jsonA depth must not exceed 64");
+        assertThatThrownBy(() -> jsonService.generateMergePatch(
+                new JsonMergePatchGenerateRequest("{}", deep)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("jsonB depth must not exceed 64");
+        assertThat(jsonService.generateMergePatch(new JsonMergePatchGenerateRequest(allowed, "{}")).patch())
+                .isEqualTo(readTree("{\"k\":null}"));
+    }
+
+    @Test
+    @DisplayName("Should validate the merge-patch generation request fields")
+    void shouldValidateJsonMergePatchGenerateRequest() {
+        try (ValidatorFactory factory = Validation.buildDefaultValidatorFactory()) {
+            Validator validator = factory.getValidator();
+            assertThat(validator.validate(new JsonMergePatchGenerateRequest("", "{}")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("jsonA is required");
+            assertThat(validator.validate(new JsonMergePatchGenerateRequest("{}", " ")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("jsonB is required");
+            assertThat(validator.validate(new JsonMergePatchGenerateRequest("a".repeat(1000001), "{}")))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("jsonA content must be at most 1000000 characters");
+            assertThat(validator.validate(new JsonMergePatchGenerateRequest("{}", "a".repeat(1000001))))
+                    .extracting(ConstraintViolation::getMessage)
+                    .containsExactly("jsonB content must be at most 1000000 characters");
+            assertThat(validator.validate(new JsonMergePatchGenerateRequest("{}", "{}"))).isEmpty();
         }
     }
 
