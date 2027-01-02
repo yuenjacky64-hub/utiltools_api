@@ -75,6 +75,21 @@ class ContactPauseResumeServiceTest {
         return service;
     }
 
+    /**
+     * The same baseline with the {@code utiltools.contact.max-pause-seconds} bound explicit, so the
+     * pause-window cases pin one knob and keep every other bound deterministic.
+     */
+    private ContactSubmissionService start(int workerCount, int queueCapacity, int maxAttempts,
+            int maxActivePerClient, int maxPauseSeconds) {
+        ParkDispatcher dispatcher = new ParkDispatcher(true);
+        dispatchers.add(dispatcher);
+        ContactSubmissionService service = new ContactSubmissionService(dispatcher, workerCount,
+                queueCapacity, 0L, maxAttempts, LEASE_SECONDS, 1000, 0, clock, 1000, 60_000, 1000, 3,
+                maxActivePerClient, 100, 0, 5, 0, 1, 0, 0, 30_000, 1024, maxPauseSeconds);
+        services.add(service);
+        return service;
+    }
+
     // ── DOD-01 ────────────────────────────────────────────────────────────────
 
     @Test
@@ -537,6 +552,223 @@ class ContactPauseResumeServiceTest {
                 .isInstanceOf(ContactQuotaExceededException.class);
     }
 
+    // ── DOD-01 / DOD-04 / DOD-05 / DOD-06 (bounded pause window) ───────────────
+
+    @Test
+    @DisplayName("DOD-01: a negative utiltools.contact.max-pause-seconds fails startup naming the "
+            + "property, and the disabled 0 bound leaves a PAUSED row untouched at any age")
+    void negativePauseBoundFailsStartupAndZeroDisablesPauseExpiry() {
+        assertThatThrownBy(() -> start(1, 1, 3, 2, -1))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("utiltools.contact.max-pause-seconds");
+
+        ContactSubmissionService service = start(1, 1, 3, 2, 0);
+        AuditJournalService journal = newJournal();
+        service.setAuditJournal(journal);
+        submitParked(service, "k-pause-off-blocker", "client-b", "occupies the only worker");
+        ContactSubmissionResponse target =
+                service.submit(request("k-pause-off", "paused for ever"), "client-a");
+        awaitCondition(() -> pendingAttempts(service) == 2);
+        ContactSubmissionResponse paused = service.pause(target.id(), 1, REASON);
+        String entryId = paused.currentAttempt().auditEntryId();
+        assertThat(service.quarantineStatus().maxPauseSeconds()).isZero();
+
+        Map<String, Object> before = rowSnapshot(service, target.id());
+        Map<String, String> journalBefore = journalSnapshot(journal);
+        clock.advance(1_000_000L);
+
+        assertThat(service.reapExpiredPauses()).isZero();
+        assertThat(rowSnapshot(service, target.id())).isEqualTo(before);
+        assertThat(journalSnapshot(journal)).isEqualTo(journalBefore);
+        assertThat(activeSubmissionsOf(service, "client-a")).isEqualTo(1);
+        assertThat(journalEntry(journal, entryId, JournalState.PENDING)).isNotNull();
+
+        // The guarded reaper pass does not touch the disabled pause window either.
+        service.reapPass();
+        assertThat(rowSnapshot(service, target.id())).isEqualTo(before);
+        assertThat(service.get(target.id())).isEqualTo(paused);
+    }
+
+    @Test
+    @DisplayName("DOD-04: at pausedAt + max-pause-seconds == now the row fails with "
+            + "CONTACT_PAUSE_EXPIRED, the pauses cleared, nextRetryAt null, one quota release and "
+            + "one journal close; one nanosecond earlier nothing moves")
+    void pauseWindowBoundaryExpiresRowExactlyOnce() {
+        ContactSubmissionService service = start(1, 1, 3, 2, 30);
+        AuditJournalService journal = newJournal();
+        service.setAuditJournal(journal);
+        submitParked(service, "k-pause-bound-blocker", "client-b", "occupies the only worker");
+        ContactSubmissionResponse target =
+                service.submit(request("k-pause-bound", "abandoned pause"), "client-a");
+        awaitCondition(() -> pendingAttempts(service) == 2);
+        ContactSubmissionResponse paused = service.pause(target.id(), 1, REASON);
+        String entryId = paused.currentAttempt().auditEntryId();
+        int pendingWhilePaused = pendingAttempts(service);
+        assertThat(service.quarantineStatus().maxPauseSeconds()).isEqualTo(30);
+
+        // One nanosecond before the inclusive boundary: a provable no-op.
+        Map<String, Object> beforeBoundary = rowSnapshot(service, target.id());
+        Map<String, String> journalBeforeBoundary = journalSnapshot(journal);
+        clock.advanceNanos(30L * 1_000_000_000L - 1L);
+        assertThat(service.reapExpiredPauses()).isZero();
+        assertThat(rowSnapshot(service, target.id())).isEqualTo(beforeBoundary);
+        assertThat(journalSnapshot(journal)).isEqualTo(journalBeforeBoundary);
+        assertThat(service.get(target.id())).isEqualTo(paused);
+
+        // The boundary itself expires the row.
+        clock.advanceNanos(1L);
+        assertThat(service.reapExpiredPauses()).isEqualTo(1);
+
+        ContactSubmissionResponse expired = service.get(target.id());
+        assertThat(expired.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(expired.currentAttempt().error())
+                .isEqualTo(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+        assertThat(expired.attempt()).isEqualTo(1);
+        assertThat(expired.pausedAt()).isNull();
+        assertThat(expired.pauseReason()).isNull();
+        assertThat((Object) readField(row(service, target.id()), "nextRetryAt")).isNull();
+        assertThat(activeSubmissionsOf(service, "client-a")).isZero();
+        assertThat(pendingAttempts(service)).isEqualTo(pendingWhilePaused);
+        assertThat(laneEntriesFor(service, target.id())).isEmpty();
+        assertThat(journalEntry(journal, entryId, JournalState.FAILED).errorCode())
+                .isEqualTo(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+        assertThat(journal.list(1000, JournalState.FAILED)).hasSize(1);
+        assertThat(journal.list(1000, JournalState.PENDING)).hasSize(1); // the parked blocker only
+        assertThat(dispatcherOf(service).callsFor(target.id())).isEmpty();
+
+        // A repeat sweep writes nothing: one terminal write, one quota release, one journal close.
+        Map<String, Object> afterExpiry = rowSnapshot(service, target.id());
+        assertThat(service.reapExpiredPauses()).isZero();
+        assertThat(rowSnapshot(service, target.id())).isEqualTo(afterExpiry);
+        assertThat(journal.list(1000, JournalState.FAILED)).hasSize(1);
+        assertThat(activeSubmissionsOf(service, "client-a")).isZero();
+    }
+
+    @Test
+    @DisplayName("DOD-05: when the deadline and the pause window have both lapsed the sweep and a "
+            + "boundary-losing resume report CONTACT_DEADLINE_EXCEEDED, never the pause code")
+    void deadlineWinsOverPauseWindowInSweepAndResume() {
+        // (a) the guarded pass: the deadline sweep runs before the pause sweep.
+        ContactSubmissionService sweepService = start(1, 1, 3, 2, 3);
+        AuditJournalService sweepJournal = newJournal();
+        sweepService.setAuditJournal(sweepJournal);
+        submitParked(sweepService, "k-both-sweep-blocker", "client-b", "occupies the worker");
+        ContactSubmissionResponse sweepTarget = sweepService.submit(
+                new ContactSubmissionRequest("Ada", "ada@example.com", "both bounds lapse",
+                        "k-both-sweep", 1), "client-a");
+        awaitCondition(() -> pendingAttempts(sweepService) == 2);
+        ContactSubmissionResponse sweepPaused = sweepService.pause(sweepTarget.id(), 1, REASON);
+        String sweepEntry = sweepPaused.currentAttempt().auditEntryId();
+
+        // Past the 1 s deadline and past the 3 s pause window, inside the blocker's lease.
+        clock.advance(4);
+        sweepService.reapPass();
+
+        ContactSubmissionResponse deadlineFailed = sweepService.get(sweepTarget.id());
+        assertThat(deadlineFailed.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(deadlineFailed.currentAttempt().error())
+                .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+        assertThat(deadlineFailed.pausedAt()).isNull();
+        assertThat((Object) readField(row(sweepService, sweepTarget.id()), "nextRetryAt")).isNull();
+        assertThat(activeSubmissionsOf(sweepService, "client-a")).isZero();
+        assertThat(journalEntry(sweepJournal, sweepEntry, JournalState.FAILED).errorCode())
+                .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+        assertThat(sweepJournal.list(1000, JournalState.FAILED)).hasSize(1);
+        assertThat(laneEntriesFor(sweepService, sweepTarget.id())).isEmpty();
+
+        // (b) the same precedence on the resume path: deadline expiry wins over resume.
+        ContactSubmissionService resumeService = start(1, 1, 3, 2, 3);
+        AuditJournalService resumeJournal = newJournal();
+        resumeService.setAuditJournal(resumeJournal);
+        submitParked(resumeService, "k-both-resume-blocker", "client-b", "occupies the worker");
+        ContactSubmissionResponse resumeTarget = resumeService.submit(
+                new ContactSubmissionRequest("Ada", "ada@example.com", "both bounds lapse",
+                        "k-both-resume", 1), "client-a");
+        awaitCondition(() -> pendingAttempts(resumeService) == 2);
+        ContactSubmissionResponse resumePaused = resumeService.pause(resumeTarget.id(), 1, REASON);
+        String resumeEntry = resumePaused.currentAttempt().auditEntryId();
+
+        clock.advance(4);
+        assertThatThrownBy(() -> resumeService.resume(resumeTarget.id(), 1))
+                .isInstanceOf(ContactTransitionConflictException.class)
+                .hasMessageContaining(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+
+        ContactSubmissionResponse resumed = resumeService.get(resumeTarget.id());
+        assertThat(resumed.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(resumed.currentAttempt().error())
+                .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+        assertThat(activeSubmissionsOf(resumeService, "client-a")).isZero();
+        assertThat(journalEntry(resumeJournal, resumeEntry, JournalState.FAILED).errorCode())
+                .isEqualTo(ContactSubmissionService.CONTACT_DEADLINE_EXCEEDED);
+        assertThat(resumeJournal.list(1000, JournalState.FAILED)).hasSize(1);
+        assertThat(laneEntriesFor(resumeService, resumeTarget.id())).isEmpty();
+    }
+
+    @Test
+    @DisplayName("DOD-06: a boundary-losing resume answers CONTACT_TRANSITION_CONFLICT with the "
+            + "FAILED / CONTACT_PAUSE_EXPIRED snapshot even while both dispatch gates are closed "
+            + "and the client is delivery-quarantined")
+    void resumeAtInclusivePauseBoundaryExpiresBeforeGateAndQuarantineChecks() {
+        ParkDispatcher dispatcher = new ParkDispatcher(true);
+        dispatchers.add(dispatcher);
+        ContactSubmissionService service = new ContactSubmissionService(dispatcher, 1, 1, 0L, 3,
+                LEASE_SECONDS, 1000, 0, clock, 1000, 60_000, 1000, 3, 2, 100, 0, 5, 0, 1, 0, 1,
+                60_000, 1024, 10);
+        services.add(service);
+        AuditJournalService journal = newJournal();
+        service.setAuditJournal(journal);
+
+        submitParked(service, "k-gate-blocker", "client-b", "occupies the only worker");
+        ContactSubmissionResponse target =
+                service.submit(request("k-gate-boundary", "paused at the boundary"), "client-a");
+        awaitCondition(() -> pendingAttempts(service) == 2);
+        ContactSubmissionResponse paused = service.pause(target.id(), 1, REASON);
+        String entryId = paused.currentAttempt().auditEntryId();
+        int pendingWhilePaused = pendingAttempts(service);
+
+        // Pin every refusal that sits behind the pause-window gate: the per-client gate, the
+        // process-wide gate (which overlays the client) and the delivery quarantine.
+        service.suspendClientDispatch(target.id(), "per-client gate closed");
+        service.suspendDispatch("relay maintenance");
+        Object quarantineRegistry = readField(service, "deliveryQuarantine");
+        long epoch = ((Number) readField(row(service, target.id()), "dispatchEpoch")).longValue();
+        ((ContactDeliveryQuarantineRegistry) quarantineRegistry).recordFailure("client-a",
+                target.id(), 1, epoch, clock.instant());
+        assertThat(service.deliveryQuarantineStatus().openCount()).isEqualTo(1);
+        Map<String, Object> beforeBoundary = rowSnapshot(service, target.id());
+
+        // One tick before the inclusive boundary the closed gates would refuse a plain resume.
+        clock.advanceNanos(10L * 1_000_000_000L - 1L);
+        assertThatThrownBy(() -> service.resume(target.id(), 1))
+                .isInstanceOf(ContactDispatchSuspendedException.class);
+        assertThat(rowSnapshot(service, target.id())).isEqualTo(beforeBoundary);
+        assertThat(service.get(target.id()).status()).isEqualTo(ContactStatus.PAUSED);
+
+        clock.advanceNanos(1L);
+        assertThatThrownBy(() -> service.resume(target.id(), 1))
+                .isInstanceOf(ContactTransitionConflictException.class)
+                .hasMessageContaining(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+
+        ContactSubmissionResponse expired = service.get(target.id());
+        assertThat(expired.status()).isEqualTo(ContactStatus.FAILED);
+        assertThat(expired.currentAttempt().error())
+                .isEqualTo(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+        assertThat(expired.attempt()).isEqualTo(1);
+        assertThat(expired.pausedAt()).isNull();
+        assertThat(expired.pauseReason()).isNull();
+        assertThat((Object) readField(row(service, target.id()), "nextRetryAt")).isNull();
+        assertThat(activeSubmissionsOf(service, "client-a")).isZero();
+        assertThat(pendingAttempts(service)).isEqualTo(pendingWhilePaused);
+        assertThat(laneEntriesFor(service, target.id())).isEmpty();
+        assertThat(dispatcher.callsFor(target.id())).isEmpty();
+        assertThat(journalEntry(journal, entryId, JournalState.FAILED).errorCode())
+                .isEqualTo(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+        assertThat(journal.list(1000, JournalState.FAILED)).hasSize(1);
+        // The refusal mutated neither the gates nor the quarantine bookkeeping.
+        assertThat(service.dispatchGate().suspended()).isTrue();
+        assertThat(service.deliveryQuarantineStatus().openCount()).isEqualTo(1);
+    }
+
     // ── harness ────────────────────────────────────────────────────────────────
 
     private static ContactSubmissionRequest request(String key, String message) {
@@ -724,6 +956,11 @@ class ContactPauseResumeServiceTest {
 
         void advance(long seconds) {
             epochNanos.addAndGet(Duration.ofSeconds(seconds).toNanos());
+        }
+
+        /** Sub-second step, so the inclusive pause boundary is pinned to the nanosecond. */
+        void advanceNanos(long nanos) {
+            epochNanos.addAndGet(nanos);
         }
 
         @Override

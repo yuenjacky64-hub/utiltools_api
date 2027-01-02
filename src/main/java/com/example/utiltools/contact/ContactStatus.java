@@ -18,8 +18,11 @@ import java.util.Set;
  *   <li>{@code PAUSED -> DISPATCHING} (operator resume, {@code POST /{id}/resume}: the same
  *       attempt continues with a fresh execution lease and a fresh dispatch epoch)</li>
  *   <li>{@code PAUSED -> CANCELLED} ({@code DELETE /{id}} or the shutdown drain)</li>
- *   <li>{@code PAUSED -> FAILED} (deadline expiry only: the deadline sweep, or a resume that finds
- *       {@code deadlineAt} at or before now)</li>
+ *   <li>{@code PAUSED -> FAILED} (expiry only: the deadline sweep or a resume that finds
+ *       {@code deadlineAt} at or before now fails it with {@code CONTACT_DEADLINE_EXCEEDED},
+ *       while the pause-expiry sweep or a resume that finds {@code pausedAt +
+ *       utiltools.contact.max-pause-seconds} at or before now fails it with
+ *       {@code CONTACT_PAUSE_EXPIRED} — deadline precedence decides when both bounds lapse)</li>
  *   <li>{@code DISPATCHING -> CANCELLED} (pre-dispatch withdrawal: only reachable before the
  *       worker enters the dispatcher — the service's {@code dispatchStarted} fence is the runtime
  *       witness; an in-flight dispatch still terminalizes {@code DELIVERED}/{@code FAILED})</li>
@@ -63,7 +66,10 @@ public enum ContactStatus {
      * later resume continues the <em>same</em> attempt. It holds the per-client quota charge (the
      * client may not park unlimited rows) but no {@code pendingAttempts} slot, no lane entry, no
      * worker, no heartbeat and no execution lease. Non-terminal: only a resume, a cancellation
-     * (operator {@code DELETE} or the shutdown drain) or deadline expiry leaves it.
+     * (operator {@code DELETE} or the shutdown drain), deadline expiry
+     * ({@code CONTACT_DEADLINE_EXCEEDED}) or pause-window expiry
+     * ({@code CONTACT_PAUSE_EXPIRED}, bounded by {@code utiltools.contact.max-pause-seconds})
+     * leaves it.
      */
     PAUSED,
     /** Quarantined: either a retryable attempt-ceiling failure ({@code CONTACT_DISPATCH_FAILED} /

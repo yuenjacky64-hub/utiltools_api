@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -179,6 +180,108 @@ class ContactPauseResumeConcurrencyTest {
 
     // ── harness ────────────────────────────────────────────────────────────────
 
+    @Test
+    @DisplayName("DOD-07: a resume racing the reaper at the inclusive pause boundary produces "
+            + "exactly one terminal write, one quota release and one journal close")
+    void resumeRacingReaperAtPauseBoundaryHasExactlyOneWinner() throws Exception {
+        for (int round = 0; round < 6; round++) {
+            ParkDispatcher dispatcher = new ParkDispatcher();
+            dispatchers.add(dispatcher);
+            ContactSubmissionService service = new ContactSubmissionService(dispatcher, 1, 1, 0L,
+                    3, LEASE_SECONDS, 1000, 0, clock, 1000, 60_000, 1000, 3, 2, 100, 0, 5, 0, 1, 0,
+                    0, 30_000, 1024, 10);
+            services.add(service);
+            AuditJournalService journal = new AuditJournalService(new ObjectMapper(), 5_000,
+                    10_000_000, 60L);
+            service.setAuditJournal(journal);
+
+            ContactSubmissionResponse blocker = service.submit(
+                    request("k-race-blocker-" + round, "occupies the only worker"), "client-b");
+            awaitCondition(() -> Boolean.TRUE.equals(
+                    readField(row(service, blocker.id()), "dispatchStarted")));
+            ContactSubmissionResponse target = service.submit(
+                    request("k-race-target-" + round, "paused into the boundary"), "client-a");
+            awaitCondition(() -> laneEntriesFor(service, target.id()).size() == 1);
+            ContactSubmissionResponse paused = service.pause(target.id(), 1, REASON);
+            String entryId = paused.currentAttempt().auditEntryId();
+
+            // The inclusive boundary is the race point: both writers observe the same instant.
+            clock.advance(10);
+            CountDownLatch go = new CountDownLatch(1);
+            AtomicReference<Throwable> resumeFailure = new AtomicReference<>();
+            Thread resumer = new Thread(() -> {
+                awaitQuietly(go);
+                try {
+                    service.resume(target.id(), 1);
+                } catch (Throwable failure) {
+                    resumeFailure.set(failure);
+                }
+            });
+            Thread reaper = new Thread(() -> {
+                awaitQuietly(go);
+                service.reapExpiredPauses();
+            });
+            resumer.start();
+            reaper.start();
+            go.countDown();
+            resumer.join(10_000);
+            reaper.join(10_000);
+            assertThat(resumer.isAlive()).as("round %s resume finished", round).isFalse();
+            assertThat(reaper.isAlive()).as("round %s reaper finished", round).isFalse();
+
+            Throwable failure = resumeFailure.get();
+            if (failure != null) {
+                // The loser of the race sees either a row it expired itself or an already
+                // terminal row: both are the same bounded 409 CONTACT_TRANSITION_CONFLICT.
+                assertThat(failure).isInstanceOf(ContactTransitionConflictException.class);
+                assertThat(failure.getMessage()).satisfiesAnyOf(
+                        message -> assertThat(message)
+                                .contains(ContactSubmissionService.CONTACT_PAUSE_EXPIRED),
+                        message -> assertThat(message)
+                                .contains("may only be resumed while PAUSED"));
+            }
+            // The loser observed a row it could no longer transition: a second sweep is a no-op.
+            assertThat(service.reapExpiredPauses()).as("round %s second sweep", round).isZero();
+            assertThat(laneEntriesFor(service, target.id())).as("round %s lanes", round).isEmpty();
+
+            dispatcher.releaseAll();
+            awaitCondition(() -> isTerminal(service.get(target.id()).status()));
+
+            assertThat(service.get(target.id()).pausedAt()).isNull();
+            assertThat(service.get(target.id()).pauseReason()).isNull();
+            if (failure == null) {
+                // The resume won: one dispatch, one successful close, no pause-expiry write.
+                assertThat(service.get(target.id()).status()).isEqualTo(ContactStatus.DELIVERED);
+                assertThat(dispatcher.callsFor(target.id())).hasSize(1);
+                assertThat(journal.list(1000, JournalState.FAILED)).isEmpty();
+            } else {
+                // The reaper won: no dispatch at all, one CONTACT_PAUSE_EXPIRED close.
+                assertThat(service.get(target.id()).status()).isEqualTo(ContactStatus.FAILED);
+                assertThat(service.get(target.id()).currentAttempt().error())
+                        .isEqualTo(ContactSubmissionService.CONTACT_PAUSE_EXPIRED);
+                assertThat(dispatcher.callsFor(target.id())).isEmpty();
+                assertThat(journal.list(1000, JournalState.FAILED)).hasSize(1);
+            }
+            // Exactly one quota release (no double release, no leak) and one journal close.
+            assertThat(activeSubmissionsOf(service, "client-a")).isZero();
+            awaitCondition(() -> pendingAttempts(service) == 0);
+            int closes = 0;
+            for (JournalState state : JournalState.values()) {
+                if (state == JournalState.PENDING) {
+                    continue;
+                }
+                for (AuditEntry entry : journal.list(1000, state)) {
+                    if (entry.id().equals(entryId)) {
+                        closes++;
+                    }
+                }
+            }
+            assertThat(closes).as("round %s journal closes for %s", round, entryId).isEqualTo(1);
+            assertThat(journal.list(1000, JournalState.PENDING)).isEmpty();
+        }
+    }
+
+
     /** One ordinary attempt hand-off, driven exactly the way {@code handOff} drives it. */
     private static void runAttempt(ContactSubmissionService service, String id, int generation,
             int epoch) throws Exception {
@@ -274,6 +377,22 @@ class ContactPauseResumeConcurrencyTest {
             Thread.currentThread().interrupt();
             throw new AssertionError(e);
         }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("latch never opened");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+        }
+    }
+
+    private static boolean isTerminal(ContactStatus status) {
+        return status == ContactStatus.DELIVERED || status == ContactStatus.FAILED
+                || status == ContactStatus.DEAD_LETTERED;
     }
 
     @SuppressWarnings("unchecked")

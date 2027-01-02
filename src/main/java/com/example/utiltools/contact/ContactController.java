@@ -472,7 +472,15 @@ public class ContactController {
                     + "deadlineAt is at or before now, expiry wins over resume: the row fails with "
                     + "CONTACT_DEADLINE_EXCEEDED, its CONTACT_SUBMIT entry is closed exactly once, "
                     + "the quota charge is released exactly once and the route still answers 409 "
-                    + "CONTACT_TRANSITION_CONFLICT. A closed process-wide or per-client dispatch "
+                    + "CONTACT_TRANSITION_CONFLICT. The same expiry-wins path applies to the pause "
+                    + "window: if pausedAt + utiltools.contact.max-pause-seconds (default 0, "
+                    + "disabled) is at or before now the row fails with CONTACT_PAUSE_EXPIRED, its "
+                    + "CONTACT_SUBMIT entry is closed and its quota charge released exactly once, "
+                    + "nextRetryAt stays null, and the route answers 409 CONTACT_TRANSITION_CONFLICT "
+                    + "with the FAILED snapshot - checked before the gates below, so a closed gate "
+                    + "or a quarantined client cannot pin an expired pause. Deadline precedence: a "
+                    + "row past both bounds reports CONTACT_DEADLINE_EXCEEDED. A closed process-wide "
+                    + "or per-client dispatch "
                     + "gate is 409 CONTACT_DISPATCH_SUSPENDED and a full pending pool is 429 "
                     + "CONTACT_QUEUE_FULL; a caller at "
                     + "utiltools.contact.max-pending-submissions-per-client is 429 "
@@ -579,7 +587,10 @@ public class ContactController {
                     + "log, read from the same registry snapshot, so the DEAD_LETTERED and purged "
                     + "populations reconcile. Pure read: no row, pendingAttempts counter or "
                     + "CONTACT_SUBMIT journal entry is created, no tombstone is appended and nothing is "
-                    + "dispatched; counts only, no name, email or message is returned.",
+                    + "dispatched; no pause expiry is triggered by the read. maxPauseSeconds is the "
+                    + "effective utiltools.contact.max-pause-seconds bound on how long a submission "
+                    + "may stay PAUSED (0 = no pause-expiry bound). counts only, no name, email or "
+                    + "message is returned.",
             responses = {
                     @io.swagger.v3.oas.annotations.responses.ApiResponse(responseCode = "200",
                             description = "Aggregate counts of the dead-letter quarantine",

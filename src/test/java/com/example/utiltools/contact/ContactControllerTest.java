@@ -263,7 +263,7 @@ class ContactControllerTest {
     @DisplayName("GET " + BASE + "/quarantine-status projects the redrive budget and mutates nothing")
     void quarantineStatusReportsAggregateWithoutMutatingCalls() throws Exception {
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7, 0));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -303,7 +303,7 @@ class ContactControllerTest {
         when(service.get("quarantine-status"))
                 .thenThrow(new ContactSubmissionNotFoundException("quarantine-status"));
         when(service.quarantineStatus())
-                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7));
+                .thenReturn(new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7, 0));
 
         mockMvc.perform(get(BASE + "/quarantine-status"))
                 .andExpect(status().isOk())
@@ -319,7 +319,7 @@ class ContactControllerTest {
      * DOD-06 / REQ-01: the projection carries the effective
      * {@code utiltools.contact.max-dispatching-per-client} cap as {@code maxDispatchingPerClient}
      * - {@code 0}, the disabled default, as well as a configured value - and widens no other
-     * surface: the {@code data} object is exactly the ten aggregate components, every value is an
+     * surface: the {@code data} object is exactly the eleven aggregate components, every value is an
      * integer count, and no client key, submission id or payload field reaches the JSON body.
      */
     @Test
@@ -327,7 +327,7 @@ class ContactControllerTest {
     void quarantineStatusCarriesMaxDispatchingPerClientWithoutClientKeys() throws Exception {
         for (int cap : new int[] {0, 2}) {
             when(service.quarantineStatus()).thenReturn(
-                    new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, cap, 0, 7));
+                    new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, cap, 0, 7, 0));
 
             String body = mockMvc.perform(get(BASE + "/quarantine-status"))
                     .andExpect(status().isOk())
@@ -341,7 +341,8 @@ class ContactControllerTest {
             assertThat(names).containsExactlyInAnyOrder(
                     "maxRedrives", "deadLetteredCount", "redriveExhaustedCount", "pendingCount",
                     "pendingDispatchGate", "retainedSubmissionCount", "maxActiveSubmissionsPerClient",
-                    "maxDispatchingPerClient", "maxPendingSubmissionsPerClient", "purgedCount");
+                    "maxDispatchingPerClient", "maxPendingSubmissionsPerClient", "purgedCount",
+                    "maxPauseSeconds");
             data.forEach(value -> assertThat(value.isInt()).isTrue());
         }
     }
@@ -792,5 +793,33 @@ class ContactControllerTest {
                 .andExpect(jsonPath("$.success").value(true));
 
         verify(service, never()).get(anyString());
+    }
+
+    /**
+     * DOD-03 / REQ-01: the projection carries the effective
+     * {@code utiltools.contact.max-pause-seconds} bound as {@code maxPauseSeconds} — {@code 0}, the
+     * disabled default, as well as a configured value — and the read stays read-only: the only
+     * service call is {@code quarantineStatus()}, so no row, counter, tombstone or
+     * {@code CONTACT_SUBMIT} entry is created or closed and no pause expiry is triggered by it.
+     */
+    @Test
+    @DisplayName("GET " + BASE + "/quarantine-status carries maxPauseSeconds and triggers no expiry")
+    void quarantineStatusCarriesMaxPauseSecondsAndStaysReadOnly() throws Exception {
+        for (int bound : new int[] {0, 45}) {
+            when(service.quarantineStatus()).thenReturn(
+                    new ContactQuarantineStatusResponse(3, 2, 1, 4, 2, 5, 20, 2, 2, 7, bound));
+
+            mockMvc.perform(get(BASE + "/quarantine-status"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.maxPauseSeconds").value(bound))
+                    .andExpect(jsonPath("$.data.purgedCount").value(7));
+        }
+
+        verify(service, times(2)).quarantineStatus();
+        verify(service, never()).reapPass();
+        verify(service, never()).pause(anyString(), anyInt(), anyString());
+        verify(service, never()).resume(anyString(), anyInt());
+        verify(service, never()).cancel(anyString());
+        verify(service, never()).submit(any(ContactSubmissionRequest.class), anyString());
     }
 }
