@@ -117,12 +117,13 @@ normative contract (handler, annotation, DTOs, journal operation) is §4.3.
    resolved under the job registry lock and is never echoed in a response, conflict detail or error message, and the
    bounded map (`utiltools.jobs.max-client-admission-gates`, default `100`, non-positive fails startup) is addressed
    externally by the selector and an opaque `suspensionId`. A closed gate refuses that client's `submit`, `retry`,
-   `retry-failed`, `redrive` and reaper failover with `409 JOB_ADMISSION_SUSPENDED` and changes nothing, while other
-   clients keep admitting; already-admitted `QUEUED`/`RUNNING` jobs drain normally and a lapsed lease inside a closed
-   client gate terminalizes `FAILED`/`EXECUTION_LEASE_EXPIRED` exactly once with no failover and one release. The
-   suspend conflicts are `409 JOB_ADMISSION_GATE_CONFLICT` with `details.kind` `PROCESS_WIDE_GATE_ACTIVE`,
-   `ALREADY_SUSPENDED` or `CLIENT_GATE_CAPACITY_EXCEEDED` (a live gate is never evicted), an unknown or evicted
-   selector is `404 JOB_NOT_FOUND`, and the resume is token-fenced (`TOKEN_MISMATCH`, `NOT_SUSPENDED`).
+   `retry-failed`, `redrive`, `restart`, `resume` and reaper failover with `409 JOB_ADMISSION_SUSPENDED` and changes
+   nothing, while other clients keep admitting; already-admitted `QUEUED`/`RUNNING` jobs drain normally and a
+   lapsed lease inside a closed client gate terminalizes `FAILED`/`EXECUTION_LEASE_EXPIRED` exactly once with no
+   failover and one release. The suspend conflicts are `409 JOB_ADMISSION_GATE_CONFLICT` with `details.kind`
+   `PROCESS_WIDE_GATE_ACTIVE`, `ALREADY_SUSPENDED` or `CLIENT_GATE_CAPACITY_EXCEEDED` (a live gate is never evicted),
+   an unknown or evicted selector is `404 JOB_NOT_FOUND`, and the resume is token-fenced (`TOKEN_MISMATCH`,
+   `NOT_SUSPENDED`).
    - Execution share is bounded as well as admission order: `utiltools.jobs.max-running-jobs-per-client`
      (default `0`, disabled; accepts `0` or `1..utiltools.jobs.max-active-jobs-per-client`) caps how many
      worker lanes one client may occupy in the `RUNNING` state, while `utiltools.jobs.max-redrives` bounds
@@ -1201,8 +1202,10 @@ cancellation stays recoverable while the original key is still bound to the job.
   missing/`null`/below-1 `expectedAttempt` refuses exactly like the redrive route.
 - `404` `JOB_NOT_FOUND` — unknown or already evicted job id.
 - `409` `JOB_RESTART_CONFLICT` — a stale `expectedAttempt`, a non-`CANCELLED` job, a spent restart budget
-  (`restarts >= utiltools.jobs.max-restarts`; the property defaults to `3` and `0` disables the route) or a
-  closed admission gate: the snapshot, budget and log are left byte-identical.
+  (`restarts >= utiltools.jobs.max-restarts`; the property defaults to `3` and `0` disables the route): the
+  snapshot, budget and log are left byte-identical.
+- `409` `JOB_ADMISSION_SUSPENDED` — a global or per-client admission gate is closed: the snapshot is left
+  byte-identical, no reservation is leaked and no budget is consumed.
 - `429` `QUEUE_FULL` or `JOB_QUOTA_EXCEEDED` — admission or enqueue refused; the exact pre-call `CANCELLED`
   snapshot is restored, every reservation is released exactly once, no attempt and no restart is consumed and
   no restart record is appended.
