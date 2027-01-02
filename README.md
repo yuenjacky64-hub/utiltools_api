@@ -164,7 +164,7 @@ utiltools_api/
 | `GET` | `/api/v1/utils/datetime/week-date` | Resolve an ISO week (`year`, `week`, optional `day` = MONDAY..SUNDAY case-insensitive or 1..7, default MONDAY) back to its calendar date via `WeekFields.ISO`; rejects weeks that do not exist in that ISO week-year (e.g. 2021-W53). Read-only: not journalled |
 | `GET` | `/api/v1/utils/datetime/leap-year` | Resolve a year (1..9999) to `leapYear`, `daysInYear` and `daysInFebruary` using `java.time.Year`, so Gregorian century rules apply (2000 is leap, 1900 is not); a missing or out-of-range `year` is a `400 BAD_REQUEST`. Read-only: not journalled |
 | `POST` | `/api/v1/utils/crypto/hash` | Compute cryptographic digest (SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224, SHA-512/256, SHA3-256, SHA3-384, SHA3-512, MD5, SHA-1) or HMAC (content and secretKey capped at 8192 characters) |
-| `POST` | `/api/v1/utils/crypto/base64` | Encode or decode standard / URL-safe Base64 strings (content capped at 8192 characters) |
+| `POST` | `/api/v1/utils/crypto/base64` | Encode or decode standard / URL-safe Base64 strings (content capped at 8192 characters); a decode whose bytes are not valid UTF-8 is rejected with 400 BAD_REQUEST |
 | `POST` | `/api/v1/utils/crypto/base32` | Encode or decode RFC 4648 Base32 strings (content capped at 8192 characters) |
 | `POST` | `/api/v1/utils/crypto/base58` | Encode or decode Bitcoin-alphabet Base58 strings (leading-zero preserving) |
 | `POST` | `/api/v1/utils/crypto/base85` | Encode or decode RFC 1924 Base85 strings (4-byte big-endian groups, `ceil(5n/4)` characters, 8192-character cap) |
@@ -889,6 +889,12 @@ curl -X POST http://localhost:8080/api/v1/utils/crypto/base64 \
 `content` is capped at 8192 characters — enforced by bean validation (`VALIDATION_ERROR`) and re-checked by
 the service guard (`BAD_REQUEST`) so a direct, non-HTTP caller cannot bypass it. The same cap applies to
 `POST /api/v1/utils/crypto/base32`, so all three codecs share one documented posture.
+
+**Decoding rules:** `DECODE` trims `content` before Base64 decoding, applies the standard or the URL-safe
+alphabet per `urlSafe`, and then requires the decoded bytes to be valid UTF-8; malformed UTF-8 (for example the
+bytes `C3 28`, a lone `FF`, or a truncated multi-byte sequence) is rejected with HTTP `400` and error
+`BAD_REQUEST` and message `Invalid Base64 content: decoded bytes are not valid UTF-8` — it never returns a
+result containing the replacement character `U+FFFD`.
 
 **Response:**
 ```json
@@ -5432,7 +5438,7 @@ When client input fails validation or business rules, `@RestControllerAdvice` fo
 | HTTP Status | Error Code | Trigger Condition |
 | :--- | :--- | :--- |
 | `400 BAD_REQUEST` | `VALIDATION_ERROR` | Missing required fields (`@NotBlank`, `@NotNull`, etc.) |
-| `400 BAD_REQUEST` | `BAD_REQUEST` | Invalid timezone ID, unsupported hash algorithm, unsupported checksum algorithm on `crypto/checksum` (anything outside `CRC32`/`CRC32C`/`ADLER32` from a direct service call), corrupt Base64, Base32/Base58/Base85 text outside its alphabet, Base85 text of an impossible length or Base85 bytes that are not valid UTF-8, malformed or non-UTF-8 percent escape on `crypto/url`, malformed compact JWT (segment count, base64url, UTF-8, JSON shape, `alg`/`typ`) on `crypto/jwt/decode`, and a malformed compact JWT or an `alg` outside `HS256`/`HS384`/`HS512` on `crypto/jwt/verify`, and a malformed or non-object `payload`, an unsupported `algorithm` or a non-printable `type` on `crypto/jwt/sign`, and the AES-GCM failures: malformed standard Base64, a `keyBase64` that does not decode to 16, 24 or 32 bytes, an `ivBase64` that does not decode to 12 bytes, a `ciphertextBase64` payload outside 16..8208 bytes, decrypted bytes that are not valid UTF-8, an oversized `plaintext` (8192 bytes) or `aad` (4096 bytes) or a caller-supplied `ivBase64` on `crypto/aes/encrypt` from a direct service call, and every authentication failure on `crypto/aes/decrypt` (tampered ciphertext, tag, IV or AAD, or a wrong key) reported as the single message `AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect` |
+| `400 BAD_REQUEST` | `BAD_REQUEST` | Invalid timezone ID, unsupported hash algorithm, unsupported checksum algorithm on `crypto/checksum` (anything outside `CRC32`/`CRC32C`/`ADLER32` from a direct service call), corrupt Base64 or Base64 that decodes to bytes that are not valid UTF-8, Base32/Base58/Base85 text outside its alphabet, Base85 text of an impossible length or Base85 bytes that are not valid UTF-8, malformed or non-UTF-8 percent escape on `crypto/url`, malformed compact JWT (segment count, base64url, UTF-8, JSON shape, `alg`/`typ`) on `crypto/jwt/decode`, and a malformed compact JWT or an `alg` outside `HS256`/`HS384`/`HS512` on `crypto/jwt/verify`, and a malformed or non-object `payload`, an unsupported `algorithm` or a non-printable `type` on `crypto/jwt/sign`, and the AES-GCM failures: malformed standard Base64, a `keyBase64` that does not decode to 16, 24 or 32 bytes, an `ivBase64` that does not decode to 12 bytes, a `ciphertextBase64` payload outside 16..8208 bytes, decrypted bytes that are not valid UTF-8, an oversized `plaintext` (8192 bytes) or `aad` (4096 bytes) or a caller-supplied `ivBase64` on `crypto/aes/encrypt` from a direct service call, and every authentication failure on `crypto/aes/decrypt` (tampered ciphertext, tag, IV or AAD, or a wrong key) reported as the single message `AES-GCM authentication failed: ciphertext, tag, IV, AAD or key is incorrect` |
 | `400 BAD_REQUEST` | `BAD_REQUEST` | Malformed HTTP request body |
 | `404 NOT_FOUND` | `JOB_NOT_FOUND` | Unknown or evicted batch job id |
 | `404 NOT_FOUND` | `NOT_FOUND` | Unknown audit journal entry id |

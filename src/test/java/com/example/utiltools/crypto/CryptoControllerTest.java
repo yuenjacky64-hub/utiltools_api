@@ -32,6 +32,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
 import java.nio.charset.StandardCharsets;
@@ -218,6 +219,78 @@ class CryptoControllerTest {
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.data.action").value("ENCODE"))
                 .andExpect(jsonPath("$.data.result").value("SGVsbG8gV29ybGQ="));
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base64 - should reject a decode of invalid UTF-8 bytes with 400 BAD_REQUEST")
+    void base64DecodeShouldRejectInvalidUtf8WithBadRequest() throws Exception {
+        byte[][] invalidPayloads = {
+                {(byte) 0xC3, (byte) 0x28},
+                {(byte) 0xFF},
+                {(byte) 0xE2, (byte) 0x82}
+        };
+        for (byte[] payload : invalidPayloads) {
+            for (boolean urlSafe : new boolean[] {false, true}) {
+                String encoded = urlSafe
+                        ? Base64.getUrlEncoder().encodeToString(payload)
+                        : Base64.getEncoder().encodeToString(payload);
+                MvcResult result = mockMvc.perform(post("/api/v1/utils/crypto/base64")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(objectMapper.writeValueAsString(
+                                        Map.of("action", "DECODE", "content", encoded, "urlSafe", urlSafe))))
+                        .andExpect(status().isBadRequest())
+                        .andExpect(jsonPath("$.success").value(false))
+                        .andExpect(jsonPath("$.error").value("BAD_REQUEST"))
+                        .andExpect(jsonPath("$.message").value(containsString(
+                                "Invalid Base64 content: decoded bytes are not valid UTF-8")))
+                        .andExpect(jsonPath("$.data").doesNotExist())
+                        .andExpect(jsonPath("$.data.result").doesNotExist())
+                        .andReturn();
+                assertThat(result.getResponse().getContentAsString()).doesNotContain("\uFFFD");
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("POST /api/v1/utils/crypto/base64 - rejected invalid UTF-8 decode is journalled FAILED with BAD_REQUEST")
+    void base64DecodeShouldRecordFailedJournalEntry() throws Exception {
+        Set<String> failedIdsBefore = journal.list(200, JournalState.FAILED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_BASE64)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+        Set<String> succeededIdsBefore = journal.list(200, JournalState.SUCCEEDED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_BASE64)
+                .map(AuditEntry::id)
+                .collect(Collectors.toSet());
+
+        byte[] invalid = {(byte) 0xC3, (byte) 0x28};
+        for (boolean urlSafe : new boolean[] {false, true}) {
+            String encoded = urlSafe
+                    ? Base64.getUrlEncoder().encodeToString(invalid)
+                    : Base64.getEncoder().encodeToString(invalid);
+            mockMvc.perform(post("/api/v1/utils/crypto/base64")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    Map.of("action", "DECODE", "content", encoded, "urlSafe", urlSafe))))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("BAD_REQUEST"));
+        }
+
+        List<AuditEntry> newFailures = journal.list(200, JournalState.FAILED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_BASE64)
+                .filter(e -> !failedIdsBefore.contains(e.id()))
+                .toList();
+        assertThat(newFailures).hasSize(2);
+        assertThat(newFailures).allSatisfy(entry -> {
+            assertThat(entry.state()).isEqualTo(JournalState.FAILED);
+            assertThat(entry.errorCode()).isEqualTo("BAD_REQUEST");
+        });
+
+        List<AuditEntry> newSuccesses = journal.list(200, JournalState.SUCCEEDED).stream()
+                .filter(e -> e.operation() == OperationType.CRYPTO_BASE64)
+                .filter(e -> !succeededIdsBefore.contains(e.id()))
+                .toList();
+        assertThat(newSuccesses).isEmpty();
     }
 
     @Test
@@ -1070,7 +1143,10 @@ class CryptoControllerTest {
         List<AuditEntry> after = journal.list(200, null).stream()
                 .filter(e -> e.operation() == OperationType.CRYPTO_URL_PARSE)
                 .toList();
-        assertThat(after).hasSize(before + 1);
+        // The journal is bounded at 200 entries, so this window may evict an older
+        // CRYPTO_URL_PARSE row while the call is journalled; assert growth of at most one
+        // and that the new entry is visible rather than an exact window diff.
+        assertThat(after).hasSizeLessThanOrEqualTo(before + 1);
         AuditEntry stored = after.stream().filter(e -> e.id().equals(entry.id())).findFirst().orElseThrow();
         assertThat(stored.state()).isEqualTo(JournalState.SUCCEEDED);
         assertThat(stored.result()).isEqualTo(entry.result());

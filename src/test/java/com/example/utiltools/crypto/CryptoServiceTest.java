@@ -658,6 +658,62 @@ class CryptoServiceTest {
     }
 
     @Test
+    @DisplayName("base64 - DECODE should reject invalid UTF-8 bytes in both alphabets")
+    void base64DecodeShouldRejectInvalidUtf8Bytes() {
+        byte[][] invalidPayloads = {
+                {(byte) 0xC3, (byte) 0x28},
+                {(byte) 0xFF},
+                {(byte) 0xE2, (byte) 0x82}
+        };
+        for (byte[] payload : invalidPayloads) {
+            for (boolean urlSafe : new boolean[] {false, true}) {
+                // The payload is produced by the matching encoder, so the alphabet gate passes and
+                // only the strict UTF-8 check can reject it.
+                String encoded = urlSafe
+                        ? Base64.getUrlEncoder().encodeToString(payload)
+                        : Base64.getEncoder().encodeToString(payload);
+                assertThatThrownBy(() -> cryptoService.base64(new Base64Request("DECODE", encoded, urlSafe)))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("Invalid Base64 content: decoded bytes are not valid UTF-8")
+                        .hasMessageNotContaining("\uFFFD")
+                        .satisfies(e -> assertThat(e.getMessage()
+                                .split("Invalid Base64 content:", -1).length - 1).isEqualTo(1));
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("base64 - should round-trip multibyte UTF-8 text in both alphabets")
+    void base64ShouldRoundTripMultibyteUtf8Text() {
+        String text = "héllo — 世界 🌍";
+        for (boolean urlSafe : new boolean[] {false, true}) {
+            String encoded = cryptoService.base64(new Base64Request("ENCODE", text, urlSafe)).result();
+            assertThat(cryptoService.base64(new Base64Request("DECODE", encoded, urlSafe)).result())
+                    .isEqualTo(text);
+        }
+        // An ASCII-only payload still decodes unchanged.
+        assertThat(cryptoService.base64(new Base64Request("DECODE", "SGVsbG8gV29ybGQ=", false)).result())
+                .isEqualTo("Hello World");
+    }
+
+    @Test
+    @DisplayName("base64 - strict decode should keep trimming, ENCODE output and action validation intact")
+    void base64ShouldPreserveGuardsAlongsideStrictDecode() {
+        String encoded = cryptoService.base64(new Base64Request("ENCODE", "Hello World", false)).result();
+        // Decode input is still trimmed before Base64 decoding.
+        assertThat(cryptoService.base64(new Base64Request("DECODE", "  " + encoded + "  ", false)).result())
+                .isEqualTo("Hello World");
+        // ENCODE output is unchanged.
+        assertThat(cryptoService.base64(new Base64Request("ENCODE", "Hello World", false)).result())
+                .isEqualTo("SGVsbG8gV29ybGQ=");
+        // Unknown actions still fail with the action message, not the Base64 message.
+        assertThatThrownBy(() -> cryptoService.base64(new Base64Request("ROT13", encoded, false)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid action: ROT13. Expected ENCODE or DECODE.")
+                .hasMessageNotContaining("Invalid Base64 content:");
+    }
+
+    @Test
     @DisplayName("url - should enforce the 8192-character cap in the service guard")
     void urlShouldEnforceContentCapInServiceGuard() {
         // At-cap input is legal on both paths and still encodes/decodes correctly.

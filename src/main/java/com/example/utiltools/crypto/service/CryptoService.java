@@ -837,13 +837,15 @@ public class CryptoService {
             return new Base64Response("ENCODE", encoded);
         } else if ("DECODE".equals(action)) {
             Base64.Decoder decoder = urlSafe ? Base64.getUrlDecoder() : Base64.getDecoder();
+            byte[] decodedBytes;
             try {
-                byte[] decodedBytes = decoder.decode(request.content().trim());
-                String decoded = new String(decodedBytes, StandardCharsets.UTF_8);
-                return new Base64Response("DECODE", decoded);
+                decodedBytes = decoder.decode(request.content().trim());
             } catch (IllegalArgumentException e) {
                 throw new IllegalArgumentException("Invalid Base64 content: " + e.getMessage(), e);
             }
+            String decoded = decodeUtf8(decodedBytes,
+                    "Invalid Base64 content: decoded bytes are not valid UTF-8");
+            return new Base64Response("DECODE", decoded);
         } else {
             throw new IllegalArgumentException("Invalid action: " + request.action() + ". Expected ENCODE or DECODE.");
         }
